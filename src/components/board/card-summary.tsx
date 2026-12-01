@@ -80,9 +80,26 @@ export function CardSummary({
         </div>
       )}
 
-      {/* Top Labels + Mobile Quick Move */}
+      {/* Top Categories, Labels + Mobile Quick Move */}
       <div className="flex items-start justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          {card.categories.map((cat) => (
+            <span
+              key={cat.id}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold"
+              style={{
+                backgroundColor: `${cat.color}22`,
+                color: cat.color,
+                border: `1px solid ${cat.color}55`,
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: cat.color }}
+              />
+              {cat.name}
+            </span>
+          ))}
           {card.labels.map((lb) => (
             <span
               key={lb.id}

@@ -10,7 +10,9 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FolderKanban,
   Image as ImageIcon,
+  LayoutTemplate,
   Link2,
   Loader2,
   Paperclip,
@@ -27,12 +29,14 @@ import {
   addChecklistAction,
   addChecklistItemAction,
   addCommentAction,
+  createCategoryAction,
   deleteAttachmentAction,
   deleteCardLinkAction,
   deleteChecklistAction,
   deleteChecklistItemAction,
   deleteCopyFieldAction,
   registerAttachmentAction,
+  saveCardAsTemplateAction,
   toggleChecklistItemAction,
   updateCardAction,
   upsertCopyFieldsAction,
@@ -43,6 +47,8 @@ import type {
   AgentIdentity,
   CardFull,
   CardPriority,
+  CardTemplate,
+  Category,
   Column,
   CopyFieldType,
   GroupMember,
@@ -59,9 +65,12 @@ interface CardDetailModalProps {
   members: GroupMember[];
   agents: AgentIdentity[];
   labels: Label[];
+  categories?: Category[];
   onClose: () => void;
   onRefresh: () => void;
   onCardUpdated?: (updated: CardFull) => void;
+  onCategoryCreated?: (cat: Category) => void;
+  onTemplateCreated?: (tpl: CardTemplate) => void;
 }
 
 const QUICK_COPY_PRESETS: Array<{
@@ -87,9 +96,12 @@ export function CardDetailModal({
   members,
   agents,
   labels,
+  categories = [],
   onClose,
   onRefresh,
   onCardUpdated,
+  onCategoryCreated,
+  onTemplateCreated,
 }: CardDetailModalProps) {
   const { showToast } = useToast();
 
@@ -103,6 +115,12 @@ export function CardDetailModal({
 
   const [busy, setBusy] = useState(false);
   const submitLockRef = useRef(false);
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [newCategoryColor, setNewCategoryColor] = useState("#10b981");
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const [showSaveTemplateForm, setShowSaveTemplateForm] = useState(false);
+  const [saveTemplateName, setSaveTemplateName] = useState(card.title);
+  const [savingTemplate, setSavingTemplate] = useState(false);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(card.title);
@@ -275,6 +293,55 @@ export function CardDetailModal({
     applyCardUpdate({ ...card, labels: nextLabels });
     const updated = await updateCardAction(groupId, boardId, card.id, { labelIds: nextIds });
     applyCardUpdate(updated);
+  }
+
+  async function handleToggleCategory(categoryId: string) {
+    const exists = card.categories.some((c) => c.id === categoryId);
+    const nextIds = exists
+      ? card.categories.filter((c) => c.id !== categoryId).map((c) => c.id)
+      : [...card.categories.map((c) => c.id), categoryId];
+    const nextCategories = categories.filter((c) => nextIds.includes(c.id));
+    applyCardUpdate({ ...card, categories: nextCategories });
+    const updated = await updateCardAction(groupId, boardId, card.id, { categoryIds: nextIds });
+    applyCardUpdate(updated);
+  }
+
+  async function handleCreateInlineCategory(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = newCategoryName.trim();
+    if (!trimmed || creatingCategory) return;
+    setCreatingCategory(true);
+    try {
+      const created = await createCategoryAction(groupId, trimmed, newCategoryColor);
+      onCategoryCreated?.(created);
+      setNewCategoryName("");
+      const nextIds = [...card.categories.map((c) => c.id), created.id];
+      applyCardUpdate({ ...card, categories: [...card.categories, created] });
+      const updated = await updateCardAction(groupId, boardId, card.id, { categoryIds: nextIds });
+      applyCardUpdate(updated);
+      showToast(`Created category "${created.name}"`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to create category", "error");
+    } finally {
+      setCreatingCategory(false);
+    }
+  }
+
+  async function handleSaveAsTemplate(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = saveTemplateName.trim();
+    if (!trimmed || savingTemplate) return;
+    setSavingTemplate(true);
+    try {
+      const tpl = await saveCardAsTemplateAction(groupId, card.id, trimmed);
+      onTemplateCreated?.(tpl);
+      setShowSaveTemplateForm(false);
+      showToast(`Saved template "${tpl.name}"`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to save template", "error");
+    } finally {
+      setSavingTemplate(false);
+    }
   }
 
   async function handleSaveSchedule(dateVal: string, timeVal: string) {
@@ -462,6 +529,18 @@ export function CardDetailModal({
                 {uploading ? "Uploading..." : "Saving..."}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setSaveTemplateName(card.title);
+                setShowSaveTemplateForm((v) => !v);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+              title="Save this card's brief, categories, copy fields & checklists as a template"
+            >
+              <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)]" />
+              <span className="hidden sm:inline">Save as Template</span>
+            </button>
             {canCopyCombo && (
               <button
                 type="button"
@@ -491,6 +570,40 @@ export function CardDetailModal({
             </button>
           </div>
         </div>
+
+        {showSaveTemplateForm && (
+          <form
+            onSubmit={handleSaveAsTemplate}
+            className="flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--primary-soft)]/30 text-xs"
+          >
+            <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)] shrink-0" />
+            <span className="font-semibold">Save card as template:</span>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={saveTemplateName}
+              onChange={(e) => setSaveTemplateName(e.target.value)}
+              placeholder="Template name (e.g., Instagram Reel)"
+              className="flex-1 min-w-[180px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={savingTemplate || !saveTemplateName.trim()}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-3 py-1.5 font-semibold text-[var(--primary-fg)] disabled:opacity-50"
+            >
+              {savingTemplate && <Loader2 className="h-3 w-3 animate-spin" />}
+              {savingTemplate ? "Saving..." : "Save Template"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSaveTemplateForm(false)}
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
 
         {/* Scrollable 2-Column Body */}
         <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-[1fr_320px]">
@@ -1136,6 +1249,71 @@ export function CardDetailModal({
                   </select>
                 </div>
               )}
+            </div>
+
+            {/* Categories */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                <FolderKanban className="h-3.5 w-3.5" />
+                Categories
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {categories.length === 0 ? (
+                  <span className="text-xs text-[var(--muted)]">
+                    No categories yet — add one below.
+                  </span>
+                ) : (
+                  categories.map((cat) => {
+                    const active = card.categories.some((c) => c.id === cat.id);
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => void handleToggleCategory(cat.id)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition"
+                        style={
+                          active
+                            ? { backgroundColor: cat.color, color: "#fff", borderColor: cat.color }
+                            : {
+                                backgroundColor: "transparent",
+                                color: cat.color,
+                                borderColor: `${cat.color}66`,
+                              }
+                        }
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: active ? "#fff" : cat.color }}
+                        />
+                        {cat.name}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+              <form onSubmit={handleCreateInlineCategory} className="flex items-center gap-1.5 pt-1">
+                <input
+                  type="text"
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  placeholder="+ New category..."
+                  className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs"
+                />
+                <input
+                  type="color"
+                  value={newCategoryColor}
+                  onChange={(e) => setNewCategoryColor(e.target.value)}
+                  title="Category color"
+                  className="h-7 w-8 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 shrink-0"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingCategory || !newCategoryName.trim()}
+                  className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-xs font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                >
+                  {creatingCategory ? "..." : "Add"}
+                </button>
+              </form>
             </div>
 
             {/* Labels */}

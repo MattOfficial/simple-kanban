@@ -205,8 +205,21 @@ export async function deleteSwimlaneAction(groupId: string, _boardId: string, sw
 export async function createLabelAction(groupId: string, name: string, color: string) {
   const { supabase } = await requireUserActor();
   const label = await workspaceService.createLabel(supabase, groupId, name, color);
-  revalidatePath("/", "layout");
+  revalidatePath("/settings");
   return label;
+}
+
+export async function createCategoryAction(groupId: string, name: string, color: string) {
+  const { supabase } = await requireUserActor();
+  const category = await workspaceService.createCategory(supabase, groupId, name, color);
+  revalidatePath("/settings");
+  return category;
+}
+
+export async function deleteCategoryAction(groupId: string, categoryId: string) {
+  const { supabase } = await requireUserActor();
+  await workspaceService.deleteCategory(supabase, groupId, categoryId);
+  revalidatePath("/settings");
 }
 
 export async function createTemplateAction(
@@ -214,19 +227,63 @@ export async function createTemplateAction(
   input: {
     boardId: string;
     name: string;
+    defaultDescription?: string;
     defaultLabelIds?: string[];
+    defaultCategoryIds?: string[];
     defaultCopyFields?: Array<{
       field_key: string;
       label: string;
       field_type: CopyFieldType;
       char_limit: number | null;
+      default_value?: string;
     }>;
     defaultChecklists?: Array<{ title: string; items: string[] }>;
   }
 ) {
   const { supabase } = await requireUserActor();
   const tpl = await workspaceService.createCardTemplate(supabase, groupId, input);
-  revalidatePath(`/boards/${input.boardId}`);
+  revalidatePath("/settings");
+  return tpl;
+}
+
+export async function updateTemplateAction(
+  groupId: string,
+  templateId: string,
+  patch: {
+    name?: string;
+    defaultDescription?: string;
+    defaultLabelIds?: string[];
+    defaultCategoryIds?: string[];
+    defaultCopyFields?: Array<{
+      field_key: string;
+      label: string;
+      field_type: CopyFieldType;
+      char_limit: number | null;
+      default_value?: string;
+    }>;
+    defaultChecklists?: Array<{ title: string; items: string[] }>;
+  }
+) {
+  const { supabase } = await requireUserActor();
+  const tpl = await workspaceService.updateCardTemplate(supabase, groupId, templateId, patch);
+  revalidatePath("/settings");
+  return tpl;
+}
+
+export async function deleteTemplateAction(groupId: string, templateId: string) {
+  const { supabase } = await requireUserActor();
+  await workspaceService.deleteCardTemplate(supabase, groupId, templateId);
+  revalidatePath("/settings");
+}
+
+export async function saveCardAsTemplateAction(
+  groupId: string,
+  cardId: string,
+  templateName: string
+) {
+  const { supabase } = await requireUserActor();
+  const tpl = await cardService.saveCardAsTemplate(supabase, groupId, cardId, templateName);
+  revalidatePath("/settings");
   return tpl;
 }
 
@@ -256,6 +313,7 @@ export async function updateCardAction(
     assigneeIds?: string[];
     assignedAgentId?: string | null;
     labelIds?: string[];
+    categoryIds?: string[];
   }
 ) {
   const { supabase, actor } = await requireUserActor();

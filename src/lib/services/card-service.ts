@@ -8,7 +8,7 @@ import {
   nextFractionalPosition,
   type ActorContext,
 } from "./context";
-import { getGroupDirectory, hydrateCardsForBoard } from "./workspace-service";
+import { createCardTemplate, getGroupDirectory, hydrateCardsForBoard } from "./workspace-service";
 import type {
   CardFull,
   CardPriority,
@@ -25,6 +25,7 @@ export interface SearchCardsParams {
   swimlane?: string;
   assignee?: string;
   label?: string;
+  category?: string;
   scheduledFrom?: string;
   scheduledTo?: string;
   includeArchived?: boolean;
@@ -49,7 +50,8 @@ export async function getCardFull(
     [cardRow as Record<string, unknown>],
     directory.members,
     directory.agents,
-    directory.labels
+    directory.labels,
+    directory.categories
   );
 
   return hydrated[0];
@@ -99,7 +101,8 @@ export async function searchCards(
     (cardRows ?? []) as Record<string, unknown>[],
     directory.members,
     directory.agents,
-    directory.labels
+    directory.labels,
+    directory.categories
   );
 
   if (params.column) {
@@ -153,6 +156,13 @@ export async function searchCards(
     );
   }
 
+  if (params.category) {
+    const target = params.category.trim().toLowerCase();
+    cards = cards.filter((c) =>
+      c.categories.some((cat) => cat.id === params.category || cat.name.toLowerCase() === target)
+    );
+  }
+
   if (params.query) {
     const q = params.query.trim().toLowerCase();
     cards = cards.filter(
@@ -181,6 +191,7 @@ export interface CreateCardInput {
   assigneeIds?: string[];
   assignedAgentId?: string | null;
   labelIds?: string[];
+  categoryIds?: string[];
   templateId?: string | null;
   copyFields?: Array<{
     field_key: string;
@@ -211,6 +222,8 @@ export async function createCard(
 
   // Optional template merge
   let labelIds = [...(input.labelIds ?? [])];
+  let categoryIds = [...(input.categoryIds ?? [])];
+  let descriptionText = input.description ?? "";
   const copyFieldsToCreate = [...(input.copyFields ?? [])];
   let checklistsToCreate = [...(input.checklists ?? [])];
 
@@ -224,6 +237,10 @@ export async function createCard(
 
     if (tpl) {
       labelIds = [...new Set([...labelIds, ...((tpl.default_label_ids as string[]) ?? [])])];
+      categoryIds = [...new Set([...categoryIds, ...((tpl.default_category_ids as string[]) ?? [])])];
+      if (!descriptionText.trim() && typeof tpl.default_description === "string" && tpl.default_description) {
+        descriptionText = tpl.default_description;
+      }
       const existingKeys = new Set(copyFieldsToCreate.map((cf) => cf.field_key));
       const tplFields = (tpl.default_copy_fields as TemplateCopyFieldDef[]) ?? [];
       for (const f of tplFields) {
@@ -231,7 +248,7 @@ export async function createCard(
           copyFieldsToCreate.push({
             field_key: f.field_key,
             label: f.label,
-            content: "",
+            content: f.default_value ?? "",
             field_type: f.field_type,
             char_limit: f.char_limit,
           });
@@ -252,7 +269,7 @@ export async function createCard(
       swimlane_id: input.swimlaneId ?? null,
       position,
       title: input.title.trim(),
-      description: input.description ?? "",
+      description: descriptionText,
       priority: input.priority ?? "medium",
       scheduled_at: input.scheduledAt ?? null,
       has_specific_time: input.hasSpecificTime ?? false,
@@ -278,6 +295,14 @@ export async function createCard(
   if (labelIds.length > 0) {
     parallelInserts.push(
       db.from("card_labels").insert(labelIds.map((lid) => ({ card_id: card.id, label_id: lid })))
+    );
+  }
+
+  if (categoryIds.length > 0) {
+    parallelInserts.push(
+      db
+        .from("card_categories")
+        .insert(categoryIds.map((cid) => ({ card_id: card.id, category_id: cid })))
     );
   }
 
@@ -380,6 +405,7 @@ export async function updateCard(
     assigneeIds?: string[];
     assignedAgentId?: string | null;
     labelIds?: string[];
+    categoryIds?: string[];
   }
 ): Promise<CardFull> {
   const existing = await assertCardInGroup(db, cardId, groupId);
@@ -438,6 +464,15 @@ export async function updateCard(
     if (patch.labelIds.length > 0) {
       await db.from("card_labels").insert(
         patch.labelIds.map((lid) => ({ card_id: cardId, label_id: lid }))
+      );
+    }
+  }
+
+  if (patch.categoryIds !== undefined) {
+    await db.from("card_categories").delete().eq("card_id", cardId);
+    if (patch.categoryIds.length > 0) {
+      await db.from("card_categories").insert(
+        patch.categoryIds.map((cid) => ({ card_id: cardId, category_id: cid }))
       );
     }
   }
@@ -910,4 +945,31 @@ export async function getCalendarSchedule(
   }
 
   return { scheduled, unscheduled };
+}
+
+export async function saveCardAsTemplate(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  templateName: string
+) {
+  const card = await getCardFull(db, groupId, cardId);
+  return createCardTemplate(db, groupId, {
+    boardId: card.board_id,
+    name: templateName,
+    defaultDescription: card.description,
+    defaultLabelIds: card.labels.map((l) => l.id),
+    defaultCategoryIds: card.categories.map((c) => c.id),
+    defaultCopyFields: card.copy_fields.map((cf) => ({
+      field_key: cf.field_key,
+      label: cf.label,
+      field_type: cf.field_type,
+      char_limit: cf.char_limit,
+      default_value: cf.content,
+    })),
+    defaultChecklists: card.checklists.map((cl) => ({
+      title: cl.title,
+      items: cl.items.map((item) => item.text),
+    })),
+  });
 }

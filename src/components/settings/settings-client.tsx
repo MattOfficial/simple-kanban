@@ -6,12 +6,14 @@ import {
   Bot,
   Check,
   Copy,
+  FolderKanban,
   HardDrive,
   KeyRound,
   MessageSquare,
   Plus,
   Send,
   Tag,
+  Trash2,
   UserPlus,
 } from "lucide-react";
 import {
@@ -21,8 +23,11 @@ import {
 import {
   addMemberAction,
   createAgentTokenAction,
+  createCategoryAction,
   createLabelAction,
   createTemplateAction,
+  deleteCategoryAction,
+  deleteTemplateAction,
   revokeAgentTokenAction,
   testTelegramAction,
   updateGroupTelegramAction,
@@ -35,6 +40,7 @@ import type {
   AgentRole,
   Board,
   CardTemplate,
+  Category,
   CopyFieldType,
   Group,
   GroupMember,
@@ -52,6 +58,7 @@ interface SettingsClientProps {
   members: GroupMember[];
   agents: AgentIdentity[];
   labels: Label[];
+  categories: Category[];
   templates: CardTemplate[];
   storageBytesUsed: number;
   notifications: NotificationItem[];
@@ -67,6 +74,7 @@ export function SettingsClient({
   members,
   agents,
   labels,
+  categories,
   templates,
   storageBytesUsed,
   notifications,
@@ -94,10 +102,14 @@ export function SettingsClient({
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Labels & Templates
+  // Categories, Labels & Templates
+  const [catName, setCatName] = useState("");
+  const [catColor, setCatColor] = useState("#10b981");
   const [labelName, setLabelName] = useState("");
   const [labelColor, setLabelColor] = useState("#6366f1");
+  const [tplBoardId, setTplBoardId] = useState(boards[0]?.id ?? "");
   const [tplName, setTplName] = useState("");
+  const [tplDesc, setTplDesc] = useState("");
   const [tplFieldsRaw, setTplFieldsRaw] = useState(
     "On-Screen Hook (short_text)\nCaption (multiline)\nHashtags (hashtags)"
   );
@@ -536,136 +548,315 @@ export function SettingsClient({
           </form>
         </section>
 
-        {/* 4. Labels, Templates & Storage Quota */}
+        {/* 4. Categories, Labels, Templates & Storage Quota */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
             <div className="flex items-center gap-2">
-              <Tag className="h-4 w-4 text-[var(--primary)]" />
-              <h2 className="text-sm font-semibold">Labels &amp; Card Templates</h2>
+              <FolderKanban className="h-4 w-4 text-[var(--primary)]" />
+              <h2 className="text-sm font-semibold">Categories, Labels &amp; Card Templates</h2>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {labels.map((lb) => (
-                <span
-                  key={lb.id}
-                  className="px-2.5 py-1 rounded-lg text-xs font-semibold"
-                  style={{
-                    backgroundColor: `${lb.color}22`,
-                    color: lb.color,
-                    border: `1px solid ${lb.color}55`,
-                  }}
-                >
-                  {lb.name}
-                </span>
-              ))}
-            </div>
+            {/* Categories */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-[var(--muted)]">
+                Categories ({categories.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {categories.length === 0 && (
+                  <span className="text-[11px] text-[var(--muted)]">
+                    No categories yet (e.g., Sponsorship, Tutorial,Vlog, Ad Read).
+                  </span>
+                )}
+                {categories.map((cat) => (
+                  <span
+                    key={cat.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    style={{
+                      backgroundColor: `${cat.color}22`,
+                      color: cat.color,
+                      border: `1px solid ${cat.color}55`,
+                    }}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: cat.color }}
+                    />
+                    {cat.name}
+                    <button
+                      type="button"
+                      title="Delete category"
+                      onClick={async () => {
+                        try {
+                          await deleteCategoryAction(activeGroup.id, cat.id);
+                          router.refresh();
+                          showToast(`Deleted category "${cat.name}"`);
+                        } catch (err) {
+                          showToast(
+                            err instanceof Error ? err.message : "Failed to delete category",
+                            "error"
+                          );
+                        }
+                      }}
+                      className="opacity-70 hover:opacity-100"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
 
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!labelName.trim()) return;
-                await createLabelAction(activeGroup.id, labelName, labelColor);
-                setLabelName("");
-                router.refresh();
-                showToast("Created label");
-              }}
-              className="flex gap-2 text-xs"
-            >
-              <input
-                type="text"
-                required
-                value={labelName}
-                onChange={(e) => setLabelName(e.target.value)}
-                placeholder="Label (e.g., IG Reel, YT Short)"
-                className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
-              />
-              <input
-                type="color"
-                value={labelColor}
-                onChange={(e) => setLabelColor(e.target.value)}
-                className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
-              />
-              <button
-                type="submit"
-                className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            </form>
-
-            {boards[0] && (
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!tplName.trim()) return;
-                  const parsedFields = tplFieldsRaw
-                    .split("\n")
-                    .map((line) => line.trim())
-                    .filter(Boolean)
-                    .map((line) => {
-                      const match = line.match(/^(.*?)\((short_text|multiline|hashtags|tags_csv)\)$/i);
-                      const label = (match ? match[1] : line).trim();
-                      const field_type = (
-                        match ? match[2].toLowerCase() : "multiline"
-                      ) as CopyFieldType;
-                      return {
-                        field_key: label.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
-                        label,
-                        field_type,
-                        char_limit: null,
-                      };
-                    });
-
-                  const checklistItems = tplCheckRaw
-                    .split("\n")
-                    .map((l) => l.trim())
-                    .filter(Boolean);
-
-                  await createTemplateAction(activeGroup.id, {
-                    boardId: boards[0].id,
-                    name: tplName,
-                    defaultCopyFields: parsedFields,
-                    defaultChecklists:
-                      checklistItems.length > 0
-                        ? [{ title: "Production Checklist", items: checklistItems }]
-                        : [],
-                  });
-                  setTplName("");
-                  router.refresh();
-                  showToast("Created card template");
+                  if (!catName.trim()) return;
+                  try {
+                    await createCategoryAction(activeGroup.id, catName, catColor);
+                    setCatName("");
+                    router.refresh();
+                    showToast("Created category");
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : "Failed to create category",
+                      "error"
+                    );
+                  }
                 }}
-                className="space-y-2 pt-3 border-t border-[var(--border)] text-xs"
+                className="flex gap-2 text-xs"
               >
-                <div className="font-semibold text-[var(--muted)]">
-                  New Card Template ({templates.length} saved)
-                </div>
                 <input
                   type="text"
                   required
-                  value={tplName}
-                  onChange={(e) => setTplName(e.target.value)}
-                  placeholder="Template Name (e.g., Instagram Reel)"
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  value={catName}
+                  onChange={(e) => setCatName(e.target.value)}
+                  placeholder="Category (e.g., Tutorial, Sponsorship, Podcast)"
+                  className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
                 />
-                <textarea
-                  rows={3}
-                  value={tplFieldsRaw}
-                  onChange={(e) => setTplFieldsRaw(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
-                />
-                <textarea
-                  rows={3}
-                  value={tplCheckRaw}
-                  onChange={(e) => setTplCheckRaw(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                <input
+                  type="color"
+                  value={catColor}
+                  onChange={(e) => setCatColor(e.target.value)}
+                  className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
                 />
                 <button
                   type="submit"
-                  className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold hover:border-[var(--primary)]"
+                  className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
                 >
-                  Save Card Template
+                  <Plus className="h-4 w-4" />
                 </button>
               </form>
+            </div>
+
+            {/* Labels */}
+            <div className="space-y-2 pt-3 border-t border-[var(--border)]">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+                <Tag className="h-3.5 w-3.5" />
+                Labels ({labels.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {labels.map((lb) => (
+                  <span
+                    key={lb.id}
+                    className="px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    style={{
+                      backgroundColor: `${lb.color}22`,
+                      color: lb.color,
+                      border: `1px solid ${lb.color}55`,
+                    }}
+                  >
+                    {lb.name}
+                  </span>
+                ))}
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!labelName.trim()) return;
+                  try {
+                    await createLabelAction(activeGroup.id, labelName, labelColor);
+                    setLabelName("");
+                    router.refresh();
+                    showToast("Created label");
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : "Failed to create label",
+                      "error"
+                    );
+                  }
+                }}
+                className="flex gap-2 text-xs"
+              >
+                <input
+                  type="text"
+                  required
+                  value={labelName}
+                  onChange={(e) => setLabelName(e.target.value)}
+                  placeholder="Label (e.g., IG Reel, YT Short)"
+                  className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                />
+                <input
+                  type="color"
+                  value={labelColor}
+                  onChange={(e) => setLabelColor(e.target.value)}
+                  className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </form>
+            </div>
+
+            {boards.length > 0 && (
+              <div className="space-y-3 pt-3 border-t border-[var(--border)] text-xs">
+                <div className="font-semibold text-[var(--muted)]">
+                  Card Templates ({templates.length} saved) — or manage directly inside any Board&apos;s Templates modal
+                </div>
+
+                {templates.length > 0 && (
+                  <div className="space-y-1.5">
+                    {templates.map((tpl) => {
+                      const bName = boards.find((b) => b.id === tpl.board_id)?.name ?? "Board";
+                      return (
+                        <div
+                          key={tpl.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">{tpl.name}</div>
+                            <div className="text-[11px] text-[var(--muted)]">
+                              {bName} · {tpl.default_copy_fields.length} copy field(s) ·{" "}
+                              {tpl.default_checklists.length} checklist(s)
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await deleteTemplateAction(activeGroup.id, tpl.id);
+                                router.refresh();
+                                showToast(`Deleted template "${tpl.name}"`);
+                              } catch (err) {
+                                showToast(
+                                  err instanceof Error ? err.message : "Failed to delete template",
+                                  "error"
+                                );
+                              }
+                            }}
+                            className="p-1.5 rounded-lg text-[var(--muted)] hover:text-red-500"
+                            title="Delete template"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!tplName.trim() || !tplBoardId) return;
+                    try {
+                      const parsedFields = tplFieldsRaw
+                        .split("\n")
+                        .map((line) => line.trim())
+                        .filter(Boolean)
+                        .map((line) => {
+                          const match = line.match(
+                            /^(.*?)\((short_text|multiline|hashtags|tags_csv)\)$/i
+                          );
+                          const label = (match ? match[1] : line).trim();
+                          const field_type = (
+                            match ? match[2].toLowerCase() : "multiline"
+                          ) as CopyFieldType;
+                          return {
+                            field_key: label.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+                            label,
+                            field_type,
+                            char_limit: null,
+                          };
+                        });
+
+                      const checklistItems = tplCheckRaw
+                        .split("\n")
+                        .map((l) => l.trim())
+                        .filter(Boolean);
+
+                      await createTemplateAction(activeGroup.id, {
+                        boardId: tplBoardId,
+                        name: tplName,
+                        defaultDescription: tplDesc,
+                        defaultCopyFields: parsedFields,
+                        defaultChecklists:
+                          checklistItems.length > 0
+                            ? [{ title: "Production Checklist", items: checklistItems }]
+                            : [],
+                      });
+                      setTplName("");
+                      setTplDesc("");
+                      router.refresh();
+                      showToast("Created card template");
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to create template",
+                        "error"
+                      );
+                    }
+                  }}
+                  className="space-y-2"
+                >
+                  <div className="flex gap-2">
+                    <select
+                      value={tplBoardId}
+                      onChange={(e) => setTplBoardId(e.target.value)}
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                    >
+                      {boards.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      required
+                      value={tplName}
+                      onChange={(e) => setTplName(e.target.value)}
+                      placeholder="Template Name (e.g., Instagram Reel)"
+                      className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={tplDesc}
+                    onChange={(e) => setTplDesc(e.target.value)}
+                    placeholder="Default description / brief notes (optional)"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                  />
+                  <textarea
+                    rows={3}
+                    value={tplFieldsRaw}
+                    onChange={(e) => setTplFieldsRaw(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                  />
+                  <textarea
+                    rows={3}
+                    value={tplCheckRaw}
+                    onChange={(e) => setTplCheckRaw(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold hover:border-[var(--primary)]"
+                  >
+                    Save Card Template
+                  </button>
+                </form>
+              </div>
             )}
           </section>
 

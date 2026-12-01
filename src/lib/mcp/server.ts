@@ -21,11 +21,12 @@ function errorResult(message: string) {
 
 const SERVER_INSTRUCTIONS = `You are connected to Simple Kanban, a YouTube & Instagram creator workflow board.
 Follow these rules:
-1. Always call get_workspace_context first so you know existing boards, columns, custom swimlanes, team members, AI agents, labels, and card templates.
+1. Always call get_workspace_context first so you know existing boards, columns, custom swimlanes, team members, AI agents, labels, categories, and card templates.
 2. Fresh boards start with ZERO default columns or swimlanes. If the board is empty and the user asks you to set up or organize their board, use create_column and create_swimlane first.
 3. Store user-copyable social content (titles, hooks, captions, hashtags, descriptions, pinned comments) inside copy_fields using clear field_key values (e.g., yt_title, yt_description, hook, caption, hashtags) so teammates can copy them in 1 tap on phone or desktop.
-4. Set scheduled_at (ISO datetime) whenever a publish date is known so the ticket appears on the Calendar view.
-5. To check tickets assigned to your own AI queue, call search_cards with assignee set to your agent name.`;
+4. Use categories (via create_category and create_card/update_card categories) and card templates (list_templates, create_template, or create_card template) to organize and standardize recurring content formats.
+5. Set scheduled_at (ISO datetime) whenever a publish date is known so the ticket appears on the Calendar view.
+6. To check tickets assigned to your own AI queue, call search_cards with assignee set to your agent name.`;
 
 export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAgent) {
   const server = new McpServer(
@@ -66,7 +67,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     "get_workspace_context",
     {
       description:
-        "Inspect the group's boards, columns, custom swimlanes, members, active AI agents, labels, and card templates. Call this first.",
+        "Inspect the group's boards, columns, custom swimlanes, members, active AI agents, labels, categories, and card templates. Call this first.",
       inputSchema: {
         board_id: z.string().uuid().optional().describe("Optional specific board UUID"),
       },
@@ -254,12 +255,126 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     }
   );
 
+  server.registerTool(
+    "create_category",
+    {
+      description:
+        "Create a group-level card category (e.g., 'Tutorial', 'Sponsorship', 'Vlog', 'Ad Read').",
+      inputSchema: {
+        name: z.string().min(1).max(40),
+        color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#10b981"),
+      },
+    },
+    async ({ name, color }) => {
+      try {
+        requireWrite();
+        const category = await workspaceService.createCategory(db, auth.groupId, name, color);
+        return jsonResult(category);
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : "Failed to create category");
+      }
+    }
+  );
+
+  server.registerTool(
+    "list_templates",
+    {
+      description: "List reusable card templates configured for a board.",
+      inputSchema: {
+        board_id: z.string().uuid().optional(),
+      },
+    },
+    async ({ board_id }) => {
+      try {
+        const boardId = await resolveBoardId(board_id);
+        const ctx = await workspaceService.getWorkspaceContextForGroup(db, auth.groupId, boardId);
+        return jsonResult({ board_id: boardId, templates: ctx.templates });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : "Failed to list templates");
+      }
+    }
+  );
+
+  server.registerTool(
+    "create_template",
+    {
+      description:
+        "Create a reusable template card with default description, categories, labels, 1-click copy fields, and checklist items.",
+      inputSchema: {
+        board_id: z.string().uuid().optional(),
+        name: z.string().min(1).max(80),
+        default_description: z.string().optional().default(""),
+        default_categories: z
+          .array(z.string())
+          .optional()
+          .describe("Category names or UUIDs to apply automatically"),
+        default_labels: z
+          .array(z.string())
+          .optional()
+          .describe("Label names or UUIDs to apply automatically"),
+        default_copy_fields: z
+          .array(
+            z.object({
+              field_key: z.string(),
+              label: z.string(),
+              field_type: z
+                .enum(["short_text", "multiline", "hashtags", "tags_csv"])
+                .optional()
+                .default("multiline"),
+              char_limit: z.number().int().positive().nullable().optional(),
+              default_value: z.string().optional(),
+            })
+          )
+          .optional()
+          .default([]),
+        default_checklists: z
+          .array(z.object({ title: z.string(), items: z.array(z.string()) }))
+          .optional()
+          .default([]),
+      },
+    },
+    async (args) => {
+      try {
+        requireAdmin();
+        const boardId = await resolveBoardId(args.board_id);
+        const ctx = await workspaceService.getWorkspaceContextForGroup(db, auth.groupId, boardId);
+
+        const defaultCategoryIds: string[] = [];
+        for (const cat of args.default_categories ?? []) {
+          const lower = cat.trim().toLowerCase();
+          const match = ctx.categories.find((c) => c.id === cat || c.name.toLowerCase() === lower);
+          if (match) defaultCategoryIds.push(match.id);
+        }
+
+        const defaultLabelIds: string[] = [];
+        for (const lb of args.default_labels ?? []) {
+          const lower = lb.trim().toLowerCase();
+          const match = ctx.labels.find((l) => l.id === lb || l.name.toLowerCase() === lower);
+          if (match) defaultLabelIds.push(match.id);
+        }
+
+        const tpl = await workspaceService.createCardTemplate(db, auth.groupId, {
+          boardId,
+          name: args.name,
+          defaultDescription: args.default_description,
+          defaultCategoryIds,
+          defaultLabelIds,
+          defaultCopyFields: args.default_copy_fields,
+          defaultChecklists: args.default_checklists,
+        });
+        return jsonResult(tpl);
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : "Failed to create template");
+      }
+    }
+  );
+
   // 3. Card Search & Inspection
   server.registerTool(
     "search_cards",
     {
       description:
-        "Search tickets across title, description, and copy fields. Filter by column, swimlane, assignee (human email/name or AI agent name or 'unassigned'), label, or scheduled date range.",
+        "Search tickets across title, description, and copy fields. Filter by column, swimlane, assignee (human email/name or AI agent name or 'unassigned'), label, category, or scheduled date range.",
       inputSchema: {
         board_id: z.string().uuid().optional(),
         query: z.string().optional(),
@@ -267,6 +382,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         swimlane: z.string().optional().describe("Swimlane UUID or exact name"),
         assignee: z.string().optional().describe("Email, display name, AI agent name, or 'unassigned'"),
         label: z.string().optional(),
+        category: z.string().optional().describe("Category UUID or exact name"),
         scheduled_from: z.string().optional().describe("ISO date/datetime"),
         scheduled_to: z.string().optional().describe("ISO date/datetime"),
         include_archived: z.boolean().optional().default(false),
@@ -282,6 +398,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           swimlane: args.swimlane,
           assignee: args.assignee,
           label: args.label,
+          category: args.category,
           scheduledFrom: args.scheduled_from,
           scheduledTo: args.scheduled_to,
           includeArchived: args.include_archived,
@@ -316,7 +433,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     "create_card",
     {
       description:
-        "Create a rich ticket with column, optional swimlane, assignees, labels, copyable fields (title/hook/caption/hashtags), checklists, links, and scheduled publish date.",
+        "Create a rich ticket with column, optional swimlane, template, categories, labels, assignees, copyable fields (title/hook/caption/hashtags), checklists, links, and scheduled publish date.",
       inputSchema: {
         board_id: z.string().uuid().optional(),
         column: z.string().min(1).describe("Target column ID or exact name"),
@@ -329,6 +446,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         assignees: z.array(z.string()).optional().describe("Emails, display names, or user IDs"),
         assigned_agent: z.string().optional().describe("Optional AI agent name or ID"),
         labels: z.array(z.string()).optional().describe("Label names or IDs"),
+        categories: z.array(z.string()).optional().describe("Category names or IDs"),
         template: z.string().optional().describe("Optional template name or ID"),
         copy_fields: z
           .array(
@@ -405,6 +523,13 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           if (match) labelIds.push(match.id);
         }
 
+        const categoryIds: string[] = [];
+        for (const cat of args.categories ?? []) {
+          const lower = cat.trim().toLowerCase();
+          const match = ctx.categories.find((c) => c.id === cat || c.name.toLowerCase() === lower);
+          if (match) categoryIds.push(match.id);
+        }
+
         let templateId: string | null = null;
         if (args.template) {
           const lower = args.template.trim().toLowerCase();
@@ -426,6 +551,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           assigneeIds,
           assignedAgentId,
           labelIds,
+          categoryIds,
           templateId,
           copyFields: args.copy_fields,
           checklists: args.checklists,
@@ -442,7 +568,8 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
   server.registerTool(
     "update_card",
     {
-      description: "Update a card's title, description, priority, schedule date, assignees, labels, or archive status.",
+      description:
+        "Update a card's title, description, priority, schedule date, assignees, labels, categories, or archive status.",
       inputSchema: {
         card_id: z.string().uuid(),
         title: z.string().min(1).max(200).optional(),
@@ -453,6 +580,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         is_archived: z.boolean().optional(),
         assignees: z.array(z.string()).optional(),
         labels: z.array(z.string()).optional(),
+        categories: z.array(z.string()).optional().describe("Category names or IDs (replaces existing)"),
       },
     },
     async (args) => {
@@ -485,6 +613,16 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           }
         }
 
+        let categoryIds: string[] | undefined;
+        if (args.categories !== undefined) {
+          categoryIds = [];
+          for (const cat of args.categories) {
+            const lower = cat.trim().toLowerCase();
+            const match = ctx.categories.find((c) => c.id === cat || c.name.toLowerCase() === lower);
+            if (match) categoryIds.push(match.id);
+          }
+        }
+
         const card = await cardService.updateCard(db, auth.groupId, actor, args.card_id, {
           title: args.title,
           description: args.description,
@@ -494,6 +632,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           isArchived: args.is_archived,
           assigneeIds,
           labelIds,
+          categoryIds,
         });
         return jsonResult(card);
       } catch (err) {

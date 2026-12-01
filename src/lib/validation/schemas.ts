@@ -58,6 +58,7 @@ export const createCardSchema = z.object({
   assigneeIds: z.array(z.string().uuid()).optional().default([]),
   assignedAgentId: z.string().uuid().nullable().optional(),
   labelIds: z.array(z.string().uuid()).optional().default([]),
+  categoryIds: z.array(z.string().uuid()).optional().default([]),
   templateId: z.string().uuid().nullable().optional(),
   copyFields: z.array(copyFieldInputSchema).optional().default([]),
   checklists: z
@@ -94,6 +95,7 @@ export const updateCardSchema = z.object({
   assigneeIds: z.array(z.string().uuid()).optional(),
   assignedAgentId: z.string().uuid().nullable().optional(),
   labelIds: z.array(z.string().uuid()).optional(),
+  categoryIds: z.array(z.string().uuid()).optional(),
 });
 
 export const createLinkSchema = z.object({
@@ -107,10 +109,18 @@ export const createLabelSchema = z.object({
   color: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, "Must be a 6-digit hex color"),
 });
 
+export const createCategorySchema = z.object({
+  groupId: z.string().uuid(),
+  name: z.string().trim().min(1).max(40),
+  color: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, "Must be a 6-digit hex color"),
+});
+
 export const createTemplateSchema = z.object({
   boardId: z.string().uuid(),
   name: z.string().trim().min(1).max(80),
+  defaultDescription: z.string().max(25000).optional().default(""),
   defaultLabelIds: z.array(z.string().uuid()).optional().default([]),
+  defaultCategoryIds: z.array(z.string().uuid()).optional().default([]),
   defaultCopyFields: z
     .array(
       z.object({
@@ -118,6 +128,7 @@ export const createTemplateSchema = z.object({
         label: z.string().trim().min(1).max(80),
         field_type: z.enum(["short_text", "multiline", "hashtags", "tags_csv"]).default("multiline"),
         char_limit: z.number().int().positive().nullable().optional(),
+        default_value: z.string().max(15000).optional(),
       })
     )
     .optional()

@@ -21,6 +21,7 @@ export async function GET(request: NextRequest) {
     swimlane: sp.get("swimlane") || undefined,
     assignee: sp.get("assignee") || undefined,
     label: sp.get("label") || undefined,
+    category: sp.get("category") || undefined,
     scheduledFrom: sp.get("scheduledFrom") || undefined,
     scheduledTo: sp.get("scheduledTo") || undefined,
     limit: sp.get("limit") ? Number(sp.get("limit")) : undefined,
@@ -45,6 +46,8 @@ export async function POST(request: NextRequest) {
       hasSpecificTime?: boolean;
       assignees?: string[];
       labels?: string[];
+      categories?: string[];
+      templateId?: string | null;
       copyFields?: Array<{
         field_key: string;
         label: string;
@@ -96,6 +99,13 @@ export async function POST(request: NextRequest) {
       if (match) labelIds.push(match.id);
     }
 
+    const categoryIds: string[] = [];
+    for (const cat of body.categories ?? []) {
+      const lower = cat.trim().toLowerCase();
+      const match = ctx.categories.find((c) => c.id === cat || c.name.toLowerCase() === lower);
+      if (match) categoryIds.push(match.id);
+    }
+
     const card = await createCard(db, gate.auth.groupId, gate.actor, {
       boardId: ctx.active_board.id,
       columnId: col.id,
@@ -107,6 +117,8 @@ export async function POST(request: NextRequest) {
       hasSpecificTime: body.hasSpecificTime,
       assigneeIds,
       labelIds,
+      categoryIds,
+      templateId: body.templateId ?? null,
       copyFields: body.copyFields,
       checklists: body.checklists,
       links: body.links,

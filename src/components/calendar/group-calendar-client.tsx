@@ -9,6 +9,7 @@ import type {
   AgentIdentity,
   Board,
   CardFull,
+  Category,
   Column,
   Group,
   GroupMember,
@@ -28,6 +29,7 @@ interface GroupCalendarClientProps {
   members: GroupMember[];
   agents: AgentIdentity[];
   labels: Label[];
+  categories: Category[];
   cards: CardFull[];
   notifications: NotificationItem[];
 }
@@ -42,6 +44,7 @@ export function GroupCalendarClient({
   members,
   agents,
   labels,
+  categories,
   cards,
   notifications,
 }: GroupCalendarClientProps) {
@@ -141,6 +144,7 @@ export function GroupCalendarClient({
           members={members}
           agents={agents}
           labels={labels}
+          categories={categories}
           onClose={() => setOpenCardId(null)}
           onRefresh={() => router.refresh()}
         />

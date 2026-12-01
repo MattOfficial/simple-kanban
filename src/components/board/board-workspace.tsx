@@ -7,6 +7,7 @@ import {
   Bot,
   Calendar,
   Kanban,
+  LayoutTemplate,
   List as ListIcon,
   Loader2,
   Plus,
@@ -17,6 +18,7 @@ import {
 import { createClient } from "@/lib/supabase/client";
 import {
   createCardAction,
+  createCategoryAction,
   createColumnAction,
   createSwimlaneAction,
   deleteColumnAction,
@@ -27,6 +29,7 @@ import {
 import { AppShell } from "@/components/navigation/app-shell";
 import { DesktopKanban, type GroupByMode } from "@/components/board/desktop-kanban";
 import { MobileKanban } from "@/components/board/mobile-kanban";
+import { TemplatesModal } from "@/components/board/templates-modal";
 import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { useToast } from "@/components/ui/toast";
@@ -34,6 +37,8 @@ import { formatScheduledBadge } from "@/lib/utils";
 import type {
   BoardWorkspaceData,
   CardFull,
+  CardTemplate,
+  Category,
   Column,
   NotificationItem,
   Profile,
@@ -69,8 +74,10 @@ export function BoardWorkspace({
   const [sortBy, setSortBy] = useState<SortMode>("manual");
   const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
   const [labelFilter, setLabelFilter] = useState<string>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [openCardId, setOpenCardId] = useState<string | null>(() => searchParams.get("card"));
+  const [templatesOpen, setTemplatesOpen] = useState(false);
 
   // Empty board onboarding & New Card modal states
   const [newColName, setNewColName] = useState("");
@@ -79,11 +86,16 @@ export function BoardWorkspace({
   const [createCardOpen, setCreateCardOpen] = useState(false);
   const [creatingCard, setCreatingCard] = useState(false);
   const [newCardTitle, setNewCardTitle] = useState("");
+  const [newCardDescription, setNewCardDescription] = useState("");
   const [newCardColId, setNewCardColId] = useState(initialData.columns[0]?.id ?? "");
   const [newCardLaneId, setNewCardLaneId] = useState<string>("");
   const [newCardTemplateId, setNewCardTemplateId] = useState<string>("");
+  const [newCardCategoryIds, setNewCardCategoryIds] = useState<string[]>([]);
   const [newCardAssignees, setNewCardAssignees] = useState<string[]>([]);
   const [newCardDate, setNewCardDate] = useState("");
+  const [quickCatName, setQuickCatName] = useState("");
+  const [quickCatColor, setQuickCatColor] = useState("#10b981");
+  const [creatingQuickCat, setCreatingQuickCat] = useState(false);
 
   const [pendingOps, setPendingOps] = useState(0);
   const lastLocalMutationRef = useRef<number>(0);
@@ -151,13 +163,28 @@ export function BoardWorkspace({
         { event: "*", schema: "public", table: "card_copy_fields" },
         scheduleRefresh
       )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "card_categories" },
+        scheduleRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "categories", filter: `group_id=eq.${data.group.id}` },
+        scheduleRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "card_templates", filter: `board_id=eq.${data.board.id}` },
+        scheduleRefresh
+      )
       .subscribe();
 
     return () => {
       if (timer) clearTimeout(timer);
       void supabase.removeChannel(channel);
     };
-  }, [data.board.id, router]);
+  }, [data.board.id, data.group.id, router]);
 
   const filteredAndSortedCards = useMemo(() => {
     let list = [...data.cards];
@@ -177,12 +204,17 @@ export function BoardWorkspace({
       list = list.filter((c) => c.labels.some((l) => l.id === labelFilter));
     }
 
+    if (categoryFilter !== "all") {
+      list = list.filter((c) => c.categories.some((cat) => cat.id === categoryFilter));
+    }
+
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
       list = list.filter(
         (c) =>
           c.title.toLowerCase().includes(q) ||
           c.description.toLowerCase().includes(q) ||
+          c.categories.some((cat) => cat.name.toLowerCase().includes(q)) ||
           c.copy_fields.some(
             (cf) => cf.content.toLowerCase().includes(q) || cf.label.toLowerCase().includes(q)
           )
@@ -218,7 +250,93 @@ export function BoardWorkspace({
     }
 
     return list;
-  }, [data.cards, assigneeFilter, labelFilter, searchQuery, sortBy, profile.id]);
+  }, [data.cards, assigneeFilter, labelFilter, categoryFilter, searchQuery, sortBy, profile.id]);
+
+  const handleCategoryCreated = useCallback((cat: Category) => {
+    setData((prev) => ({
+      ...prev,
+      categories: prev.categories.some((c) => c.id === cat.id)
+        ? prev.categories
+        : [...prev.categories, cat].sort((a, b) => a.name.localeCompare(b.name)),
+    }));
+  }, []);
+
+  const handleTemplateCreated = useCallback((tpl: CardTemplate) => {
+    setData((prev) => ({
+      ...prev,
+      templates: [...prev.templates, tpl].sort((a, b) => a.name.localeCompare(b.name)),
+    }));
+  }, []);
+
+  const handleTemplateUpdated = useCallback((tpl: CardTemplate) => {
+    setData((prev) => ({
+      ...prev,
+      templates: prev.templates
+        .map((t) => (t.id === tpl.id ? tpl : t))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    }));
+  }, []);
+
+  const handleTemplateDeleted = useCallback((templateId: string) => {
+    setData((prev) => ({
+      ...prev,
+      templates: prev.templates.filter((t) => t.id !== templateId),
+    }));
+  }, []);
+
+  function applyTemplateSelection(templateId: string) {
+    setNewCardTemplateId(templateId);
+    if (!templateId) return;
+    const tpl = data.templates.find((t) => t.id === templateId);
+    if (!tpl) return;
+    if (tpl.default_category_ids?.length) {
+      setNewCardCategoryIds((prev) => [
+        ...new Set([...prev, ...tpl.default_category_ids]),
+      ]);
+    }
+    if (!newCardDescription.trim() && tpl.default_description) {
+      setNewCardDescription(tpl.default_description);
+    }
+  }
+
+  function openNewCardModal(templateId = "") {
+    setNewCardColId(data.columns[0]?.id ?? "");
+    setNewCardLaneId("");
+    setNewCardDescription("");
+    setNewCardCategoryIds([]);
+    setNewCardAssignees([]);
+    setNewCardDate("");
+    setNewCardTemplateId("");
+    if (templateId) {
+      const tpl = data.templates.find((t) => t.id === templateId);
+      if (tpl) {
+        setNewCardTemplateId(tpl.id);
+        setNewCardDescription(tpl.default_description ?? "");
+        setNewCardCategoryIds([...(tpl.default_category_ids ?? [])]);
+      }
+    }
+    setCreateCardOpen(true);
+  }
+
+  async function handleQuickAddCategory(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = quickCatName.trim();
+    if (!trimmed || creatingQuickCat) return;
+    setCreatingQuickCat(true);
+    try {
+      const cat = await withSync(() =>
+        createCategoryAction(data.group.id, trimmed, quickCatColor)
+      );
+      handleCategoryCreated(cat);
+      setNewCardCategoryIds((prev) => [...new Set([...prev, cat.id])]);
+      setQuickCatName("");
+      showToast(`Created category "${cat.name}"`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to create category", "error");
+    } finally {
+      setCreatingQuickCat(false);
+    }
+  }
 
   const activeCard = useMemo(
     () => (openCardId ? data.cards.find((c) => c.id === openCardId) ?? null : null),
@@ -302,6 +420,7 @@ export function BoardWorkspace({
       assigned_agent: null,
       created_by_agent: null,
       labels: [],
+      categories: [],
       copy_fields: [],
       checklists: [],
       links: [],
@@ -357,16 +476,31 @@ export function BoardWorkspace({
     const chosenAssignees = data.members
       .filter((m) => newCardAssignees.includes(m.user_id) && m.profile)
       .map((m) => m.profile!);
+    const capturedLane = newCardLaneId || null;
+    const capturedTemplate = newCardTemplateId || null;
+    const tplObj = capturedTemplate
+      ? data.templates.find((t) => t.id === capturedTemplate) ?? null
+      : null;
+    const capturedDescription = newCardDescription;
+    const capturedCategoryIds = [...newCardCategoryIds];
+    const effectiveCategoryIds = [
+      ...new Set([...capturedCategoryIds, ...(tplObj?.default_category_ids ?? [])]),
+    ];
+    const chosenCategories = data.categories.filter((c) => effectiveCategoryIds.includes(c.id));
+    const chosenLabels = tplObj
+      ? data.labels.filter((l) => tplObj.default_label_ids?.includes(l.id))
+      : [];
+    const capturedAssignees = [...newCardAssignees];
     const scheduledIso = newCardDate ? new Date(`${newCardDate}T12:00:00`).toISOString() : null;
 
     const optimisticCard: CardFull = {
       id: tempId,
       board_id: data.board.id,
       column_id: targetCol,
-      swimlane_id: newCardLaneId || null,
+      swimlane_id: capturedLane,
       position: maxPos + 1000,
       title: trimmed,
-      description: "",
+      description: capturedDescription || tplObj?.default_description || "",
       priority: "medium",
       scheduled_at: scheduledIso,
       has_specific_time: false,
@@ -380,7 +514,8 @@ export function BoardWorkspace({
       assignees: chosenAssignees,
       assigned_agent: null,
       created_by_agent: null,
-      labels: [],
+      labels: chosenLabels,
+      categories: chosenCategories,
       copy_fields: [],
       checklists: [],
       links: [],
@@ -389,13 +524,12 @@ export function BoardWorkspace({
       cover_url: null,
     };
 
-    const capturedLane = newCardLaneId || null;
-    const capturedTemplate = newCardTemplateId || null;
-    const capturedAssignees = [...newCardAssignees];
-
     setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
     setCreateCardOpen(false);
     setNewCardTitle("");
+    setNewCardDescription("");
+    setNewCardTemplateId("");
+    setNewCardCategoryIds([]);
     setNewCardAssignees([]);
     setNewCardDate("");
 
@@ -406,7 +540,9 @@ export function BoardWorkspace({
           columnId: targetCol,
           swimlaneId: capturedLane,
           title: trimmed,
+          description: capturedDescription,
           templateId: capturedTemplate,
+          categoryIds: capturedCategoryIds,
           assigneeIds: capturedAssignees,
           scheduledAt: scheduledIso,
         })
@@ -669,13 +805,21 @@ export function BoardWorkspace({
                 Syncing...
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setTemplatesOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)]"
+            >
+              <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)]" />
+              <span>Templates</span>
+              <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                {data.templates.length}
+              </span>
+            </button>
             {data.columns.length > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  setNewCardColId(data.columns[0].id);
-                  setCreateCardOpen(true);
-                }}
+                onClick={() => openNewCardModal()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] px-3.5 py-2 text-xs font-semibold"
               >
                 <Plus className="h-3.5 w-3.5" /> New Ticket
@@ -711,6 +855,22 @@ export function BoardWorkspace({
                 <option value="scheduled">Sort: Scheduled Date</option>
                 <option value="updated">Sort: Recently Updated</option>
               </select>
+
+              {data.categories.length > 0 && (
+                <select
+                  aria-label="Filter by category"
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">All Categories</option>
+                  {data.categories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              )}
 
               {data.labels.length > 0 && (
                 <select
@@ -762,6 +922,17 @@ export function BoardWorkspace({
                     }`}
                   >
                     By Assignee
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGroupBy("category")}
+                    className={`px-2.5 py-1.5 ${
+                      groupBy === "category"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                        : "bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    By Category
                   </button>
                 </div>
               )}
@@ -941,6 +1112,7 @@ export function BoardWorkspace({
               <DesktopKanban
                 columns={data.columns}
                 swimlanes={data.swimlanes}
+                categories={data.categories}
                 cards={filteredAndSortedCards}
                 members={data.members}
                 agents={data.agents}
@@ -972,6 +1144,7 @@ export function BoardWorkspace({
                 columns={data.columns}
                 swimlanes={data.swimlanes}
                 cards={filteredAndSortedCards}
+                templateCount={data.templates.length}
                 onOpenCard={(id) => {
                   if (id.startsWith("temp-")) {
                     showToast("Still saving this ticket — open in a second.", "info");
@@ -981,6 +1154,7 @@ export function BoardWorkspace({
                 }}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
+                onOpenTemplates={() => setTemplatesOpen(true)}
               />
             </div>
           </>
@@ -1046,9 +1220,32 @@ export function BoardWorkspace({
           members={data.members}
           agents={data.agents}
           labels={data.labels}
+          categories={data.categories}
           onClose={() => setOpenCardId(null)}
           onRefresh={refreshBoard}
           onCardUpdated={handleCardUpdated}
+          onCategoryCreated={handleCategoryCreated}
+          onTemplateCreated={handleTemplateCreated}
+        />
+      )}
+
+      {templatesOpen && (
+        <TemplatesModal
+          groupId={data.group.id}
+          boardId={data.board.id}
+          boardName={data.board.name}
+          templates={data.templates}
+          categories={data.categories}
+          labels={data.labels}
+          onClose={() => setTemplatesOpen(false)}
+          onUseTemplate={(tplId) => {
+            setTemplatesOpen(false);
+            openNewCardModal(tplId);
+          }}
+          onTemplateCreated={handleTemplateCreated}
+          onTemplateUpdated={handleTemplateUpdated}
+          onTemplateDeleted={handleTemplateDeleted}
+          onCategoryCreated={handleCategoryCreated}
         />
       )}
 
@@ -1061,7 +1258,7 @@ export function BoardWorkspace({
           <form
             onSubmit={handleCreateCardModal}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4"
+            className="w-full sm:max-w-md max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold">New Ticket</h2>
@@ -1076,6 +1273,36 @@ export function BoardWorkspace({
 
             <div className="space-y-3 text-xs">
               <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-medium text-[var(--muted)]">
+                    Card Template (Optional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateCardOpen(false);
+                      setTemplatesOpen(true);
+                    }}
+                    className="text-[11px] font-medium text-[var(--primary)] hover:underline"
+                  >
+                    Manage / New Template
+                  </button>
+                </div>
+                <select
+                  value={newCardTemplateId}
+                  onChange={(e) => applyTemplateSelection(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                >
+                  <option value="">Blank Ticket</option>
+                  {data.templates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
                 <label className="font-medium text-[var(--muted)] block mb-1">Title</label>
                 <input
                   type="text"
@@ -1085,6 +1312,19 @@ export function BoardWorkspace({
                   onChange={(e) => setNewCardTitle(e.target.value)}
                   placeholder="e.g., AI Desk Setup Reel"
                   className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">
+                  Description / Notes (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={newCardDescription}
+                  onChange={(e) => setNewCardDescription(e.target.value)}
+                  placeholder="Optional brief notes or context..."
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
                 />
               </div>
 
@@ -1123,25 +1363,84 @@ export function BoardWorkspace({
                 )}
               </div>
 
-              {data.templates.length > 0 && (
-                <div>
-                  <label className="font-medium text-[var(--muted)] block mb-1">
-                    Card Template (Optional)
-                  </label>
-                  <select
-                    value={newCardTemplateId}
-                    onChange={(e) => setNewCardTemplateId(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
-                  >
-                    <option value="">Blank Ticket</option>
-                    {data.templates.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">
+                  Categories (Optional)
+                </label>
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {data.categories.length === 0 ? (
+                    <span className="text-[11px] text-[var(--muted)]">
+                      No categories yet — create one below.
+                    </span>
+                  ) : (
+                    data.categories.map((cat) => {
+                      const active = newCardCategoryIds.includes(cat.id);
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() =>
+                            setNewCardCategoryIds((prev) =>
+                              active ? prev.filter((id) => id !== cat.id) : [...prev, cat.id]
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition ${
+                            active ? "font-semibold" : "opacity-80"
+                          }`}
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: cat.color,
+                                  color: "#fff",
+                                  borderColor: cat.color,
+                                }
+                              : {
+                                  backgroundColor: "transparent",
+                                  color: cat.color,
+                                  borderColor: `${cat.color}66`,
+                                }
+                          }
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: active ? "#fff" : cat.color }}
+                          />
+                          {cat.name}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
-              )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={quickCatName}
+                    onChange={(e) => setQuickCatName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleQuickAddCategory(e);
+                      }
+                    }}
+                    placeholder="+ Quick new category..."
+                    className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                  />
+                  <input
+                    type="color"
+                    value={quickCatColor}
+                    onChange={(e) => setQuickCatColor(e.target.value)}
+                    className="h-8 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 shrink-0"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingQuickCat || !quickCatName.trim()}
+                    onClick={(e) => void handleQuickAddCategory(e)}
+                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                  >
+                    {creatingQuickCat ? "..." : "Add"}
+                  </button>
+                </div>
+              </div>
 
               <div>
                 <label className="font-medium text-[var(--muted)] block mb-1">

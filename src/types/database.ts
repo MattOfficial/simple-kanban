@@ -91,11 +91,20 @@ export interface Label {
   created_at: string;
 }
 
+export interface Category {
+  id: string;
+  group_id: string;
+  name: string;
+  color: string;
+  created_at: string;
+}
+
 export interface TemplateCopyFieldDef {
   field_key: string;
   label: string;
   field_type: CopyFieldType;
   char_limit: number | null;
+  default_value?: string;
 }
 
 export interface TemplateChecklistDef {
@@ -107,7 +116,9 @@ export interface CardTemplate {
   id: string;
   board_id: string;
   name: string;
+  default_description: string;
   default_label_ids: string[];
+  default_category_ids: string[];
   default_copy_fields: TemplateCopyFieldDef[];
   default_checklists: TemplateChecklistDef[];
   created_at: string;
@@ -199,6 +210,7 @@ export interface CardFull {
   assigned_agent: AgentIdentity | null;
   created_by_agent: AgentIdentity | null;
   labels: Label[];
+  categories: Category[];
   copy_fields: CopyField[];
   checklists: Checklist[];
   links: CardLink[];
@@ -242,6 +254,7 @@ export interface BoardWorkspaceData {
   columns: Column[];
   swimlanes: Swimlane[];
   labels: Label[];
+  categories: Category[];
   templates: CardTemplate[];
   cards: CardFull[];
   storageBytesUsed: number;

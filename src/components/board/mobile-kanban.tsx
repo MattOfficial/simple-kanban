@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Check, Layers, Plus, X } from "lucide-react";
+import { Check, Layers, LayoutTemplate, Plus, X } from "lucide-react";
 import { CardSummary } from "./card-summary";
 import type { CardFull, Column, Swimlane } from "@/types/database";
 
@@ -9,21 +9,25 @@ interface MobileKanbanProps {
   columns: Column[];
   swimlanes: Swimlane[];
   cards: CardFull[];
+  templateCount?: number;
   onOpenCard: (cardId: string) => void;
   onMoveCard: (
     cardId: string,
     target: { columnId?: string; swimlaneId?: string | null }
   ) => Promise<void>;
   onQuickAddCard: (columnId: string, swimlaneId: string | null, title: string) => Promise<void>;
+  onOpenTemplates?: () => void;
 }
 
 export function MobileKanban({
   columns,
   swimlanes,
   cards,
+  templateCount = 0,
   onOpenCard,
   onMoveCard,
   onQuickAddCard,
+  onOpenTemplates,
 }: MobileKanbanProps) {
   const [selectedColumnId, setSelectedColumnId] = useState<string>(columns[0]?.id ?? "");
   const [stackAll, setStackAll] = useState(false);
@@ -166,14 +170,27 @@ export function MobileKanban({
                   </div>
                 </form>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => setAddingHere(true)}
-                  className="w-full rounded-xl border border-dashed border-[var(--border)] py-2.5 text-xs font-medium text-[var(--muted)] flex items-center justify-center gap-1.5"
-                >
-                  <Plus className="h-3.5 w-3.5" /> Add Ticket to{" "}
-                  {columnMap.get(activeColId)?.name}
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddingHere(true)}
+                    className="flex-1 rounded-xl border border-dashed border-[var(--border)] py-2.5 text-xs font-medium text-[var(--muted)] flex items-center justify-center gap-1.5"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Ticket to{" "}
+                    {columnMap.get(activeColId)?.name}
+                  </button>
+                  {onOpenTemplates && (
+                    <button
+                      type="button"
+                      onClick={onOpenTemplates}
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs font-medium text-[var(--fg)] flex items-center gap-1.5 shrink-0"
+                      title="Templates"
+                    >
+                      <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)]" />
+                      {templateCount > 0 ? `(${templateCount})` : "Tpl"}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

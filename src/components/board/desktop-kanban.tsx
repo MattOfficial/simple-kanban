@@ -16,13 +16,21 @@ import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-
 import { CSS } from "@dnd-kit/utilities";
 import { Check, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { CardSummary } from "./card-summary";
-import type { AgentIdentity, CardFull, Column, GroupMember, Swimlane } from "@/types/database";
+import type {
+  AgentIdentity,
+  CardFull,
+  Category,
+  Column,
+  GroupMember,
+  Swimlane,
+} from "@/types/database";
 
-export type GroupByMode = "columns" | "swimlanes" | "assignee";
+export type GroupByMode = "columns" | "swimlanes" | "assignee" | "category";
 
 interface DesktopKanbanProps {
   columns: Column[];
   swimlanes: Swimlane[];
+  categories?: Category[];
   cards: CardFull[];
   members: GroupMember[];
   agents: AgentIdentity[];
@@ -111,6 +119,7 @@ function DroppableZone({
 export function DesktopKanban({
   columns,
   swimlanes,
+  categories = [],
   cards,
   members,
   agents,
@@ -306,26 +315,10 @@ export function DesktopKanban({
     );
   }
 
-  // Group-by Assignee Swimlane Mode
-  if (groupBy === "assignee") {
-    const lanes: Array<{ key: string; title: string; cards: CardFull[] }> = [
-      ...members.map((m) => ({
-        key: `user:${m.user_id}`,
-        title: m.profile?.display_name || m.profile?.email || "Member",
-        cards: cards.filter((c) => c.assignees.some((a) => a.id === m.user_id)),
-      })),
-      ...agents.map((ag) => ({
-        key: `agent:${ag.id}`,
-        title: `AI Queue: ${ag.name}`,
-        cards: cards.filter((c) => c.assigned_agent_id === ag.id),
-      })),
-      {
-        key: "unassigned",
-        title: "Unassigned",
-        cards: cards.filter((c) => c.assignees.length === 0 && !c.assigned_agent_id),
-      },
-    ];
-
+  function renderHorizontalLanes(
+    lanes: Array<{ key: string; title: string; color?: string; cards: CardFull[] }>,
+    emptyText: string
+  ) {
     return (
       <div className="space-y-4">
         {lanes.map((lane) => (
@@ -334,7 +327,13 @@ export function DesktopKanban({
             className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]/60 p-3.5 space-y-3"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">
+              <h3 className="text-sm font-semibold inline-flex items-center gap-2">
+                {lane.color && (
+                  <span
+                    className="h-2.5 w-2.5 rounded-full"
+                    style={{ backgroundColor: lane.color }}
+                  />
+                )}
                 {lane.title}{" "}
                 <span className="text-xs font-normal text-[var(--muted)]">
                   ({lane.cards.length})
@@ -342,7 +341,7 @@ export function DesktopKanban({
               </h3>
             </div>
             {lane.cards.length === 0 ? (
-              <div className="text-xs text-[var(--muted)] py-2">No tickets assigned</div>
+              <div className="text-xs text-[var(--muted)] py-2">{emptyText}</div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3">
                 {lane.cards.map((card) => {
@@ -369,6 +368,48 @@ export function DesktopKanban({
         ))}
       </div>
     );
+  }
+
+  // Group-by Assignee Swimlane Mode
+  if (groupBy === "assignee") {
+    const lanes = [
+      ...members.map((m) => ({
+        key: `user:${m.user_id}`,
+        title: m.profile?.display_name || m.profile?.email || "Member",
+        cards: cards.filter((c) => c.assignees.some((a) => a.id === m.user_id)),
+      })),
+      ...agents.map((ag) => ({
+        key: `agent:${ag.id}`,
+        title: `AI Queue: ${ag.name}`,
+        cards: cards.filter((c) => c.assigned_agent_id === ag.id),
+      })),
+      {
+        key: "unassigned",
+        title: "Unassigned",
+        cards: cards.filter((c) => c.assignees.length === 0 && !c.assigned_agent_id),
+      },
+    ];
+
+    return renderHorizontalLanes(lanes, "No tickets assigned");
+  }
+
+  // Group-by Category Mode
+  if (groupBy === "category") {
+    const lanes = [
+      ...categories.map((cat) => ({
+        key: `cat:${cat.id}`,
+        title: cat.name,
+        color: cat.color,
+        cards: cards.filter((c) => c.categories.some((item) => item.id === cat.id)),
+      })),
+      {
+        key: "uncategorized",
+        title: "Uncategorized",
+        cards: cards.filter((c) => c.categories.length === 0),
+      },
+    ];
+
+    return renderHorizontalLanes(lanes, "No tickets in this category");
   }
 
   // Group-by Custom Swimlanes (2D Matrix: Swimlanes x Columns)

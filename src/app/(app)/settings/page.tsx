@@ -28,6 +28,7 @@ export default async function SettingsPage({
       members={workspace.members}
       agents={workspace.agents}
       labels={workspace.labels}
+      categories={workspace.categories}
       templates={workspace.templates}
       storageBytesUsed={workspace.storageBytesUsed}
       notifications={notifications}

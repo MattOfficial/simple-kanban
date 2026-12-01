@@ -37,7 +37,8 @@ export default async function CalendarPage({
     (cardsRes.data ?? []) as Record<string, unknown>[],
     workspace.members,
     workspace.agents,
-    workspace.labels
+    workspace.labels,
+    workspace.categories
   );
 
   return (
@@ -51,6 +52,7 @@ export default async function CalendarPage({
       members={workspace.members}
       agents={workspace.agents}
       labels={workspace.labels}
+      categories={workspace.categories}
       cards={cards}
       notifications={notifications}
     />

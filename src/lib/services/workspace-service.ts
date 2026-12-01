@@ -16,6 +16,7 @@ import type {
   CardFull,
   CardLink,
   CardTemplate,
+  Category,
   Checklist,
   ChecklistItem,
   Column,
@@ -32,7 +33,8 @@ export async function hydrateCardsForBoard(
   rawCards: Record<string, unknown>[],
   members: GroupMember[],
   agents: AgentIdentity[],
-  labels: Label[]
+  labels: Label[],
+  categories: Category[] = []
 ): Promise<CardFull[]> {
   if (rawCards.length === 0) return [];
   const cardIds = rawCards.map((c) => String(c.id));
@@ -40,6 +42,7 @@ export async function hydrateCardsForBoard(
   const [
     assigneesRes,
     cardLabelsRes,
+    cardCategoriesRes,
     copyFieldsRes,
     checklistsRes,
     linksRes,
@@ -48,6 +51,7 @@ export async function hydrateCardsForBoard(
   ] = await Promise.all([
     db.from("card_assignees").select("card_id, user_id").in("card_id", cardIds),
     db.from("card_labels").select("card_id, label_id").in("card_id", cardIds),
+    db.from("card_categories").select("card_id, category_id").in("card_id", cardIds),
     db
       .from("card_copy_fields")
       .select("*")
@@ -83,6 +87,8 @@ export async function hydrateCardsForBoard(
   agents.forEach((a) => agentMap.set(a.id, a));
   const labelMap = new Map<string, Label>();
   labels.forEach((l) => labelMap.set(l.id, l));
+  const categoryMap = new Map<string, Category>();
+  categories.forEach((cat) => categoryMap.set(cat.id, cat));
 
   // Generate short-lived signed URLs for attachments
   const attachmentRows = (attachmentsRes.data ?? []) as CardAttachment[];
@@ -112,6 +118,11 @@ export async function hydrateCardsForBoard(
       .filter((l) => l.card_id === cid)
       .map((l) => labelMap.get(l.label_id))
       .filter((l): l is Label => Boolean(l));
+
+    const cardCategories = (cardCategoriesRes.data ?? [])
+      .filter((cat) => cat.card_id === cid)
+      .map((cat) => categoryMap.get(cat.category_id))
+      .filter((cat): cat is Category => Boolean(cat));
 
     const copyFields = ((copyFieldsRes.data ?? []) as CopyField[]).filter(
       (cf) => cf.card_id === cid
@@ -159,6 +170,7 @@ export async function hydrateCardsForBoard(
         ? agentMap.get(String(c.created_by_agent_id)) ?? null
         : null,
       labels: cardLabels,
+      categories: cardCategories,
       copy_fields: copyFields,
       checklists,
       links,
@@ -172,8 +184,13 @@ export async function hydrateCardsForBoard(
 export async function getGroupDirectory(
   db: SupabaseClient,
   groupId: string
-): Promise<{ members: GroupMember[]; agents: AgentIdentity[]; labels: Label[] }> {
-  const [membersRes, agentsRes, labelsRes] = await Promise.all([
+): Promise<{
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  labels: Label[];
+  categories: Category[];
+}> {
+  const [membersRes, agentsRes, labelsRes, categoriesRes] = await Promise.all([
     db
       .from("group_members")
       .select("group_id, user_id, role, joined_at, profile:profiles(*)")
@@ -186,6 +203,11 @@ export async function getGroupDirectory(
       .order("created_at", { ascending: true }),
     db
       .from("labels")
+      .select("*")
+      .eq("group_id", groupId)
+      .order("name", { ascending: true }),
+    db
+      .from("categories")
       .select("*")
       .eq("group_id", groupId)
       .order("name", { ascending: true }),
@@ -203,6 +225,7 @@ export async function getGroupDirectory(
     members,
     agents: (agentsRes.data ?? []) as AgentIdentity[],
     labels: (labelsRes.data ?? []) as Label[],
+    categories: (categoriesRes.data ?? []) as Category[],
   };
 }
 
@@ -265,7 +288,7 @@ export async function getBoardWorkspaceData(
     boards.push(activeBoard);
   }
 
-  const [{ members, agents, labels }, colsRes, lanesRes, tplRes, cardsRes, storageRes] =
+  const [{ members, agents, labels, categories }, colsRes, lanesRes, tplRes, cardsRes, storageRes] =
     await Promise.all([
       getGroupDirectory(db, activeGroup.id),
       db
@@ -300,7 +323,8 @@ export async function getBoardWorkspaceData(
     (cardsRes.data ?? []) as Record<string, unknown>[],
     members,
     agents,
-    labels
+    labels,
+    categories
   );
 
   const storageBytesUsed = (storageRes.data ?? []).reduce(
@@ -318,6 +342,7 @@ export async function getBoardWorkspaceData(
     columns: (colsRes.data ?? []) as Column[],
     swimlanes: (lanesRes.data ?? []) as Swimlane[],
     labels,
+    categories,
     templates: (tplRes.data ?? []) as CardTemplate[],
     cards,
     storageBytesUsed,
@@ -377,6 +402,7 @@ export async function getWorkspaceContextForGroup(
       role: a.role,
     })),
     labels: directory.labels,
+    categories: directory.categories,
     templates,
   };
 }
@@ -773,30 +799,185 @@ export async function createLabel(
   return data as Label;
 }
 
+export async function createCategory(
+  db: SupabaseClient,
+  groupId: string,
+  name: string,
+  color: string
+): Promise<Category> {
+  const trimmedName = name.trim();
+  if (!trimmedName) throw new Error("Category name is required.");
+
+  const { data: existingCategories } = await db
+    .from("categories")
+    .select("id, name")
+    .eq("group_id", groupId);
+  if (
+    findDuplicateByName(
+      (existingCategories ?? []) as Array<{ id: string; name: string }>,
+      trimmedName
+    )
+  ) {
+    throw new Error(`A category named "${trimmedName}" already exists in this group.`);
+  }
+
+  const { data, error } = await db
+    .from("categories")
+    .insert({ group_id: groupId, name: trimmedName, color })
+    .select("*")
+    .single();
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A category named "${trimmedName}" already exists in this group.`);
+    }
+    throw new Error(error?.message ?? "Failed to create category");
+  }
+  return data as Category;
+}
+
+export async function deleteCategory(db: SupabaseClient, groupId: string, categoryId: string) {
+  const { error } = await db
+    .from("categories")
+    .delete()
+    .eq("id", categoryId)
+    .eq("group_id", groupId);
+  if (error) throw new Error(error.message);
+}
+
 export async function createCardTemplate(
   db: SupabaseClient,
   groupId: string,
   input: {
     boardId: string;
     name: string;
+    defaultDescription?: string;
     defaultLabelIds?: string[];
+    defaultCategoryIds?: string[];
     defaultCopyFields?: unknown[];
     defaultChecklists?: unknown[];
   }
 ): Promise<CardTemplate> {
   await assertBoardInGroup(db, input.boardId, groupId);
+  const trimmedName = input.name.trim();
+  if (!trimmedName) throw new Error("Template name is required.");
+
+  const { data: existingTemplates } = await db
+    .from("card_templates")
+    .select("id, name")
+    .eq("board_id", input.boardId);
+
+  if (
+    findDuplicateByName(
+      (existingTemplates ?? []) as Array<{ id: string; name: string }>,
+      trimmedName
+    )
+  ) {
+    throw new Error(`A template named "${trimmedName}" already exists on this board.`);
+  }
+
   const { data, error } = await db
     .from("card_templates")
     .insert({
       board_id: input.boardId,
-      name: input.name.trim(),
+      name: trimmedName,
+      default_description: input.defaultDescription ?? "",
       default_label_ids: input.defaultLabelIds ?? [],
+      default_category_ids: input.defaultCategoryIds ?? [],
       default_copy_fields: input.defaultCopyFields ?? [],
       default_checklists: input.defaultChecklists ?? [],
     })
     .select("*")
     .single();
 
-  if (error || !data) throw new Error(error?.message ?? "Failed to create template");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A template named "${trimmedName}" already exists on this board.`);
+    }
+    throw new Error(error?.message ?? "Failed to create template");
+  }
   return data as CardTemplate;
+}
+
+export async function updateCardTemplate(
+  db: SupabaseClient,
+  groupId: string,
+  templateId: string,
+  patch: {
+    name?: string;
+    defaultDescription?: string;
+    defaultLabelIds?: string[];
+    defaultCategoryIds?: string[];
+    defaultCopyFields?: unknown[];
+    defaultChecklists?: unknown[];
+  }
+): Promise<CardTemplate> {
+  const { data: existing } = await db
+    .from("card_templates")
+    .select("id, board_id, boards!inner(group_id)")
+    .eq("id", templateId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Template not found in this group");
+
+  const updatePayload: Record<string, unknown> = {};
+  if (patch.name !== undefined) {
+    const trimmedName = patch.name.trim();
+    if (!trimmedName) throw new Error("Template name cannot be empty.");
+    const { data: siblings } = await db
+      .from("card_templates")
+      .select("id, name")
+      .eq("board_id", existing.board_id);
+    if (
+      findDuplicateByName(
+        (siblings ?? []) as Array<{ id: string; name: string }>,
+        trimmedName,
+        templateId
+      )
+    ) {
+      throw new Error(`A template named "${trimmedName}" already exists on this board.`);
+    }
+    updatePayload.name = trimmedName;
+  }
+  if (patch.defaultDescription !== undefined) {
+    updatePayload.default_description = patch.defaultDescription;
+  }
+  if (patch.defaultLabelIds !== undefined) {
+    updatePayload.default_label_ids = patch.defaultLabelIds;
+  }
+  if (patch.defaultCategoryIds !== undefined) {
+    updatePayload.default_category_ids = patch.defaultCategoryIds;
+  }
+  if (patch.defaultCopyFields !== undefined) {
+    updatePayload.default_copy_fields = patch.defaultCopyFields;
+  }
+  if (patch.defaultChecklists !== undefined) {
+    updatePayload.default_checklists = patch.defaultChecklists;
+  }
+
+  const { data, error } = await db
+    .from("card_templates")
+    .update(updatePayload)
+    .eq("id", templateId)
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to update template");
+  return data as CardTemplate;
+}
+
+export async function deleteCardTemplate(
+  db: SupabaseClient,
+  groupId: string,
+  templateId: string
+) {
+  const { data: existing } = await db
+    .from("card_templates")
+    .select("id, boards!inner(group_id)")
+    .eq("id", templateId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Template not found in this group");
+  const { error } = await db.from("card_templates").delete().eq("id", templateId);
+  if (error) throw new Error(error.message);
 }

@@ -9,7 +9,14 @@ import {
 } from "@/lib/auth/agent-auth";
 import { createKanbanMcpServer } from "@/lib/mcp/server";
 import {
+  createCard,
+  saveCardAsTemplate,
+  searchCards,
+} from "@/lib/services/card-service";
+import {
   assertUniqueBoardName,
+  createCardTemplate,
+  createCategory,
   createColumn,
   createLabel,
   createSwimlane,
@@ -87,10 +94,12 @@ function createMockSupabase() {
     columns: [],
     swimlanes: [],
     labels: [],
+    categories: [],
     card_templates: [],
     cards: [],
     card_assignees: [],
     card_labels: [],
+    card_categories: [],
     card_copy_fields: [],
     checklists: [],
     checklist_items: [],
@@ -542,5 +551,62 @@ describe("Self-Documenting Remote MCP Server", () => {
     await expect(createLabel(client, groupId, "youtube", "#ef4444")).rejects.toThrow(
       "already exists"
     );
+  });
+
+  it("supports categories, creating template cards, creating cards from templates, and saving cards as templates", async () => {
+    const { client, groupId, boardId } = createMockSupabase();
+    const actor = { kind: "user" as const, userId: "33333333-3333-4333-8333-333333333333", displayName: "Owner" };
+
+    const col = await createColumn(client, groupId, actor, { boardId, name: "Scripting" });
+    const sponsorCat = await createCategory(client, groupId, "Sponsorship", "#10b981");
+    await expect(createCategory(client, groupId, "  sponsorship ", "#10b981")).rejects.toThrow(
+      "already exists"
+    );
+
+    const tpl = await createCardTemplate(client, groupId, {
+      boardId,
+      name: "Sponsored Reel",
+      defaultDescription: "Sponsor brief & disclosure notes",
+      defaultCategoryIds: [sponsorCat.id],
+      defaultCopyFields: [
+        {
+          field_key: "caption",
+          label: "Caption",
+          field_type: "multiline",
+          char_limit: 2200,
+          default_value: "Paid partnership CTA",
+        },
+      ],
+      defaultChecklists: [{ title: "QA", items: ["Check #ad disclosure"] }],
+    });
+
+    await expect(
+      createCardTemplate(client, groupId, { boardId, name: "sponsored reel" })
+    ).rejects.toThrow("already exists");
+
+    const card = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: col.id,
+      title: "BrandX IG Reel",
+      templateId: tpl.id,
+    });
+
+    expect(card.description).toBe("Sponsor brief & disclosure notes");
+    expect(card.categories.map((c) => c.name)).toEqual(["Sponsorship"]);
+    expect(card.copy_fields).toHaveLength(1);
+    expect(card.copy_fields[0].content).toBe("Paid partnership CTA");
+    expect(card.checklists).toHaveLength(1);
+    expect(card.checklists[0].items.map((i) => i.text)).toEqual(["Check #ad disclosure"]);
+
+    const filtered = await searchCards(client, groupId, { boardId, category: "sponsorship" });
+    expect(filtered.map((c) => c.id)).toEqual([card.id]);
+
+    const savedTpl = await saveCardAsTemplate(client, groupId, card.id, "Saved BrandX Blueprint");
+    expect(savedTpl.name).toBe("Saved BrandX Blueprint");
+    expect(savedTpl.default_description).toBe("Sponsor brief & disclosure notes");
+    expect(savedTpl.default_category_ids).toEqual([sponsorCat.id]);
+    expect(savedTpl.default_checklists).toEqual([
+      { title: "QA", items: ["Check #ad disclosure"] },
+    ]);
   });
 });
