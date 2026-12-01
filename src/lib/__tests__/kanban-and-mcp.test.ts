@@ -1,0 +1,514 @@
+import { describe, expect, it } from "vitest";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  agentHasRole,
+  generateAgentToken,
+  hashAgentToken,
+  type AuthenticatedAgent,
+} from "@/lib/auth/agent-auth";
+import { createKanbanMcpServer } from "@/lib/mcp/server";
+import { assertUniqueBoardName } from "@/lib/services/workspace-service";
+import { detectLinkProvider, formatBytes, slugify } from "@/lib/utils";
+import {
+  copyFieldInputSchema,
+  createCardSchema,
+  createColumnSchema,
+  createLinkSchema,
+  createSwimlaneSchema,
+} from "@/lib/validation/schemas";
+
+type Row = Record<string, unknown>;
+
+/**
+ * Lightweight in-memory query mock for SupabaseClient to verify MCP tool routing,
+ * validation, permissions, and protocol responses end-to-end without network calls.
+ */
+function createMockSupabase() {
+  const groupId = "11111111-1111-4111-8111-111111111111";
+  const boardId = "22222222-2222-4222-8222-222222222222";
+  const userId = "33333333-3333-4333-8333-333333333333";
+
+  const tables: Record<string, Row[]> = {
+    groups: [{ id: groupId, name: "YT & Insta Studio", slug: "yt-insta" }],
+    group_members: [
+      {
+        group_id: groupId,
+        user_id: userId,
+        role: "owner",
+        joined_at: "2026-12-01T00:00:00Z",
+        profile: {
+          id: userId,
+          email: "owner@example.com",
+          display_name: "Studio Owner",
+          avatar_url: null,
+          telegram_chat_id: null,
+          telegram_link_code: null,
+          notification_prefs: {
+            in_app: true,
+            telegram: true,
+            email_on_assign: true,
+            email_on_mention: true,
+            daily_digest: false,
+          },
+          created_at: "2026-12-01T00:00:00Z",
+        },
+      },
+    ],
+    group_agents: [
+      {
+        id: "44444444-4444-4444-8444-444444444444",
+        group_id: groupId,
+        name: "GPT 6.2",
+        token_prefix: "sk_kb_test12",
+        role: "admin",
+        revoked_at: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    ],
+    boards: [
+      {
+        id: boardId,
+        group_id: groupId,
+        name: "Content Pipeline",
+        description: "",
+        calendar_ics_token: "ics-token",
+        is_archived: false,
+        position: 1000,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    ],
+    columns: [],
+    swimlanes: [],
+    labels: [],
+    card_templates: [],
+    cards: [],
+    card_assignees: [],
+    card_labels: [],
+    card_copy_fields: [],
+    checklists: [],
+    checklist_items: [],
+    card_links: [],
+    card_attachments: [],
+    card_comments: [],
+    activity_logs: [],
+    notifications: [],
+  };
+
+  let idCounter = 1;
+  const nextUuid = () =>
+    `aaaaaaaa-aaaa-4aaa-8aaa-${String(idCounter++).padStart(12, "0")}`;
+
+  function makeBuilder(table: string) {
+    let op: "select" | "insert" | "update" | "delete" = "select";
+    let payload: unknown = null;
+    const filters: Array<(r: Row) => boolean> = [];
+
+    const builder: Record<string, unknown> = {
+      select() {
+        return builder;
+      },
+      insert(rows: Row | Row[]) {
+        op = "insert";
+        payload = rows;
+        return builder;
+      },
+      update(patch: Row) {
+        op = "update";
+        payload = patch;
+        return builder;
+      },
+      delete() {
+        op = "delete";
+        return builder;
+      },
+      eq(col: string, val: unknown) {
+        if (col === "boards.group_id") {
+          filters.push((r) => {
+            const b = tables.boards.find((x) => x.id === r.board_id);
+            return b?.group_id === val;
+          });
+        } else {
+          filters.push((r) => r[col] === val);
+        }
+        return builder;
+      },
+      neq(col: string, val: unknown) {
+        filters.push((r) => r[col] !== val);
+        return builder;
+      },
+      in(col: string, vals: unknown[]) {
+        filters.push((r) => vals.includes(r[col]));
+        return builder;
+      },
+      is(col: string, val: unknown) {
+        filters.push((r) => (r[col] ?? null) === val);
+        return builder;
+      },
+      gte(col: string, val: string) {
+        filters.push((r) => typeof r[col] === "string" && (r[col] as string) >= val);
+        return builder;
+      },
+      lte(col: string, val: string) {
+        filters.push((r) => typeof r[col] === "string" && (r[col] as string) <= val);
+        return builder;
+      },
+      not(col: string, _op: string, val: unknown) {
+        filters.push((r) => r[col] !== val);
+        return builder;
+      },
+      order() {
+        return builder;
+      },
+      single() {
+        return execute().then((res) => ({
+          data: Array.isArray(res.data) ? res.data[0] ?? null : res.data,
+          error: res.error,
+        }));
+      },
+      maybeSingle() {
+        return execute().then((res) => ({
+          data: Array.isArray(res.data) ? res.data[0] ?? null : res.data,
+          error: res.error,
+        }));
+      },
+      then(onFulfilled: (v: { data: Row[]; error: null }) => unknown) {
+        return execute().then(onFulfilled);
+      },
+    };
+
+    async function execute(): Promise<{ data: Row[]; error: null }> {
+      const list = tables[table] ?? [];
+      if (op === "select") {
+        const matched = list.filter((r) => filters.every((fn) => fn(r)));
+        if (table === "checklists") {
+          return {
+            data: matched.map((cl) => ({
+              ...cl,
+              checklist_items: tables.checklist_items.filter((i) => i.checklist_id === cl.id),
+            })),
+            error: null,
+          };
+        }
+        return { data: matched, error: null };
+      }
+
+      if (op === "insert") {
+        const items = Array.isArray(payload) ? (payload as Row[]) : [payload as Row];
+        const inserted = items.map((item) => {
+          const row: Row = {
+            id: (item.id as string) || nextUuid(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            is_archived: false,
+            ...item,
+          };
+          list.push(row);
+          return row;
+        });
+        return { data: inserted, error: null };
+      }
+
+      if (op === "update") {
+        const patch = payload as Row;
+        const updated: Row[] = [];
+        for (const r of list) {
+          if (filters.every((fn) => fn(r))) {
+            Object.assign(r, patch, { updated_at: new Date().toISOString() });
+            updated.push(r);
+          }
+        }
+        return { data: updated, error: null };
+      }
+
+      if (op === "delete") {
+        tables[table] = list.filter((r) => !filters.every((fn) => fn(r)));
+        return { data: [], error: null };
+      }
+
+      return { data: [], error: null };
+    }
+
+    return builder;
+  }
+
+  const client = {
+    from: (table: string) => makeBuilder(table),
+    storage: {
+      from: () => ({
+        createSignedUrls: async () => ({ data: [] }),
+      }),
+    },
+  } as unknown as SupabaseClient;
+
+  return { client, groupId, boardId, tables };
+}
+
+async function callMcpJsonRpc(
+  db: SupabaseClient,
+  auth: AuthenticatedAgent,
+  rpcPayload: Record<string, unknown>
+) {
+  const server = createKanbanMcpServer(db, auth);
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+  await server.connect(transport);
+  try {
+    const req = new Request("http://localhost/api/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify(rpcPayload),
+    });
+    const res = await transport.handleRequest(req);
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  } finally {
+    await server.close();
+  }
+}
+
+describe("Agent Auth & Utilities", () => {
+  it("generates sk_kb_ tokens and deterministically hashes them", () => {
+    const { rawToken, prefix, hash } = generateAgentToken();
+    expect(rawToken.startsWith("sk_kb_")).toBe(true);
+    expect(prefix).toBe(rawToken.slice(0, 12));
+    expect(hash).toBe(hashAgentToken(rawToken));
+    expect(hash).toHaveLength(64);
+  });
+
+  it("enforces agent role hierarchy", () => {
+    expect(agentHasRole("read", "read")).toBe(true);
+    expect(agentHasRole("read", "write")).toBe(false);
+    expect(agentHasRole("write", "read")).toBe(true);
+    expect(agentHasRole("write", "admin")).toBe(false);
+    expect(agentHasRole("admin", "admin")).toBe(true);
+  });
+
+  it("detects external media providers and formats bytes/slugs", () => {
+    expect(detectLinkProvider("https://drive.google.com/file/d/123")).toBe("gdrive");
+    expect(detectLinkProvider("https://youtu.be/abc")).toBe("youtube");
+    expect(detectLinkProvider("https://www.instagram.com/reel/xyz")).toBe("instagram");
+    expect(detectLinkProvider("https://app.frame.io/presentations/1")).toBe("frameio");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(slugify("YouTube & Instagram Studio!")).toBe("youtube-instagram-studio");
+  });
+});
+
+describe("Zod Validation Schemas", () => {
+  it("validates column, swimlane, copy field, link, and card payloads", () => {
+    const validUuid = "11111111-1111-4111-8111-111111111111";
+    expect(createColumnSchema.safeParse({ boardId: validUuid, name: "Insta Reels" }).success).toBe(
+      true
+    );
+    expect(createSwimlaneSchema.safeParse({ boardId: validUuid, name: "YT Shorts" }).success).toBe(
+      true
+    );
+    expect(
+      copyFieldInputSchema.safeParse({
+        field_key: "hashtags",
+        label: "Hashtags",
+        content: "#tech",
+        field_type: "hashtags",
+      }).success
+    ).toBe(true);
+    expect(
+      createLinkSchema.safeParse({ label: "Drive", url: "ftp://invalid.com/file" }).success
+    ).toBe(false);
+    expect(
+      createCardSchema.safeParse({
+        boardId: validUuid,
+        columnId: validUuid,
+        title: "New Reel",
+      }).success
+    ).toBe(true);
+  });
+});
+
+describe("Self-Documenting Remote MCP Server", () => {
+  it("exposes workflow instructions on initialize and lists all tools", async () => {
+    const { client, groupId } = createMockSupabase();
+    const auth: AuthenticatedAgent = {
+      groupId,
+      role: "admin",
+      agent: {
+        id: "44444444-4444-4444-8444-444444444444",
+        group_id: groupId,
+        name: "GPT 6.2",
+        token_prefix: "sk_kb_test12",
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    };
+
+    const initRes = await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "vitest-agent", version: "1.0.0" },
+      },
+    });
+    expect(initRes.status).toBe(200);
+    const result = initRes.body.result as { instructions?: string };
+    expect(result.instructions).toContain("get_workspace_context");
+    expect(result.instructions).toContain("ZERO default columns");
+
+    const listRes = await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    });
+    const tools = (listRes.body.result as { tools: Array<{ name: string }> }).tools.map(
+      (t) => t.name
+    );
+    expect(tools).toEqual(
+      expect.arrayContaining([
+        "get_workspace_context",
+        "create_column",
+        "create_swimlane",
+        "create_card",
+        "upsert_copy_fields",
+        "move_card",
+        "search_cards",
+        "get_calendar_schedule",
+      ])
+    );
+  });
+
+  it("lets an admin AI configure an empty board, create a card with copy fields, and move it", async () => {
+    const { client, groupId, tables } = createMockSupabase();
+    const auth: AuthenticatedAgent = {
+      groupId,
+      role: "admin",
+      agent: {
+        id: "44444444-4444-4444-8444-444444444444",
+        group_id: groupId,
+        name: "GPT 6.2",
+        token_prefix: "sk_kb_test12",
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    };
+
+    // 1. Create columns & swimlane on initially empty board
+    await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "create_column", arguments: { name: "Scripting" } },
+    });
+    await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "create_column", arguments: { name: "Ready to Post" } },
+    });
+    await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "create_swimlane", arguments: { name: "Insta Reels" } },
+    });
+
+    expect(tables.columns).toHaveLength(2);
+    expect(tables.swimlanes).toHaveLength(1);
+
+    // 2. Create card with copy_fields & scheduled date
+    const createRes = await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "create_card",
+        arguments: {
+          column: "Scripting",
+          swimlane: "Insta Reels",
+          title: "AI Desk Tour",
+          scheduled_at: "2026-12-05T18:00:00Z",
+          has_specific_time: true,
+          copy_fields: [
+            { field_key: "hook", label: "Hook", content: "Wait for the 1-cable trick" },
+            { field_key: "hashtags", label: "Hashtags", content: "#desksetup #ai" },
+          ],
+        },
+      },
+    });
+    const createdText = (
+      (createRes.body.result as { content: Array<{ text: string }> }).content[0].text
+    );
+    const createdCard = JSON.parse(createdText) as { id: string; copy_fields: unknown[] };
+    expect(createdCard.copy_fields).toHaveLength(2);
+
+    // 3. Move card to Ready to Post
+    const moveRes = await callMcpJsonRpc(client, auth, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "move_card",
+        arguments: { card_id: createdCard.id, column: "Ready to Post" },
+      },
+    });
+    const movedCard = JSON.parse(
+      (moveRes.body.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { column_id: string };
+    const readyCol = tables.columns.find((c) => c.name === "Ready to Post");
+    expect(movedCard.column_id).toBe(readyCol?.id);
+  });
+
+  it("blocks write/admin actions for read-only agent tokens", async () => {
+    const { client, groupId } = createMockSupabase();
+    const readAuth: AuthenticatedAgent = {
+      groupId,
+      role: "read",
+      agent: {
+        id: "55555555-5555-4555-8555-555555555555",
+        group_id: groupId,
+        name: "Viewer Bot",
+        token_prefix: "sk_kb_read00",
+        role: "read",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    };
+
+    const res = await callMcpJsonRpc(client, readAuth, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "create_column", arguments: { name: "Unauthorized" } },
+    });
+    const toolRes = res.body.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(toolRes.isError).toBe(true);
+    expect(toolRes.content[0].text).toContain("needs admin role");
+  });
+
+  it("rejects duplicate board names (case-insensitive) within the same group", async () => {
+    const { client, groupId, boardId } = createMockSupabase();
+    await expect(
+      assertUniqueBoardName(client, groupId, "  content pipeline ")
+    ).rejects.toThrow("already exists");
+
+    await expect(
+      assertUniqueBoardName(client, groupId, "Content Pipeline", boardId)
+    ).resolves.toBe("Content Pipeline");
+
+    await expect(
+      assertUniqueBoardName(client, groupId, "Sponsor Pipeline")
+    ).resolves.toBe("Sponsor Pipeline");
+  });
+});

@@ -1,0 +1,699 @@
+"use client";
+
+import React, { useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  Bot,
+  Check,
+  Copy,
+  HardDrive,
+  KeyRound,
+  MessageSquare,
+  Plus,
+  Send,
+  Tag,
+  UserPlus,
+} from "lucide-react";
+import {
+  createTelegramLinkCodeAction,
+  updateProfileAction,
+} from "@/app/actions/auth-actions";
+import {
+  addMemberAction,
+  createAgentTokenAction,
+  createLabelAction,
+  createTemplateAction,
+  revokeAgentTokenAction,
+  testTelegramAction,
+  updateGroupTelegramAction,
+} from "@/app/actions/board-actions";
+import { AppShell } from "@/components/navigation/app-shell";
+import { useToast } from "@/components/ui/toast";
+import { formatBytes } from "@/lib/utils";
+import type {
+  AgentIdentity,
+  AgentRole,
+  Board,
+  CardTemplate,
+  CopyFieldType,
+  Group,
+  GroupMember,
+  Label,
+  NotificationItem,
+  NotificationPrefs,
+  Profile,
+} from "@/types/database";
+
+interface SettingsClientProps {
+  profile: Profile;
+  groups: Group[];
+  activeGroup: Group;
+  boards: Board[];
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  labels: Label[];
+  templates: CardTemplate[];
+  storageBytesUsed: number;
+  notifications: NotificationItem[];
+}
+
+const ONE_GB_BYTES = 1024 * 1024 * 1024;
+
+export function SettingsClient({
+  profile,
+  groups,
+  activeGroup,
+  boards,
+  members,
+  agents,
+  labels,
+  templates,
+  storageBytesUsed,
+  notifications,
+}: SettingsClientProps) {
+  const router = useRouter();
+  const { showToast } = useToast();
+
+  // Profile & Notification state
+  const [displayName, setDisplayName] = useState(profile.display_name);
+  const [telegramChatId, setTelegramChatId] = useState(profile.telegram_chat_id ?? "");
+  const [prefs, setPrefs] = useState<NotificationPrefs>(profile.notification_prefs);
+  const [telegramLink, setTelegramLink] = useState<{ code: string; botUsername: string | null } | null>(
+    null
+  );
+
+  // Group Member & Group Telegram
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
+  const [groupTgChatId, setGroupTgChatId] = useState(activeGroup.telegram_group_chat_id ?? "");
+
+  // AI Agent Token creation
+  const [agentName, setAgentName] = useState("GPT 6.2");
+  const [agentRole, setAgentRole] = useState<AgentRole>("admin");
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Labels & Templates
+  const [labelName, setLabelName] = useState("");
+  const [labelColor, setLabelColor] = useState("#6366f1");
+  const [tplName, setTplName] = useState("");
+  const [tplFieldsRaw, setTplFieldsRaw] = useState(
+    "On-Screen Hook (short_text)\nCaption (multiline)\nHashtags (hashtags)"
+  );
+  const [tplCheckRaw, setTplCheckRaw] = useState(
+    "Export 9:16 video\nVerify audio levels\nPaste caption & hashtags"
+  );
+
+  const origin =
+    typeof window !== "undefined"
+      ? window.location.origin
+      : process.env.NEXT_PUBLIC_APP_URL || "https://your-app.vercel.app";
+
+  const mcpUrl = `${origin}/api/mcp`;
+  const openApiUrl = `${origin}/api/openapi.json`;
+  const mcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        "simple-kanban": {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${revealedToken ?? "sk_kb_YOUR_TOKEN"}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  async function copy(key: string, label: string, value: string) {
+    await navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    showToast(`Copied ${label}`);
+    setTimeout(() => setCopiedKey(null), 1600);
+  }
+
+  const storagePct = Math.min(100, Math.round((storageBytesUsed / ONE_GB_BYTES) * 100));
+
+  return (
+    <AppShell
+      profile={profile}
+      groups={groups}
+      activeGroup={activeGroup}
+      boards={boards}
+      notifications={notifications}
+    >
+      <div className="max-w-5xl mx-auto p-3 sm:p-6 space-y-6">
+        <div>
+          <h1 className="text-lg font-semibold">Workspace, AI Agents &amp; Notifications</h1>
+          <p className="text-xs text-[var(--muted)]">
+            Manage {activeGroup.name}, connect AI agents (GPT 6.2) via MCP, and configure Telegram/Gmail notifications.
+          </p>
+        </div>
+
+        {/* 1. AI Agents & MCP Connection */}
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bot className="h-4 w-4 text-[var(--primary)]" />
+              <h2 className="text-sm font-semibold">AI Agents &amp; Remote MCP Server</h2>
+            </div>
+            <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
+              Self-Documenting MCP + OpenAPI
+            </span>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!agentName.trim() || creatingAgent) return;
+              setCreatingAgent(true);
+              try {
+                const res = await createAgentTokenAction(activeGroup.id, agentName, agentRole);
+                setRevealedToken(res.rawToken);
+                setAgentName("");
+                router.refresh();
+                showToast(`Created AI agent "${res.agent.name}"`);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : "Failed to create token", "error");
+              } finally {
+                setCreatingAgent(false);
+              }
+            }}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              type="text"
+              required
+              value={agentName}
+              onChange={(e) => setAgentName(e.target.value)}
+              placeholder="Agent Name (e.g., GPT 6.2)"
+              className="flex-1 min-w-[160px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+            />
+            <select
+              value={agentRole}
+              onChange={(e) => setAgentRole(e.target.value as AgentRole)}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+            >
+              <option value="admin">Admin (Columns, Swimlanes &amp; Cards)</option>
+              <option value="write">Write (Cards &amp; Copy Fields)</option>
+              <option value="read">Read-Only (Search &amp; Status)</option>
+            </select>
+            <button
+              type="submit"
+              disabled={creatingAgent}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] px-4 py-2 text-xs font-semibold disabled:opacity-60"
+            >
+              <KeyRound className="h-3.5 w-3.5" />{" "}
+              {creatingAgent ? "Generating..." : "Generate Agent Token"}
+            </button>
+          </form>
+
+          {revealedToken && (
+            <div className="rounded-xl border border-[var(--success)]/60 bg-[var(--success)]/10 p-3.5 space-y-2">
+              <div className="text-xs font-semibold text-[var(--success)]">
+                Copy your new Bearer token now — it will only be shown once:
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 rounded-lg bg-[var(--surface)] border border-[var(--border)] px-3 py-2 text-xs font-mono break-all">
+                  {revealedToken}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copy("token", "Bearer Token", revealedToken)}
+                  className="px-3 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold shrink-0"
+                >
+                  {copiedKey === "token" ? "Copied!" : "Copy"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Active Agent Identities */}
+          <div className="space-y-2">
+            {agents.length === 0 ? (
+              <div className="text-xs text-[var(--muted)]">
+                No AI agents configured yet. Create one above to connect GPT 6.2.
+              </div>
+            ) : (
+              agents.map((ag) => (
+                <div
+                  key={ag.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <Bot className="h-3.5 w-3.5 text-[var(--primary)]" />
+                      {ag.name}
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase">
+                        {ag.role}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)]">
+                      Token: {ag.token_prefix}... •{" "}
+                      {ag.last_used_at
+                        ? `Last used ${new Date(ag.last_used_at).toLocaleString()}`
+                        : "Never used yet"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await revokeAgentTokenAction(activeGroup.id, ag.id);
+                      router.refresh();
+                      showToast(`Revoked ${ag.name}`);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-[var(--danger)]/40 text-[var(--danger)] hover:bg-[var(--danger)]/10 text-xs"
+                  >
+                    Revoke
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Connection Endpoints */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--border)] text-xs">
+            <div className="space-y-1.5">
+              <div className="font-semibold text-[var(--muted)]">MCP Client Config Snippet</div>
+              <pre className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[11px] overflow-x-auto">
+                {mcpConfigJson}
+              </pre>
+              <button
+                type="button"
+                onClick={() => void copy("mcpjson", "MCP JSON", mcpConfigJson)}
+                className="inline-flex items-center gap-1 text-xs text-[var(--primary)] hover:underline"
+              >
+                <Copy className="h-3 w-3" /> Copy MCP JSON
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <div className="font-semibold text-[var(--muted)] mb-1">Remote MCP URL</div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] truncate">
+                    {mcpUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copy("mcpurl", "MCP URL", mcpUrl)}
+                    className="p-1.5 rounded-lg border border-[var(--border)]"
+                  >
+                    {copiedKey === "mcpurl" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-[var(--muted)] mb-1">
+                  OpenAPI Schema (Custom GPT Actions)
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] truncate">
+                    {openApiUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copy("openapi", "OpenAPI URL", openApiUrl)}
+                    className="p-1.5 rounded-lg border border-[var(--border)]"
+                  >
+                    {copiedKey === "openapi" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 2. Profile & Notifications (In-App + Telegram + Gmail SMTP) */}
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="h-4 w-4 text-[var(--primary)]" />
+            <h2 className="text-sm font-semibold">Profile &amp; Notifications (In-App, Telegram, Gmail)</h2>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="space-y-3">
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">Display Name</label>
+                <input
+                  type="text"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">
+                  Personal Telegram Chat ID
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={telegramChatId}
+                    onChange={(e) => setTelegramChatId(e.target.value)}
+                    placeholder="e.g., 123456789"
+                    className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await createTelegramLinkCodeAction();
+                      setTelegramLink(res);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium"
+                  >
+                    Link Code
+                  </button>
+                  {telegramChatId && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await testTelegramAction(telegramChatId);
+                          showToast("Test Telegram message sent!");
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : "Failed", "error");
+                        }
+                      }}
+                      className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                {telegramLink && (
+                  <div className="mt-2 rounded-xl bg-[var(--surface-2)] p-2.5 text-[11px] space-y-1">
+                    <div>
+                      Send <code>/start {telegramLink.code}</code> to your Telegram bot
+                      {telegramLink.botUsername ? ` (@${telegramLink.botUsername})` : ""}.
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="font-medium text-[var(--muted)]">Alert Channels</div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={prefs.in_app}
+                  onChange={(e) => setPrefs((p) => ({ ...p, in_app: e.target.checked }))}
+                />
+                <span>In-App Notification Bell (Always free)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={prefs.telegram}
+                  onChange={(e) => setPrefs((p) => ({ ...p, telegram: e.target.checked }))}
+                />
+                <span>Telegram Bot Alerts (Requires TELEGRAM_BOT_TOKEN)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={prefs.email_on_assign}
+                  onChange={(e) => setPrefs((p) => ({ ...p, email_on_assign: e.target.checked }))}
+                />
+                <span>Gmail Alert when assigned to a ticket</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={prefs.email_on_mention}
+                  onChange={(e) => setPrefs((p) => ({ ...p, email_on_mention: e.target.checked }))}
+                />
+                <span>Gmail Alert on comment / @mention</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await updateProfileAction({
+                    displayName,
+                    telegramChatId: telegramChatId || null,
+                    notificationPrefs: prefs,
+                  });
+                  router.refresh();
+                  showToast("Saved notification settings");
+                }}
+                className="mt-2 px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+              >
+                Save Preferences
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* 3. Group Members & Shared Telegram Chat */}
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <UserPlus className="h-4 w-4 text-[var(--primary)]" />
+            <h2 className="text-sm font-semibold">Group Members &amp; Shared Chat</h2>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+            {members.map((m) => (
+              <div
+                key={m.user_id}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 flex items-center justify-between"
+              >
+                <div>
+                  <div className="font-semibold">{m.profile?.display_name}</div>
+                  <div className="text-[11px] text-[var(--muted)]">{m.profile?.email}</div>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase">
+                  {m.role}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!inviteEmail.trim()) return;
+              try {
+                await addMemberAction(activeGroup.id, inviteEmail, inviteRole);
+                setInviteEmail("");
+                router.refresh();
+                showToast("Added member to group!");
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : "Failed to add member", "error");
+              }
+            }}
+            className="flex flex-wrap gap-2 text-xs"
+          >
+            <input
+              type="email"
+              required
+              value={inviteEmail}
+              onChange={(e) => setInviteEmail(e.target.value)}
+              placeholder="Existing user email (added in Supabase Auth)"
+              className="flex-1 min-w-[200px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+            />
+            <select
+              value={inviteRole}
+              onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+            >
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+            </select>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+            >
+              Add to Group
+            </button>
+          </form>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await updateGroupTelegramAction(activeGroup.id, groupTgChatId || null);
+              router.refresh();
+              showToast("Saved shared group Telegram chat ID");
+            }}
+            className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border)] text-xs"
+          >
+            <input
+              type="text"
+              value={groupTgChatId}
+              onChange={(e) => setGroupTgChatId(e.target.value)}
+              placeholder="Shared Telegram Group Chat ID (send /chatid to bot in group)"
+              className="flex-1 min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+            />
+            <button
+              type="submit"
+              className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold"
+            >
+              Save Group Telegram
+            </button>
+          </form>
+        </section>
+
+        {/* 4. Labels, Templates & Storage Quota */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Tag className="h-4 w-4 text-[var(--primary)]" />
+              <h2 className="text-sm font-semibold">Labels &amp; Card Templates</h2>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {labels.map((lb) => (
+                <span
+                  key={lb.id}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold"
+                  style={{
+                    backgroundColor: `${lb.color}22`,
+                    color: lb.color,
+                    border: `1px solid ${lb.color}55`,
+                  }}
+                >
+                  {lb.name}
+                </span>
+              ))}
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!labelName.trim()) return;
+                await createLabelAction(activeGroup.id, labelName, labelColor);
+                setLabelName("");
+                router.refresh();
+                showToast("Created label");
+              }}
+              className="flex gap-2 text-xs"
+            >
+              <input
+                type="text"
+                required
+                value={labelName}
+                onChange={(e) => setLabelName(e.target.value)}
+                placeholder="Label (e.g., IG Reel, YT Short)"
+                className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+              />
+              <input
+                type="color"
+                value={labelColor}
+                onChange={(e) => setLabelColor(e.target.value)}
+                className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
+              />
+              <button
+                type="submit"
+                className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            </form>
+
+            {boards[0] && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!tplName.trim()) return;
+                  const parsedFields = tplFieldsRaw
+                    .split("\n")
+                    .map((line) => line.trim())
+                    .filter(Boolean)
+                    .map((line) => {
+                      const match = line.match(/^(.*?)\((short_text|multiline|hashtags|tags_csv)\)$/i);
+                      const label = (match ? match[1] : line).trim();
+                      const field_type = (
+                        match ? match[2].toLowerCase() : "multiline"
+                      ) as CopyFieldType;
+                      return {
+                        field_key: label.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+                        label,
+                        field_type,
+                        char_limit: null,
+                      };
+                    });
+
+                  const checklistItems = tplCheckRaw
+                    .split("\n")
+                    .map((l) => l.trim())
+                    .filter(Boolean);
+
+                  await createTemplateAction(activeGroup.id, {
+                    boardId: boards[0].id,
+                    name: tplName,
+                    defaultCopyFields: parsedFields,
+                    defaultChecklists:
+                      checklistItems.length > 0
+                        ? [{ title: "Production Checklist", items: checklistItems }]
+                        : [],
+                  });
+                  setTplName("");
+                  router.refresh();
+                  showToast("Created card template");
+                }}
+                className="space-y-2 pt-3 border-t border-[var(--border)] text-xs"
+              >
+                <div className="font-semibold text-[var(--muted)]">
+                  New Card Template ({templates.length} saved)
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  placeholder="Template Name (e.g., Instagram Reel)"
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                />
+                <textarea
+                  rows={3}
+                  value={tplFieldsRaw}
+                  onChange={(e) => setTplFieldsRaw(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                />
+                <textarea
+                  rows={3}
+                  value={tplCheckRaw}
+                  onChange={(e) => setTplCheckRaw(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold hover:border-[var(--primary)]"
+                >
+                  Save Card Template
+                </button>
+              </form>
+            )}
+          </section>
+
+          {/* Storage Usage Meter */}
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-[var(--primary)]" />
+              <h2 className="text-sm font-semibold">Supabase Storage Quota (1 GB Free Tier)</h2>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between font-medium">
+                <span>{formatBytes(storageBytesUsed)} used</span>
+                <span className="text-[var(--muted)]">1.00 GB limit ({storagePct}%)</span>
+              </div>
+              <div className="h-3 rounded-full bg-[var(--surface-2)] border border-[var(--border)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--primary)] transition-all"
+                  style={{ width: `${storagePct}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+                Keep thumbnails, carousel slides, and scripts (&lt;50 MB) inside Supabase Storage, and link raw 4K footage via Google Drive / Frame.io in the card Links section.
+              </p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </AppShell>
+  );
+}

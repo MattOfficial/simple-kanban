@@ -1,0 +1,913 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { dispatchNotifications } from "@/lib/notifications/dispatch";
+import { detectLinkProvider } from "@/lib/utils";
+import {
+  assertBoardInGroup,
+  assertCardInGroup,
+  logActivity,
+  nextFractionalPosition,
+  type ActorContext,
+} from "./context";
+import { getGroupDirectory, hydrateCardsForBoard } from "./workspace-service";
+import type {
+  CardFull,
+  CardPriority,
+  CopyField,
+  CopyFieldType,
+  TemplateChecklistDef,
+  TemplateCopyFieldDef,
+} from "@/types/database";
+
+export interface SearchCardsParams {
+  boardId?: string;
+  query?: string;
+  column?: string;
+  swimlane?: string;
+  assignee?: string;
+  label?: string;
+  scheduledFrom?: string;
+  scheduledTo?: string;
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export async function getCardFull(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string
+): Promise<CardFull> {
+  const cardMeta = await assertCardInGroup(db, cardId, groupId);
+  const [{ data: cardRow }, directory] = await Promise.all([
+    db.from("cards").select("*").eq("id", cardMeta.id).single(),
+    getGroupDirectory(db, groupId),
+  ]);
+
+  if (!cardRow) throw new Error("Card not found");
+
+  const hydrated = await hydrateCardsForBoard(
+    db,
+    [cardRow as Record<string, unknown>],
+    directory.members,
+    directory.agents,
+    directory.labels
+  );
+
+  return hydrated[0];
+}
+
+export async function searchCards(
+  db: SupabaseClient,
+  groupId: string,
+  params: SearchCardsParams
+): Promise<CardFull[]> {
+  const { data: boards } = await db
+    .from("boards")
+    .select("id")
+    .eq("group_id", groupId)
+    .eq("is_archived", false);
+
+  const allowedBoardIds = (boards ?? []).map((b) => String(b.id));
+  if (allowedBoardIds.length === 0) return [];
+
+  const targetBoardIds = params.boardId
+    ? allowedBoardIds.filter((id) => id === params.boardId)
+    : allowedBoardIds;
+
+  if (targetBoardIds.length === 0) return [];
+
+  let queryBuilder = db.from("cards").select("*").in("board_id", targetBoardIds);
+
+  if (!params.includeArchived) {
+    queryBuilder = queryBuilder.eq("is_archived", false);
+  }
+  if (params.scheduledFrom) {
+    queryBuilder = queryBuilder.gte("scheduled_at", params.scheduledFrom);
+  }
+  if (params.scheduledTo) {
+    queryBuilder = queryBuilder.lte("scheduled_at", params.scheduledTo);
+  }
+
+  const [{ data: cardRows }, directory, { data: cols }, { data: lanes }] = await Promise.all([
+    queryBuilder.order("position", { ascending: true }),
+    getGroupDirectory(db, groupId),
+    db.from("columns").select("*").in("board_id", targetBoardIds),
+    db.from("swimlanes").select("*").in("board_id", targetBoardIds),
+  ]);
+
+  let cards = await hydrateCardsForBoard(
+    db,
+    (cardRows ?? []) as Record<string, unknown>[],
+    directory.members,
+    directory.agents,
+    directory.labels
+  );
+
+  if (params.column) {
+    const colTarget = params.column.trim().toLowerCase();
+    const matchedColIds = new Set(
+      (cols ?? [])
+        .filter((c) => c.id === params.column || c.name.toLowerCase() === colTarget)
+        .map((c) => c.id)
+    );
+    cards = cards.filter((c) => matchedColIds.has(c.column_id));
+  }
+
+  if (params.swimlane) {
+    const laneTarget = params.swimlane.trim().toLowerCase();
+    if (laneTarget === "none" || laneTarget === "unassigned") {
+      cards = cards.filter((c) => !c.swimlane_id);
+    } else {
+      const matchedLaneIds = new Set(
+        (lanes ?? [])
+          .filter((l) => l.id === params.swimlane || l.name.toLowerCase() === laneTarget)
+          .map((l) => l.id)
+      );
+      cards = cards.filter((c) => c.swimlane_id && matchedLaneIds.has(c.swimlane_id));
+    }
+  }
+
+  if (params.assignee) {
+    const target = params.assignee.trim().toLowerCase();
+    if (target === "unassigned") {
+      cards = cards.filter((c) => c.assignees.length === 0 && !c.assigned_agent_id);
+    } else {
+      cards = cards.filter(
+        (c) =>
+          c.assignees.some(
+            (u) =>
+              u.id === params.assignee ||
+              u.email.toLowerCase() === target ||
+              u.display_name.toLowerCase().includes(target)
+          ) ||
+          (c.assigned_agent &&
+            (c.assigned_agent.id === params.assignee ||
+              c.assigned_agent.name.toLowerCase().includes(target)))
+      );
+    }
+  }
+
+  if (params.label) {
+    const target = params.label.trim().toLowerCase();
+    cards = cards.filter((c) =>
+      c.labels.some((l) => l.id === params.label || l.name.toLowerCase() === target)
+    );
+  }
+
+  if (params.query) {
+    const q = params.query.trim().toLowerCase();
+    cards = cards.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        c.description.toLowerCase().includes(q) ||
+        c.copy_fields.some(
+          (cf) => cf.content.toLowerCase().includes(q) || cf.label.toLowerCase().includes(q)
+        )
+    );
+  }
+
+  const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
+  return cards.slice(0, limit);
+}
+
+export interface CreateCardInput {
+  boardId: string;
+  columnId: string;
+  swimlaneId?: string | null;
+  title: string;
+  description?: string;
+  priority?: CardPriority;
+  scheduledAt?: string | null;
+  hasSpecificTime?: boolean;
+  assigneeIds?: string[];
+  assignedAgentId?: string | null;
+  labelIds?: string[];
+  templateId?: string | null;
+  copyFields?: Array<{
+    field_key: string;
+    label: string;
+    content: string;
+    field_type?: CopyFieldType;
+    char_limit?: number | null;
+  }>;
+  checklists?: Array<{ title: string; items: string[] }>;
+  links?: Array<{ label: string; url: string }>;
+}
+
+export async function createCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  input: CreateCardInput
+): Promise<CardFull> {
+  await assertBoardInGroup(db, input.boardId, groupId);
+
+  const { data: existingInCol } = await db
+    .from("cards")
+    .select("position")
+    .eq("column_id", input.columnId)
+    .eq("is_archived", false);
+
+  const position = nextFractionalPosition((existingInCol ?? []).map((r) => Number(r.position)));
+
+  // Optional template merge
+  let labelIds = [...(input.labelIds ?? [])];
+  const copyFieldsToCreate = [...(input.copyFields ?? [])];
+  let checklistsToCreate = [...(input.checklists ?? [])];
+
+  if (input.templateId) {
+    const { data: tpl } = await db
+      .from("card_templates")
+      .select("*")
+      .eq("id", input.templateId)
+      .eq("board_id", input.boardId)
+      .maybeSingle();
+
+    if (tpl) {
+      labelIds = [...new Set([...labelIds, ...((tpl.default_label_ids as string[]) ?? [])])];
+      const existingKeys = new Set(copyFieldsToCreate.map((cf) => cf.field_key));
+      const tplFields = (tpl.default_copy_fields as TemplateCopyFieldDef[]) ?? [];
+      for (const f of tplFields) {
+        if (!existingKeys.has(f.field_key)) {
+          copyFieldsToCreate.push({
+            field_key: f.field_key,
+            label: f.label,
+            content: "",
+            field_type: f.field_type,
+            char_limit: f.char_limit,
+          });
+        }
+      }
+      const tplChecklists = (tpl.default_checklists as TemplateChecklistDef[]) ?? [];
+      if (checklistsToCreate.length === 0) {
+        checklistsToCreate = tplChecklists;
+      }
+    }
+  }
+
+  const { data: card, error } = await db
+    .from("cards")
+    .insert({
+      board_id: input.boardId,
+      column_id: input.columnId,
+      swimlane_id: input.swimlaneId ?? null,
+      position,
+      title: input.title.trim(),
+      description: input.description ?? "",
+      priority: input.priority ?? "medium",
+      scheduled_at: input.scheduledAt ?? null,
+      has_specific_time: input.hasSpecificTime ?? false,
+      created_by_user_id: actor.kind === "user" ? actor.userId : null,
+      created_by_agent_id: actor.kind === "agent" ? actor.agentId : null,
+      assigned_agent_id: input.assignedAgentId ?? null,
+    })
+    .select("*")
+    .single();
+
+  if (error || !card) throw new Error(error?.message ?? "Failed to create card");
+
+  const parallelInserts: PromiseLike<unknown>[] = [];
+
+  if (input.assigneeIds && input.assigneeIds.length > 0) {
+    parallelInserts.push(
+      db
+        .from("card_assignees")
+        .insert(input.assigneeIds.map((uid) => ({ card_id: card.id, user_id: uid })))
+    );
+  }
+
+  if (labelIds.length > 0) {
+    parallelInserts.push(
+      db.from("card_labels").insert(labelIds.map((lid) => ({ card_id: card.id, label_id: lid })))
+    );
+  }
+
+  if (copyFieldsToCreate.length > 0) {
+    parallelInserts.push(
+      db.from("card_copy_fields").insert(
+        copyFieldsToCreate.map((cf, idx) => ({
+          card_id: card.id,
+          field_key: cf.field_key,
+          label: cf.label,
+          content: cf.content,
+          field_type: cf.field_type ?? "multiline",
+          char_limit: cf.char_limit ?? null,
+          position: (idx + 1) * 1000,
+        }))
+      )
+    );
+  }
+
+  if (input.links && input.links.length > 0) {
+    parallelInserts.push(
+      db.from("card_links").insert(
+        input.links.map((lk, idx) => ({
+          card_id: card.id,
+          label: lk.label,
+          url: lk.url,
+          provider: detectLinkProvider(lk.url),
+          position: (idx + 1) * 1000,
+        }))
+      )
+    );
+  }
+
+  parallelInserts.push(
+    logActivity(db, {
+      groupId,
+      boardId: input.boardId,
+      cardId: card.id,
+      actor,
+      action: "card.created",
+      metadata: { title: card.title },
+    })
+  );
+
+  await Promise.all(parallelInserts);
+
+  for (let i = 0; i < checklistsToCreate.length; i++) {
+    const clDef = checklistsToCreate[i];
+    const { data: cl } = await db
+      .from("checklists")
+      .insert({ card_id: card.id, title: clDef.title, position: (i + 1) * 1000 })
+      .select("*")
+      .single();
+
+    if (cl && clDef.items.length > 0) {
+      await db.from("checklist_items").insert(
+        clDef.items.map((text, idx) => ({
+          checklist_id: cl.id,
+          text,
+          position: (idx + 1) * 1000,
+        }))
+      );
+    }
+  }
+
+  if (input.assigneeIds && input.assigneeIds.length > 0) {
+    const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+    await dispatchNotifications({
+      groupId,
+      cardId: card.id,
+      recipientUserIds: input.assigneeIds.filter(
+        (uid) => actor.kind !== "user" || uid !== actor.userId
+      ),
+      type: "assigned",
+      title: `Assigned: ${card.title}`,
+      body: `${actorName} assigned you to "${card.title}".`,
+      actionPath: `/boards/${input.boardId}?card=${card.id}`,
+    });
+  }
+
+  return getCardFull(db, groupId, card.id);
+}
+
+export async function updateCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    priority?: CardPriority;
+    columnId?: string;
+    swimlaneId?: string | null;
+    position?: number;
+    scheduledAt?: string | null;
+    hasSpecificTime?: boolean;
+    coverAttachmentId?: string | null;
+    isArchived?: boolean;
+    assigneeIds?: string[];
+    assignedAgentId?: string | null;
+    labelIds?: string[];
+  }
+): Promise<CardFull> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+
+  const updateFields: Record<string, unknown> = {};
+  if (patch.title !== undefined) updateFields.title = patch.title.trim();
+  if (patch.description !== undefined) updateFields.description = patch.description;
+  if (patch.priority !== undefined) updateFields.priority = patch.priority;
+  if (patch.columnId !== undefined) updateFields.column_id = patch.columnId;
+  if (patch.swimlaneId !== undefined) updateFields.swimlane_id = patch.swimlaneId;
+  if (patch.position !== undefined) updateFields.position = patch.position;
+  if (patch.scheduledAt !== undefined) updateFields.scheduled_at = patch.scheduledAt;
+  if (patch.hasSpecificTime !== undefined) updateFields.has_specific_time = patch.hasSpecificTime;
+  if (patch.coverAttachmentId !== undefined) updateFields.cover_attachment_id = patch.coverAttachmentId;
+  if (patch.isArchived !== undefined) updateFields.is_archived = patch.isArchived;
+  if (patch.assignedAgentId !== undefined) updateFields.assigned_agent_id = patch.assignedAgentId;
+
+  if (Object.keys(updateFields).length > 0) {
+    const { error } = await db.from("cards").update(updateFields).eq("id", cardId);
+    if (error) throw new Error(error.message);
+  }
+
+  if (patch.assigneeIds !== undefined) {
+    const { data: prevAssignees } = await db
+      .from("card_assignees")
+      .select("user_id")
+      .eq("card_id", cardId);
+    const prevSet = new Set((prevAssignees ?? []).map((a) => String(a.user_id)));
+
+    await db.from("card_assignees").delete().eq("card_id", cardId);
+    if (patch.assigneeIds.length > 0) {
+      await db.from("card_assignees").insert(
+        patch.assigneeIds.map((uid) => ({ card_id: cardId, user_id: uid }))
+      );
+    }
+
+    const newlyAdded = patch.assigneeIds.filter(
+      (uid) => !prevSet.has(uid) && (actor.kind !== "user" || uid !== actor.userId)
+    );
+    if (newlyAdded.length > 0) {
+      const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+      await dispatchNotifications({
+        groupId,
+        cardId,
+        recipientUserIds: newlyAdded,
+        type: "assigned",
+        title: `Assigned: ${patch.title ?? existing.title}`,
+        body: `${actorName} assigned you to "${patch.title ?? existing.title}".`,
+        actionPath: `/boards/${existing.board_id}?card=${cardId}`,
+      });
+    }
+  }
+
+  if (patch.labelIds !== undefined) {
+    await db.from("card_labels").delete().eq("card_id", cardId);
+    if (patch.labelIds.length > 0) {
+      await db.from("card_labels").insert(
+        patch.labelIds.map((lid) => ({ card_id: cardId, label_id: lid }))
+      );
+    }
+  }
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId,
+    actor,
+    action: "card.updated",
+    metadata: { fields: Object.keys(patch) },
+  });
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function moveCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  target: {
+    columnId?: string;
+    columnName?: string;
+    swimlaneId?: string | null;
+    swimlaneName?: string | null;
+    position?: number | "top" | "bottom";
+  }
+): Promise<CardFull> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+
+  let targetColumnId = target.columnId ?? existing.column_id;
+  let targetColumnLabel = "";
+
+  if (target.columnName) {
+    const { data: cols } = await db
+      .from("columns")
+      .select("id, name")
+      .eq("board_id", existing.board_id);
+    const match = (cols ?? []).find(
+      (c) => c.name.toLowerCase() === target.columnName!.trim().toLowerCase()
+    );
+    if (!match) {
+      throw new Error(`Column "${target.columnName}" not found on this board`);
+    }
+    targetColumnId = match.id;
+    targetColumnLabel = match.name;
+  } else if (target.columnId) {
+    const { data: col } = await db
+      .from("columns")
+      .select("id, name")
+      .eq("id", target.columnId)
+      .eq("board_id", existing.board_id)
+      .maybeSingle();
+    if (!col) throw new Error("Target column does not belong to this board");
+    targetColumnLabel = col.name;
+  }
+
+  let targetSwimlaneId: string | null | undefined = target.swimlaneId;
+  if (target.swimlaneName !== undefined) {
+    if (target.swimlaneName === null || target.swimlaneName === "") {
+      targetSwimlaneId = null;
+    } else {
+      const { data: lanes } = await db
+        .from("swimlanes")
+        .select("id, name")
+        .eq("board_id", existing.board_id);
+      const laneMatch = (lanes ?? []).find(
+        (l) => l.name.toLowerCase() === target.swimlaneName!.trim().toLowerCase()
+      );
+      if (!laneMatch) {
+        throw new Error(`Swimlane "${target.swimlaneName}" not found on this board`);
+      }
+      targetSwimlaneId = laneMatch.id;
+    }
+  }
+
+  let nextPos: number;
+  if (typeof target.position === "number") {
+    nextPos = target.position;
+  } else {
+    const { data: siblings } = await db
+      .from("cards")
+      .select("position")
+      .eq("column_id", targetColumnId)
+      .eq("is_archived", false)
+      .neq("id", cardId);
+    const positions = (siblings ?? []).map((s) => Number(s.position));
+    if (target.position === "top") {
+      nextPos = positions.length > 0 ? Math.min(...positions) / 2 : 1000;
+    } else {
+      nextPos = nextFractionalPosition(positions);
+    }
+  }
+
+  const updatePayload: Record<string, unknown> = {
+    column_id: targetColumnId,
+    position: nextPos,
+  };
+  if (targetSwimlaneId !== undefined) {
+    updatePayload.swimlane_id = targetSwimlaneId;
+  }
+
+  const { error } = await db.from("cards").update(updatePayload).eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId,
+    actor,
+    action: "card.moved",
+    metadata: { column_id: targetColumnId, column_name: targetColumnLabel },
+  });
+
+  if (targetColumnId !== existing.column_id) {
+    const { data: assignees } = await db
+      .from("card_assignees")
+      .select("user_id")
+      .eq("card_id", cardId);
+    const recipientIds = (assignees ?? [])
+      .map((a) => String(a.user_id))
+      .filter((uid) => actor.kind !== "user" || uid !== actor.userId);
+    if (recipientIds.length > 0 && targetColumnLabel) {
+      const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+      await dispatchNotifications({
+        groupId,
+        cardId,
+        recipientUserIds: recipientIds,
+        type: "moved",
+        title: `Moved to ${targetColumnLabel}: ${existing.title}`,
+        body: `${actorName} moved "${existing.title}" to ${targetColumnLabel}.`,
+        actionPath: `/boards/${existing.board_id}?card=${cardId}`,
+      });
+    }
+  }
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function upsertCopyFields(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  fields: Array<{
+    field_key: string;
+    label?: string;
+    content: string;
+    field_type?: CopyFieldType;
+    char_limit?: number | null;
+  }>
+): Promise<CopyField[]> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+  const { data: currentFields } = await db
+    .from("card_copy_fields")
+    .select("*")
+    .eq("card_id", cardId)
+    .order("position", { ascending: true });
+
+  const currentMap = new Map<string, CopyField>();
+  (currentFields ?? []).forEach((f) => currentMap.set(f.field_key, f as CopyField));
+
+  let maxPos =
+    (currentFields ?? []).reduce((m, f) => Math.max(m, Number(f.position)), 0) || 0;
+
+  for (const field of fields) {
+    const prev = currentMap.get(field.field_key);
+    if (prev) {
+      await db
+        .from("card_copy_fields")
+        .update({
+          label: field.label ?? prev.label,
+          content: field.content,
+          field_type: field.field_type ?? prev.field_type,
+          char_limit: field.char_limit !== undefined ? field.char_limit : prev.char_limit,
+        })
+        .eq("id", prev.id);
+    } else {
+      maxPos += 1000;
+      await db.from("card_copy_fields").insert({
+        card_id: cardId,
+        field_key: field.field_key,
+        label: field.label ?? field.field_key,
+        content: field.content,
+        field_type: field.field_type ?? "multiline",
+        char_limit: field.char_limit ?? null,
+        position: maxPos,
+      });
+    }
+  }
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId,
+    actor,
+    action: "card.copy_fields_updated",
+    metadata: { keys: fields.map((f) => f.field_key) },
+  });
+
+  const { data: updated } = await db
+    .from("card_copy_fields")
+    .select("*")
+    .eq("card_id", cardId)
+    .order("position", { ascending: true });
+
+  return (updated ?? []) as CopyField[];
+}
+
+export async function deleteCopyField(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  fieldKey: string
+) {
+  await assertCardInGroup(db, cardId, groupId);
+  const { error } = await db
+    .from("card_copy_fields")
+    .delete()
+    .eq("card_id", cardId)
+    .eq("field_key", fieldKey);
+  if (error) throw new Error(error.message);
+}
+
+export async function addChecklist(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  title: string,
+  items: string[] = []
+) {
+  await assertCardInGroup(db, cardId, groupId);
+  const { data: existing } = await db
+    .from("checklists")
+    .select("position")
+    .eq("card_id", cardId);
+  const position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+
+  const { data: cl, error } = await db
+    .from("checklists")
+    .insert({ card_id: cardId, title: title.trim(), position })
+    .select("*")
+    .single();
+  if (error || !cl) throw new Error(error?.message ?? "Failed to add checklist");
+
+  if (items.length > 0) {
+    await db.from("checklist_items").insert(
+      items.map((text, idx) => ({
+        checklist_id: cl.id,
+        text: text.trim(),
+        position: (idx + 1) * 1000,
+      }))
+    );
+  }
+  return cl;
+}
+
+export async function addChecklistItem(
+  db: SupabaseClient,
+  groupId: string,
+  checklistId: string,
+  text: string
+) {
+  const { data: cl } = await db
+    .from("checklists")
+    .select("id, card_id")
+    .eq("id", checklistId)
+    .maybeSingle();
+  if (!cl) throw new Error("Checklist not found");
+  await assertCardInGroup(db, cl.card_id, groupId);
+
+  const { data: existing } = await db
+    .from("checklist_items")
+    .select("position")
+    .eq("checklist_id", checklistId);
+  const position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+
+  const { data, error } = await db
+    .from("checklist_items")
+    .insert({ checklist_id: checklistId, text: text.trim(), position })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to add checklist item");
+  return data;
+}
+
+export async function toggleChecklistItem(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  itemId: string,
+  isCompleted: boolean
+) {
+  const { data: item } = await db
+    .from("checklist_items")
+    .select("id, checklist_id, checklists!inner(card_id)")
+    .eq("id", itemId)
+    .maybeSingle();
+  if (!item) throw new Error("Checklist item not found");
+  const clRef = Array.isArray(item.checklists) ? item.checklists[0] : item.checklists;
+  await assertCardInGroup(db, (clRef as { card_id: string }).card_id, groupId);
+
+  const { data, error } = await db
+    .from("checklist_items")
+    .update({
+      is_completed: isCompleted,
+      completed_by: isCompleted && actor.kind === "user" ? actor.userId : null,
+      completed_at: isCompleted ? new Date().toISOString() : null,
+    })
+    .eq("id", itemId)
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to toggle checklist item");
+  return data;
+}
+
+export async function deleteChecklist(db: SupabaseClient, groupId: string, checklistId: string) {
+  const { data: cl } = await db
+    .from("checklists")
+    .select("id, card_id")
+    .eq("id", checklistId)
+    .maybeSingle();
+  if (!cl) throw new Error("Checklist not found");
+  await assertCardInGroup(db, cl.card_id, groupId);
+  const { error } = await db.from("checklists").delete().eq("id", checklistId);
+  if (error) throw new Error(error.message);
+}
+
+export async function deleteChecklistItem(db: SupabaseClient, groupId: string, itemId: string) {
+  const { data: item } = await db
+    .from("checklist_items")
+    .select("id, checklists!inner(card_id)")
+    .eq("id", itemId)
+    .maybeSingle();
+  if (!item) throw new Error("Checklist item not found");
+  const clRef = Array.isArray(item.checklists) ? item.checklists[0] : item.checklists;
+  await assertCardInGroup(db, (clRef as { card_id: string }).card_id, groupId);
+  const { error } = await db.from("checklist_items").delete().eq("id", itemId);
+  if (error) throw new Error(error.message);
+}
+
+export async function addCardLink(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  label: string,
+  url: string
+) {
+  await assertCardInGroup(db, cardId, groupId);
+  const { data: existing } = await db.from("card_links").select("position").eq("card_id", cardId);
+  const position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+
+  const { data, error } = await db
+    .from("card_links")
+    .insert({
+      card_id: cardId,
+      label: label.trim(),
+      url: url.trim(),
+      provider: detectLinkProvider(url),
+      position,
+    })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to add link");
+  return data;
+}
+
+export async function deleteCardLink(db: SupabaseClient, groupId: string, linkId: string) {
+  const { data: lk } = await db
+    .from("card_links")
+    .select("id, card_id")
+    .eq("id", linkId)
+    .maybeSingle();
+  if (!lk) throw new Error("Link not found");
+  await assertCardInGroup(db, lk.card_id, groupId);
+  const { error } = await db.from("card_links").delete().eq("id", linkId);
+  if (error) throw new Error(error.message);
+}
+
+export async function addCardComment(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  body: string
+) {
+  const card = await assertCardInGroup(db, cardId, groupId);
+  const { data, error } = await db
+    .from("card_comments")
+    .insert({
+      card_id: cardId,
+      author_user_id: actor.kind === "user" ? actor.userId : null,
+      author_agent_id: actor.kind === "agent" ? actor.agentId : null,
+      body: body.trim(),
+    })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to post comment");
+
+  await logActivity(db, {
+    groupId,
+    boardId: card.board_id,
+    cardId,
+    actor,
+    action: "card.commented",
+  });
+
+  // Notify card assignees (and any @mentioned display name)
+  const [{ data: assignees }, directory] = await Promise.all([
+    db.from("card_assignees").select("user_id").eq("card_id", cardId),
+    getGroupDirectory(db, groupId),
+  ]);
+
+  const lowerBody = body.toLowerCase();
+  const mentionedIds = directory.members
+    .filter((m) => m.profile && lowerBody.includes(`@${m.profile.display_name.toLowerCase()}`))
+    .map((m) => m.user_id);
+
+  const recipients = [
+    ...new Set([
+      ...(assignees ?? []).map((a) => String(a.user_id)),
+      ...mentionedIds,
+    ]),
+  ].filter((uid) => actor.kind !== "user" || uid !== actor.userId);
+
+  if (recipients.length > 0) {
+    const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+    await dispatchNotifications({
+      groupId,
+      cardId,
+      recipientUserIds: recipients,
+      type: "mentioned",
+      title: `Comment on ${card.title}`,
+      body: `${actorName}: ${body.trim().slice(0, 140)}`,
+      actionPath: `/boards/${card.board_id}?card=${cardId}`,
+    });
+  }
+
+  return data;
+}
+
+export async function getCalendarSchedule(
+  db: SupabaseClient,
+  groupId: string,
+  params: {
+    fromDate: string;
+    toDate: string;
+    boardId?: string;
+    assignee?: string;
+    includeUnscheduled?: boolean;
+  }
+) {
+  const scheduled = await searchCards(db, groupId, {
+    boardId: params.boardId,
+    assignee: params.assignee,
+    scheduledFrom: params.fromDate,
+    scheduledTo: params.toDate,
+    limit: 200,
+  });
+
+  let unscheduled: CardFull[] = [];
+  if (params.includeUnscheduled) {
+    const allCards = await searchCards(db, groupId, {
+      boardId: params.boardId,
+      assignee: params.assignee,
+      limit: 200,
+    });
+    unscheduled = allCards.filter((c) => !c.scheduled_at);
+  }
+
+  return { scheduled, unscheduled };
+}

@@ -1,0 +1,134 @@
+import { z } from "zod";
+
+export const createColumnSchema = z.object({
+  boardId: z.string().uuid(),
+  name: z.string().trim().min(1).max(80),
+  color: z.string().trim().min(1).max(32).default("slate"),
+  wipLimit: z.number().int().positive().nullable().optional(),
+  isDoneColumn: z.boolean().optional().default(false),
+  position: z.number().optional(),
+});
+
+export const updateColumnSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  color: z.string().trim().min(1).max(32).optional(),
+  wipLimit: z.number().int().positive().nullable().optional(),
+  isDoneColumn: z.boolean().optional(),
+  position: z.number().optional(),
+});
+
+export const createSwimlaneSchema = z.object({
+  boardId: z.string().uuid(),
+  name: z.string().trim().min(1).max(80),
+  color: z.string().trim().min(1).max(32).default("indigo"),
+  position: z.number().optional(),
+});
+
+export const updateSwimlaneSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  color: z.string().trim().min(1).max(32).optional(),
+  position: z.number().optional(),
+  isCollapsed: z.boolean().optional(),
+});
+
+export const copyFieldInputSchema = z.object({
+  field_key: z
+    .string()
+    .trim()
+    .min(1)
+    .max(60)
+    .regex(/^[a-z0-9_]+$/i, "Use letters, numbers, or underscores"),
+  label: z.string().trim().min(1).max(80),
+  content: z.string().max(25000).default(""),
+  field_type: z
+    .enum(["short_text", "multiline", "hashtags", "tags_csv"])
+    .default("multiline"),
+  char_limit: z.number().int().positive().nullable().optional(),
+});
+
+export const createCardSchema = z.object({
+  boardId: z.string().uuid(),
+  columnId: z.string().uuid(),
+  swimlaneId: z.string().uuid().nullable().optional(),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(25000).optional().default(""),
+  priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
+  scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
+  hasSpecificTime: z.boolean().optional().default(false),
+  assigneeIds: z.array(z.string().uuid()).optional().default([]),
+  assignedAgentId: z.string().uuid().nullable().optional(),
+  labelIds: z.array(z.string().uuid()).optional().default([]),
+  templateId: z.string().uuid().nullable().optional(),
+  copyFields: z.array(copyFieldInputSchema).optional().default([]),
+  checklists: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).max(120),
+        items: z.array(z.string().trim().min(1).max(300)).default([]),
+      })
+    )
+    .optional()
+    .default([]),
+  links: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(120),
+        url: z.string().url(),
+      })
+    )
+    .optional()
+    .default([]),
+});
+
+export const updateCardSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(25000).optional(),
+  priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
+  columnId: z.string().uuid().optional(),
+  swimlaneId: z.string().uuid().nullable().optional(),
+  position: z.number().optional(),
+  scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
+  hasSpecificTime: z.boolean().optional(),
+  coverAttachmentId: z.string().uuid().nullable().optional(),
+  isArchived: z.boolean().optional(),
+  assigneeIds: z.array(z.string().uuid()).optional(),
+  assignedAgentId: z.string().uuid().nullable().optional(),
+  labelIds: z.array(z.string().uuid()).optional(),
+});
+
+export const createLinkSchema = z.object({
+  label: z.string().trim().min(1).max(120),
+  url: z.string().url().refine((u) => /^https?:\/\//i.test(u), "Must be http or https"),
+});
+
+export const createLabelSchema = z.object({
+  groupId: z.string().uuid(),
+  name: z.string().trim().min(1).max(40),
+  color: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, "Must be a 6-digit hex color"),
+});
+
+export const createTemplateSchema = z.object({
+  boardId: z.string().uuid(),
+  name: z.string().trim().min(1).max(80),
+  defaultLabelIds: z.array(z.string().uuid()).optional().default([]),
+  defaultCopyFields: z
+    .array(
+      z.object({
+        field_key: z.string().trim().min(1).max(60),
+        label: z.string().trim().min(1).max(80),
+        field_type: z.enum(["short_text", "multiline", "hashtags", "tags_csv"]).default("multiline"),
+        char_limit: z.number().int().positive().nullable().optional(),
+      })
+    )
+    .optional()
+    .default([]),
+  defaultChecklists: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).max(120),
+        items: z.array(z.string().trim().min(1).max(300)).default([]),
+      })
+    )
+    .optional()
+    .default([]),
+});

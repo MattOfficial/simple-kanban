@@ -1,0 +1,497 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { generateAgentToken } from "@/lib/auth/agent-auth";
+import { sendTelegramTestMessage } from "@/lib/notifications/dispatch";
+import type { ActorContext } from "@/lib/services/context";
+import * as workspaceService from "@/lib/services/workspace-service";
+import * as cardService from "@/lib/services/card-service";
+import type { AgentRole, CardPriority, CopyFieldType } from "@/types/database";
+
+async function requireUserActor() {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Not authenticated");
+
+  const metaName =
+    typeof user.user_metadata?.display_name === "string"
+      ? user.user_metadata.display_name.trim()
+      : "";
+
+  const actor: ActorContext = {
+    kind: "user",
+    userId: user.id,
+    displayName: metaName || user.email?.split("@")[0] || "User",
+  };
+  return { supabase, user, actor };
+}
+
+export async function createGroupAction(name: string) {
+  const { supabase, user } = await requireUserActor();
+  const result = await workspaceService.createGroup(supabase, user.id, name);
+  revalidatePath("/", "layout");
+  return result;
+}
+
+export async function addMemberAction(groupId: string, email: string, role: "admin" | "member") {
+  const { supabase, user } = await requireUserActor();
+  const member = await workspaceService.addGroupMemberByEmail(
+    supabase,
+    user.id,
+    groupId,
+    email,
+    role
+  );
+  revalidatePath("/", "layout");
+  return member;
+}
+
+export async function updateGroupTelegramAction(groupId: string, chatId: string | null) {
+  const { supabase } = await requireUserActor();
+  const { error } = await supabase
+    .from("groups")
+    .update({ telegram_group_chat_id: chatId || null })
+    .eq("id", groupId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/", "layout");
+  return { ok: true };
+}
+
+export async function testTelegramAction(chatId: string) {
+  await requireUserActor();
+  const ok = await sendTelegramTestMessage(
+    chatId,
+    "<b>Simple Kanban Connected!</b>\nTelegram notifications are active."
+  );
+  if (!ok) {
+    throw new Error("Could not send Telegram message. Check TELEGRAM_BOT_TOKEN and chat ID.");
+  }
+  return { ok: true };
+}
+
+export async function createBoardAction(groupId: string, name: string, description = "") {
+  const { supabase } = await requireUserActor();
+  const trimmed = await workspaceService.assertUniqueBoardName(supabase, groupId, name);
+
+  const { data, error } = await supabase
+    .from("boards")
+    .insert({ group_id: groupId, name: trimmed, description: description.trim(), position: Date.now() })
+    .select("*")
+    .single();
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A board named "${trimmed}" already exists in this group.`);
+    }
+    throw new Error(error?.message ?? "Failed to create board");
+  }
+  revalidatePath("/", "layout");
+  return data;
+}
+
+export async function renameBoardAction(groupId: string, boardId: string, name: string) {
+  const { supabase } = await requireUserActor();
+  const trimmed = await workspaceService.assertUniqueBoardName(supabase, groupId, name, boardId);
+
+  const { data, error } = await supabase
+    .from("boards")
+    .update({ name: trimmed })
+    .eq("id", boardId)
+    .eq("group_id", groupId)
+    .select("*")
+    .single();
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A board named "${trimmed}" already exists in this group.`);
+    }
+    throw new Error(error?.message ?? "Failed to rename board");
+  }
+  revalidatePath("/", "layout");
+  return data;
+}
+
+export async function deleteBoardAction(groupId: string, boardId: string) {
+  const { supabase } = await requireUserActor();
+  const { data: boards } = await supabase
+    .from("boards")
+    .select("id")
+    .eq("group_id", groupId)
+    .eq("is_archived", false);
+
+  if ((boards ?? []).length <= 1) {
+    throw new Error("Cannot delete the last remaining board in a group.");
+  }
+
+  const { error } = await supabase
+    .from("boards")
+    .delete()
+    .eq("id", boardId)
+    .eq("group_id", groupId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/", "layout");
+}
+
+export async function createColumnAction(
+  groupId: string,
+  boardId: string,
+  name: string,
+  color = "slate",
+  wipLimit: number | null = null,
+  isDoneColumn = false
+) {
+  const { supabase, actor } = await requireUserActor();
+  return workspaceService.createColumn(supabase, groupId, actor, {
+    boardId,
+    name,
+    color,
+    wipLimit,
+    isDoneColumn,
+  });
+}
+
+export async function updateColumnAction(
+  groupId: string,
+  _boardId: string,
+  columnId: string,
+  patch: {
+    name?: string;
+    color?: string;
+    wipLimit?: number | null;
+    isDoneColumn?: boolean;
+    position?: number;
+  }
+) {
+  const { supabase } = await requireUserActor();
+  return workspaceService.updateColumn(supabase, groupId, columnId, patch);
+}
+
+export async function deleteColumnAction(groupId: string, _boardId: string, columnId: string) {
+  const { supabase } = await requireUserActor();
+  await workspaceService.deleteColumn(supabase, groupId, columnId);
+}
+
+export async function createSwimlaneAction(
+  groupId: string,
+  boardId: string,
+  name: string,
+  color = "indigo"
+) {
+  const { supabase, actor } = await requireUserActor();
+  return workspaceService.createSwimlane(supabase, groupId, actor, {
+    boardId,
+    name,
+    color,
+  });
+}
+
+export async function updateSwimlaneAction(
+  groupId: string,
+  _boardId: string,
+  swimlaneId: string,
+  patch: { name?: string; color?: string; position?: number; isCollapsed?: boolean }
+) {
+  const { supabase } = await requireUserActor();
+  return workspaceService.updateSwimlane(supabase, groupId, swimlaneId, patch);
+}
+
+export async function deleteSwimlaneAction(groupId: string, _boardId: string, swimlaneId: string) {
+  const { supabase } = await requireUserActor();
+  await workspaceService.deleteSwimlane(supabase, groupId, swimlaneId);
+}
+
+export async function createLabelAction(groupId: string, name: string, color: string) {
+  const { supabase } = await requireUserActor();
+  const label = await workspaceService.createLabel(supabase, groupId, name, color);
+  revalidatePath("/", "layout");
+  return label;
+}
+
+export async function createTemplateAction(
+  groupId: string,
+  input: {
+    boardId: string;
+    name: string;
+    defaultLabelIds?: string[];
+    defaultCopyFields?: Array<{
+      field_key: string;
+      label: string;
+      field_type: CopyFieldType;
+      char_limit: number | null;
+    }>;
+    defaultChecklists?: Array<{ title: string; items: string[] }>;
+  }
+) {
+  const { supabase } = await requireUserActor();
+  const tpl = await workspaceService.createCardTemplate(supabase, groupId, input);
+  revalidatePath(`/boards/${input.boardId}`);
+  return tpl;
+}
+
+export async function createCardAction(
+  groupId: string,
+  input: cardService.CreateCardInput
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.createCard(supabase, groupId, actor, input);
+}
+
+export async function updateCardAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    priority?: CardPriority;
+    columnId?: string;
+    swimlaneId?: string | null;
+    position?: number;
+    scheduledAt?: string | null;
+    hasSpecificTime?: boolean;
+    coverAttachmentId?: string | null;
+    isArchived?: boolean;
+    assigneeIds?: string[];
+    assignedAgentId?: string | null;
+    labelIds?: string[];
+  }
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.updateCard(supabase, groupId, actor, cardId, patch);
+}
+
+export async function moveCardAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  target: {
+    columnId?: string;
+    swimlaneId?: string | null;
+    position?: number | "top" | "bottom";
+  }
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.moveCard(supabase, groupId, actor, cardId, target);
+}
+
+export async function upsertCopyFieldsAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  fields: Array<{
+    field_key: string;
+    label?: string;
+    content: string;
+    field_type?: CopyFieldType;
+    char_limit?: number | null;
+  }>
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.upsertCopyFields(supabase, groupId, actor, cardId, fields);
+}
+
+export async function deleteCopyFieldAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  fieldKey: string
+) {
+  const { supabase } = await requireUserActor();
+  await cardService.deleteCopyField(supabase, groupId, cardId, fieldKey);
+}
+
+export async function addChecklistAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  title: string
+) {
+  const { supabase } = await requireUserActor();
+  return cardService.addChecklist(supabase, groupId, cardId, title);
+}
+
+export async function addChecklistItemAction(
+  groupId: string,
+  _boardId: string,
+  checklistId: string,
+  text: string
+) {
+  const { supabase } = await requireUserActor();
+  return cardService.addChecklistItem(supabase, groupId, checklistId, text);
+}
+
+export async function toggleChecklistItemAction(
+  groupId: string,
+  _boardId: string,
+  itemId: string,
+  isCompleted: boolean
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.toggleChecklistItem(
+    supabase,
+    groupId,
+    actor,
+    itemId,
+    isCompleted
+  );
+}
+
+export async function deleteChecklistAction(groupId: string, _boardId: string, checklistId: string) {
+  const { supabase } = await requireUserActor();
+  await cardService.deleteChecklist(supabase, groupId, checklistId);
+}
+
+export async function deleteChecklistItemAction(groupId: string, _boardId: string, itemId: string) {
+  const { supabase } = await requireUserActor();
+  await cardService.deleteChecklistItem(supabase, groupId, itemId);
+}
+
+export async function addCardLinkAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  label: string,
+  url: string
+) {
+  const { supabase } = await requireUserActor();
+  return cardService.addCardLink(supabase, groupId, cardId, label, url);
+}
+
+export async function deleteCardLinkAction(groupId: string, _boardId: string, linkId: string) {
+  const { supabase } = await requireUserActor();
+  await cardService.deleteCardLink(supabase, groupId, linkId);
+}
+
+export async function registerAttachmentAction(
+  _groupId: string,
+  _boardId: string,
+  cardId: string,
+  input: { storagePath: string; fileName: string; mimeType: string; sizeBytes: number }
+) {
+  const { supabase, user } = await requireUserActor();
+  const { data, error } = await supabase
+    .from("card_attachments")
+    .insert({
+      card_id: cardId,
+      storage_path: input.storagePath,
+      file_name: input.fileName,
+      mime_type: input.mimeType,
+      size_bytes: input.sizeBytes,
+      uploaded_by: user.id,
+    })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to save attachment metadata");
+
+  const { data: signed } = await supabase.storage
+    .from("card-assets")
+    .createSignedUrl(input.storagePath, 3600);
+
+  return { ...data, signed_url: signed?.signedUrl ?? null };
+}
+
+export async function deleteAttachmentAction(
+  _groupId: string,
+  _boardId: string,
+  attachmentId: string,
+  storagePath: string
+) {
+  const { supabase } = await requireUserActor();
+  await supabase.storage.from("card-assets").remove([storagePath]);
+  const { error } = await supabase.from("card_attachments").delete().eq("id", attachmentId);
+  if (error) throw new Error(error.message);
+}
+
+export async function addCommentAction(
+  groupId: string,
+  _boardId: string,
+  cardId: string,
+  body: string
+) {
+  const { supabase, actor } = await requireUserActor();
+  const comment = await cardService.addCardComment(supabase, groupId, actor, cardId, body);
+  return {
+    ...comment,
+    author_name: actor.displayName,
+    is_agent: false,
+  };
+}
+
+export async function createAgentTokenAction(groupId: string, name: string, role: AgentRole) {
+  const { supabase, user } = await requireUserActor();
+  const { data: member } = await supabase
+    .from("group_members")
+    .select("role")
+    .eq("group_id", groupId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!member || !["owner", "admin"].includes(member.role)) {
+    throw new Error("Only group owners or admins can create AI agent tokens");
+  }
+
+  const { rawToken, prefix, hash } = generateAgentToken();
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from("agent_tokens")
+    .insert({
+      group_id: groupId,
+      name: name.trim(),
+      token_prefix: prefix,
+      token_hash: hash,
+      role,
+      created_by: user.id,
+    })
+    .select("id, group_id, name, token_prefix, role, last_used_at, revoked_at, created_by, created_at")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to create AI agent token");
+  revalidatePath("/settings");
+  return { agent: data, rawToken };
+}
+
+export async function revokeAgentTokenAction(groupId: string, agentId: string) {
+  const { supabase, user } = await requireUserActor();
+  const { data: member } = await supabase
+    .from("group_members")
+    .select("role")
+    .eq("group_id", groupId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!member || !["owner", "admin"].includes(member.role)) {
+    throw new Error("Only group owners or admins can revoke AI agent tokens");
+  }
+
+  const admin = createAdminClient();
+  const { error } = await admin
+    .from("agent_tokens")
+    .update({ revoked_at: new Date().toISOString() })
+    .eq("id", agentId)
+    .eq("group_id", groupId);
+
+  if (error) throw new Error(error.message);
+  revalidatePath("/settings");
+}
+
+export async function markNotificationReadAction(notificationId: string) {
+  const { supabase, user } = await requireUserActor();
+  await supabase
+    .from("notifications")
+    .update({ is_read: true })
+    .eq("id", notificationId)
+    .eq("user_id", user.id);
+  revalidatePath("/", "layout");
+}
+
+export async function markAllNotificationsReadAction() {
+  const { supabase, user } = await requireUserActor();
+  await supabase
+    .from("notifications")
+    .update({ is_read: true })
+    .eq("user_id", user.id)
+    .eq("is_read", false);
+  revalidatePath("/", "layout");
+}

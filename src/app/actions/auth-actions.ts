@@ -1,0 +1,82 @@
+"use server";
+
+import crypto from "crypto";
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type { NotificationPrefs } from "@/types/database";
+
+export async function loginWithEmail(formData: FormData): Promise<{ error?: string }> {
+  const email = String(formData.get("email") ?? "").trim();
+  const password = String(formData.get("password") ?? "");
+  const nextPath = String(formData.get("next") ?? "/");
+
+  if (!email || !password) {
+    return { error: "Please enter both email and password." };
+  }
+
+  const supabase = await createClient();
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+
+  if (error) {
+    return { error: "Invalid email or password." };
+  }
+
+  const safeNext = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
+  redirect(safeNext);
+}
+
+export async function signOutAction() {
+  const supabase = await createClient();
+  await supabase.auth.signOut();
+  redirect("/login");
+}
+
+export async function updateProfileAction(input: {
+  displayName?: string;
+  telegramChatId?: string | null;
+  notificationPrefs?: NotificationPrefs;
+}) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Not authenticated");
+
+  const payload: Record<string, unknown> = {};
+  if (input.displayName !== undefined) payload.display_name = input.displayName.trim();
+  if (input.telegramChatId !== undefined) payload.telegram_chat_id = input.telegramChatId || null;
+  if (input.notificationPrefs !== undefined) payload.notification_prefs = input.notificationPrefs;
+
+  const { error } = await supabase.from("profiles").update(payload).eq("id", user.id);
+  if (error) throw new Error(error.message);
+
+  if (input.displayName !== undefined) {
+    await supabase.auth.updateUser({
+      data: { display_name: input.displayName.trim() },
+    });
+  }
+
+  revalidatePath("/", "layout");
+  return { ok: true };
+}
+
+export async function createTelegramLinkCodeAction(): Promise<{ code: string; botUsername: string | null }> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Not authenticated");
+
+  const code = crypto.randomBytes(6).toString("hex");
+  const { error } = await supabase
+    .from("profiles")
+    .update({ telegram_link_code: code })
+    .eq("id", user.id);
+  if (error) throw new Error(error.message);
+
+  return {
+    code,
+    botUsername: process.env.TELEGRAM_BOT_USERNAME || null,
+  };
+}

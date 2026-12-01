@@ -1,0 +1,1085 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  Bot,
+  Calendar,
+  Kanban,
+  List as ListIcon,
+  Plus,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import {
+  createCardAction,
+  createColumnAction,
+  createSwimlaneAction,
+  deleteColumnAction,
+  deleteSwimlaneAction,
+  moveCardAction,
+  updateColumnAction,
+} from "@/app/actions/board-actions";
+import { AppShell } from "@/components/navigation/app-shell";
+import { DesktopKanban, type GroupByMode } from "@/components/board/desktop-kanban";
+import { MobileKanban } from "@/components/board/mobile-kanban";
+import { CalendarView } from "@/components/calendar/calendar-view";
+import { CardDetailModal } from "@/components/card/card-detail-modal";
+import { useToast } from "@/components/ui/toast";
+import { formatScheduledBadge } from "@/lib/utils";
+import type {
+  BoardWorkspaceData,
+  CardFull,
+  Column,
+  NotificationItem,
+  Profile,
+  Swimlane,
+} from "@/types/database";
+
+type ViewMode = "board" | "calendar" | "list";
+type SortMode = "manual" | "assignee_az" | "me_first" | "scheduled" | "updated";
+
+interface BoardWorkspaceProps {
+  profile: Profile;
+  initialData: BoardWorkspaceData;
+  notifications: NotificationItem[];
+}
+
+export function BoardWorkspace({
+  profile,
+  initialData,
+  notifications,
+}: BoardWorkspaceProps) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const { showToast } = useToast();
+
+  const [data, setData] = useState<BoardWorkspaceData>(initialData);
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    const v = searchParams.get("view");
+    return v === "calendar" || v === "list" ? v : "board";
+  });
+  const [groupBy, setGroupBy] = useState<GroupByMode>(() =>
+    initialData.swimlanes.length > 0 ? "swimlanes" : "columns"
+  );
+  const [sortBy, setSortBy] = useState<SortMode>("manual");
+  const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
+  const [labelFilter, setLabelFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [openCardId, setOpenCardId] = useState<string | null>(() => searchParams.get("card"));
+
+  // Empty board onboarding & New Card modal states
+  const [newColName, setNewColName] = useState("");
+  const [newLaneName, setNewLaneName] = useState("");
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [createCardOpen, setCreateCardOpen] = useState(false);
+  const [creatingCard, setCreatingCard] = useState(false);
+  const [newCardTitle, setNewCardTitle] = useState("");
+  const [newCardColId, setNewCardColId] = useState(initialData.columns[0]?.id ?? "");
+  const [newCardLaneId, setNewCardLaneId] = useState<string>("");
+  const [newCardTemplateId, setNewCardTemplateId] = useState<string>("");
+  const [newCardAssignees, setNewCardAssignees] = useState<string[]>([]);
+  const [newCardDate, setNewCardDate] = useState("");
+
+  const lastLocalMutationRef = useRef<number>(0);
+  const createCardLockRef = useRef(false);
+  const onboardingLockRef = useRef(false);
+
+  const markLocalMutation = useCallback(() => {
+    lastLocalMutationRef.current = Date.now();
+  }, []);
+
+  useEffect(() => {
+    setData(initialData);
+    if (!newCardColId && initialData.columns[0]) {
+      setNewCardColId(initialData.columns[0].id);
+    }
+  }, [initialData, newCardColId]);
+
+  const refreshBoard = useCallback(() => {
+    router.refresh();
+  }, [router]);
+
+  // Supabase Realtime sync (debounced & skips echoing our own recent local mutations)
+  useEffect(() => {
+    const supabase = createClient();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleRefresh = () => {
+      if (Date.now() - lastLocalMutationRef.current < 2500) {
+        return;
+      }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        router.refresh();
+      }, 600);
+    };
+
+    const channel = supabase
+      .channel(`board-sync-${data.board.id}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "cards", filter: `board_id=eq.${data.board.id}` },
+        scheduleRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "columns", filter: `board_id=eq.${data.board.id}` },
+        scheduleRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "swimlanes", filter: `board_id=eq.${data.board.id}` },
+        scheduleRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "card_copy_fields" },
+        scheduleRefresh
+      )
+      .subscribe();
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      void supabase.removeChannel(channel);
+    };
+  }, [data.board.id, router]);
+
+  const filteredAndSortedCards = useMemo(() => {
+    let list = [...data.cards];
+
+    if (assigneeFilter === "me") {
+      list = list.filter((c) => c.assignees.some((a) => a.id === profile.id));
+    } else if (assigneeFilter === "unassigned") {
+      list = list.filter((c) => c.assignees.length === 0 && !c.assigned_agent_id);
+    } else if (assigneeFilter.startsWith("agent:")) {
+      const agId = assigneeFilter.slice("agent:".length);
+      list = list.filter((c) => c.assigned_agent_id === agId);
+    } else if (assigneeFilter !== "all") {
+      list = list.filter((c) => c.assignees.some((a) => a.id === assigneeFilter));
+    }
+
+    if (labelFilter !== "all") {
+      list = list.filter((c) => c.labels.some((l) => l.id === labelFilter));
+    }
+
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      list = list.filter(
+        (c) =>
+          c.title.toLowerCase().includes(q) ||
+          c.description.toLowerCase().includes(q) ||
+          c.copy_fields.some(
+            (cf) => cf.content.toLowerCase().includes(q) || cf.label.toLowerCase().includes(q)
+          )
+      );
+    }
+
+    if (sortBy === "assignee_az") {
+      list.sort((a, b) => {
+        const nameA =
+          a.assignees[0]?.display_name || a.assigned_agent?.name || "zzzz_unassigned";
+        const nameB =
+          b.assignees[0]?.display_name || b.assigned_agent?.name || "zzzz_unassigned";
+        return nameA.localeCompare(nameB);
+      });
+    } else if (sortBy === "me_first") {
+      list.sort((a, b) => {
+        const aMe = a.assignees.some((u) => u.id === profile.id) ? 0 : 1;
+        const bMe = b.assignees.some((u) => u.id === profile.id) ? 0 : 1;
+        if (aMe !== bMe) return aMe - bMe;
+        const nameA = a.assignees[0]?.display_name || "zzzz";
+        const nameB = b.assignees[0]?.display_name || "zzzz";
+        return nameA.localeCompare(nameB);
+      });
+    } else if (sortBy === "scheduled") {
+      list.sort((a, b) => {
+        if (!a.scheduled_at && !b.scheduled_at) return 0;
+        if (!a.scheduled_at) return 1;
+        if (!b.scheduled_at) return -1;
+        return a.scheduled_at.localeCompare(b.scheduled_at);
+      });
+    } else if (sortBy === "updated") {
+      list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    }
+
+    return list;
+  }, [data.cards, assigneeFilter, labelFilter, searchQuery, sortBy, profile.id]);
+
+  const activeCard = useMemo(
+    () => (openCardId ? data.cards.find((c) => c.id === openCardId) ?? null : null),
+    [data.cards, openCardId]
+  );
+
+  const columnMap = useMemo(
+    () => new Map(data.columns.map((c) => [c.id, c])),
+    [data.columns]
+  );
+
+  async function handleMoveCard(
+    cardId: string,
+    target: { columnId?: string; swimlaneId?: string | null; position?: number }
+  ) {
+    markLocalMutation();
+    const snapshot = data.cards;
+    setData((prev) => ({
+      ...prev,
+      cards: prev.cards.map((c) =>
+        c.id === cardId
+          ? {
+              ...c,
+              ...(target.columnId ? { column_id: target.columnId } : {}),
+              ...(target.swimlaneId !== undefined ? { swimlane_id: target.swimlaneId } : {}),
+              ...(target.position !== undefined ? { position: target.position } : {}),
+            }
+          : c
+      ),
+    }));
+
+    try {
+      const updated = await moveCardAction(data.group.id, data.board.id, cardId, target);
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === cardId ? updated : c)),
+      }));
+    } catch (err) {
+      setData((prev) => ({ ...prev, cards: snapshot }));
+      showToast(err instanceof Error ? err.message : "Failed to move ticket", "error");
+    }
+  }
+
+  async function handleQuickAddCard(
+    columnId: string,
+    swimlaneId: string | null,
+    title: string
+  ) {
+    markLocalMutation();
+    const tempId = `temp-${crypto.randomUUID()}`;
+    const maxPos = data.cards
+      .filter((c) => c.column_id === columnId)
+      .reduce((m, c) => Math.max(m, c.position), 0);
+
+    const optimisticCard: CardFull = {
+      id: tempId,
+      board_id: data.board.id,
+      column_id: columnId,
+      swimlane_id: swimlaneId,
+      position: maxPos + 1000,
+      title,
+      description: "",
+      priority: "medium",
+      scheduled_at: null,
+      has_specific_time: false,
+      cover_attachment_id: null,
+      is_archived: false,
+      created_by_user_id: profile.id,
+      created_by_agent_id: null,
+      assigned_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      assignees: [],
+      assigned_agent: null,
+      created_by_agent: null,
+      labels: [],
+      copy_fields: [],
+      checklists: [],
+      links: [],
+      attachments: [],
+      comments: [],
+      cover_url: null,
+    };
+
+    setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
+
+    try {
+      const created = await createCardAction(data.group.id, {
+        boardId: data.board.id,
+        columnId,
+        swimlaneId,
+        title,
+      });
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === tempId ? created : c)),
+      }));
+      showToast("Ticket created");
+    } catch (err) {
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.filter((c) => c.id !== tempId),
+      }));
+      showToast(err instanceof Error ? err.message : "Failed to create ticket", "error");
+    }
+  }
+
+  async function handleCreateCardModal(e: React.FormEvent) {
+    e.preventDefault();
+    const targetCol = newCardColId || data.columns[0]?.id;
+    if (!targetCol || !newCardTitle.trim() || createCardLockRef.current) return;
+
+    createCardLockRef.current = true;
+    setCreatingCard(true);
+    markLocalMutation();
+
+    try {
+      const created = await createCardAction(data.group.id, {
+        boardId: data.board.id,
+        columnId: targetCol,
+        swimlaneId: newCardLaneId || null,
+        title: newCardTitle.trim(),
+        templateId: newCardTemplateId || null,
+        assigneeIds: newCardAssignees,
+        scheduledAt: newCardDate ? new Date(`${newCardDate}T12:00:00`).toISOString() : null,
+      });
+      markLocalMutation();
+      setData((prev) => ({ ...prev, cards: [...prev.cards, created] }));
+      setCreateCardOpen(false);
+      setNewCardTitle("");
+      setNewCardAssignees([]);
+      setNewCardDate("");
+      setOpenCardId(created.id);
+      showToast("Ticket created");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to create ticket", "error");
+    } finally {
+      createCardLockRef.current = false;
+      setCreatingCard(false);
+    }
+  }
+
+  async function handleAddColumn(
+    name: string,
+    color = "slate",
+    isDone = false
+  ): Promise<Column | void> {
+    markLocalMutation();
+    const tempId = `temp-col-${crypto.randomUUID()}`;
+    const maxPos = data.columns.reduce((m, c) => Math.max(m, c.position), 0);
+    const optimisticCol: Column = {
+      id: tempId,
+      board_id: data.board.id,
+      name: name.trim(),
+      color,
+      position: maxPos + 1000,
+      wip_limit: null,
+      is_done_column: isDone,
+      created_at: new Date().toISOString(),
+    };
+    setData((prev) => ({ ...prev, columns: [...prev.columns, optimisticCol] }));
+    try {
+      const created = await createColumnAction(
+        data.group.id,
+        data.board.id,
+        name,
+        color,
+        null,
+        isDone
+      );
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        columns: prev.columns.map((c) => (c.id === tempId ? created : c)),
+      }));
+      return created;
+    } catch (err) {
+      setData((prev) => ({
+        ...prev,
+        columns: prev.columns.filter((c) => c.id !== tempId),
+      }));
+      showToast(err instanceof Error ? err.message : "Failed to create column", "error");
+    }
+  }
+
+  async function handleUpdateColumn(
+    colId: string,
+    patch: { name?: string; color?: string; isDoneColumn?: boolean }
+  ) {
+    markLocalMutation();
+    const snapshot = data.columns;
+    setData((prev) => ({
+      ...prev,
+      columns: prev.columns.map((c) =>
+        c.id === colId
+          ? {
+              ...c,
+              ...(patch.name !== undefined ? { name: patch.name } : {}),
+              ...(patch.color !== undefined ? { color: patch.color } : {}),
+              ...(patch.isDoneColumn !== undefined ? { is_done_column: patch.isDoneColumn } : {}),
+            }
+          : c
+      ),
+    }));
+    try {
+      await updateColumnAction(data.group.id, data.board.id, colId, patch);
+      markLocalMutation();
+    } catch (err) {
+      setData((prev) => ({ ...prev, columns: snapshot }));
+      showToast(err instanceof Error ? err.message : "Failed to update column", "error");
+    }
+  }
+
+  async function handleDeleteColumn(colId: string) {
+    markLocalMutation();
+    const prevCols = data.columns;
+    const prevCards = data.cards;
+    setData((prev) => ({
+      ...prev,
+      columns: prev.columns.filter((c) => c.id !== colId),
+      cards: prev.cards.filter((c) => c.column_id !== colId),
+    }));
+    try {
+      await deleteColumnAction(data.group.id, data.board.id, colId);
+      markLocalMutation();
+    } catch (err) {
+      setData((prev) => ({ ...prev, columns: prevCols, cards: prevCards }));
+      showToast(err instanceof Error ? err.message : "Failed to delete column", "error");
+    }
+  }
+
+  async function handleAddSwimlane(name: string, color = "indigo"): Promise<Swimlane | void> {
+    markLocalMutation();
+    const tempId = `temp-lane-${crypto.randomUUID()}`;
+    const maxPos = data.swimlanes.reduce((m, s) => Math.max(m, s.position), 0);
+    const optimisticLane: Swimlane = {
+      id: tempId,
+      board_id: data.board.id,
+      name: name.trim(),
+      color,
+      position: maxPos + 1000,
+      is_collapsed: false,
+      created_at: new Date().toISOString(),
+    };
+    setData((prev) => ({ ...prev, swimlanes: [...prev.swimlanes, optimisticLane] }));
+    try {
+      const created = await createSwimlaneAction(data.group.id, data.board.id, name, color);
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        swimlanes: prev.swimlanes.map((s) => (s.id === tempId ? created : s)),
+      }));
+      return created;
+    } catch (err) {
+      setData((prev) => ({
+        ...prev,
+        swimlanes: prev.swimlanes.filter((s) => s.id !== tempId),
+      }));
+      showToast(err instanceof Error ? err.message : "Failed to create swimlane", "error");
+    }
+  }
+
+  async function handleDeleteSwimlane(laneId: string) {
+    markLocalMutation();
+    const prevLanes = data.swimlanes;
+    const prevCards = data.cards;
+    setData((prev) => ({
+      ...prev,
+      swimlanes: prev.swimlanes.filter((s) => s.id !== laneId),
+      cards: prev.cards.map((c) =>
+        c.swimlane_id === laneId ? { ...c, swimlane_id: null } : c
+      ),
+    }));
+    try {
+      await deleteSwimlaneAction(data.group.id, data.board.id, laneId);
+      markLocalMutation();
+    } catch (err) {
+      setData((prev) => ({ ...prev, swimlanes: prevLanes, cards: prevCards }));
+      showToast(err instanceof Error ? err.message : "Failed to delete swimlane", "error");
+    }
+  }
+
+  function handleCardUpdated(updated: CardFull) {
+    markLocalMutation();
+    setData((prev) => ({
+      ...prev,
+      cards: updated.is_archived
+        ? prev.cards.filter((c) => c.id !== updated.id)
+        : prev.cards.map((c) => (c.id === updated.id ? updated : c)),
+    }));
+  }
+
+  return (
+    <AppShell
+      profile={profile}
+      groups={data.groups}
+      activeGroup={data.group}
+      boards={data.boards}
+      activeBoardId={data.board.id}
+      notifications={notifications}
+      onQuickCreateCard={
+        data.columns.length > 0 ? () => setCreateCardOpen(true) : undefined
+      }
+    >
+      <div className="p-3 sm:p-5 space-y-4">
+        {/* View Switcher + Primary Action Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1">
+            <button
+              type="button"
+              onClick={() => setViewMode("board")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                viewMode === "board"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <Kanban className="h-3.5 w-3.5" /> Board
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("calendar")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                viewMode === "calendar"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <Calendar className="h-3.5 w-3.5" /> Calendar
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("list")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                viewMode === "list"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <ListIcon className="h-3.5 w-3.5" /> List
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {data.columns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setNewCardColId(data.columns[0].id);
+                  setCreateCardOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] px-3.5 py-2 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" /> New Ticket
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Search, Assignee Filter & Sort Bar */}
+        {data.columns.length > 0 && (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="h-3.5 w-3.5 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search titles, captions, hashtags..."
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-3 py-1.5 text-xs"
+                />
+              </div>
+
+              <select
+                aria-label="Sort tickets"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as SortMode)}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium"
+              >
+                <option value="manual">Sort: Manual</option>
+                <option value="assignee_az">Sort: Assignee (A–Z)</option>
+                <option value="me_first">Sort: Me First</option>
+                <option value="scheduled">Sort: Scheduled Date</option>
+                <option value="updated">Sort: Recently Updated</option>
+              </select>
+
+              {data.labels.length > 0 && (
+                <select
+                  aria-label="Filter by label"
+                  value={labelFilter}
+                  onChange={(e) => setLabelFilter(e.target.value)}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">All Labels</option>
+                  {data.labels.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {viewMode === "board" && (
+                <div className="hidden md:flex rounded-xl border border-[var(--border)] overflow-hidden text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setGroupBy("columns")}
+                    className={`px-2.5 py-1.5 ${
+                      groupBy === "columns"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                        : "bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    Columns
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGroupBy("swimlanes")}
+                    className={`px-2.5 py-1.5 ${
+                      groupBy === "swimlanes"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                        : "bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    Swimlanes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGroupBy("assignee")}
+                    className={`px-2.5 py-1.5 ${
+                      groupBy === "assignee"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                        : "bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    By Assignee
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Assignee Filter Chips */}
+            <div className="flex items-center gap-1.5 overflow-x-auto hide-scrollbar pb-0.5">
+              <button
+                type="button"
+                onClick={() => setAssigneeFilter("all")}
+                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  assigneeFilter === "all"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                }`}
+              >
+                All ({data.cards.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAssigneeFilter("me")}
+                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  assigneeFilter === "me"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                }`}
+              >
+                My Queue
+              </button>
+              {data.members.map((m) => (
+                <button
+                  key={m.user_id}
+                  type="button"
+                  onClick={() => setAssigneeFilter(m.user_id)}
+                  className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                    assigneeFilter === m.user_id
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                  }`}
+                >
+                  {m.profile?.display_name || m.profile?.email}
+                </button>
+              ))}
+              {data.agents.map((ag) => (
+                <button
+                  key={ag.id}
+                  type="button"
+                  onClick={() => setAssigneeFilter(`agent:${ag.id}`)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                    assigneeFilter === `agent:${ag.id}`
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                  }`}
+                >
+                  <Bot className="h-3 w-3" /> {ag.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setAssigneeFilter("unassigned")}
+                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  assigneeFilter === "unassigned"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                }`}
+              >
+                Unassigned
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Empty-Board Onboarding (Zero Default Columns) */}
+        {data.columns.length === 0 ? (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 max-w-2xl mx-auto space-y-6">
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold">Configure Your Board</h2>
+              <p className="text-xs text-[var(--muted)] leading-relaxed">
+                This board starts completely clean with zero default columns. Add your own columns and custom swimlanes below—or connect your AI agent (GPT 6.2) via MCP and ask it to build the board structure for you.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const trimmed = newColName.trim();
+                  if (!trimmed || onboardingLockRef.current) return;
+                  onboardingLockRef.current = true;
+                  setOnboardingBusy(true);
+                  setNewColName("");
+                  try {
+                    await handleAddColumn(trimmed);
+                    showToast("Created first column!");
+                  } finally {
+                    onboardingLockRef.current = false;
+                    setOnboardingBusy(false);
+                  }
+                }}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3"
+              >
+                <div className="text-xs font-semibold">1. Add a Column</div>
+                <input
+                  type="text"
+                  required
+                  value={newColName}
+                  onChange={(e) => setNewColName(e.target.value)}
+                  placeholder="e.g., Ideas, Ready to Post, YT Shorts..."
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={onboardingBusy}
+                  className="w-full rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] py-2 text-xs font-semibold disabled:opacity-60"
+                >
+                  {onboardingBusy ? "Creating..." : "+ Create Column"}
+                </button>
+              </form>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const trimmed = newLaneName.trim();
+                  if (!trimmed || onboardingLockRef.current) return;
+                  onboardingLockRef.current = true;
+                  setOnboardingBusy(true);
+                  setNewLaneName("");
+                  setGroupBy("swimlanes");
+                  try {
+                    await handleAddSwimlane(trimmed);
+                    showToast("Created swimlane!");
+                  } finally {
+                    onboardingLockRef.current = false;
+                    setOnboardingBusy(false);
+                  }
+                }}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3"
+              >
+                <div className="text-xs font-semibold">2. Add a Custom Swimlane (Optional)</div>
+                <input
+                  type="text"
+                  required
+                  value={newLaneName}
+                  onChange={(e) => setNewLaneName(e.target.value)}
+                  placeholder="e.g., Instagram Reels, YouTube Long..."
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={onboardingBusy}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] py-2 text-xs font-semibold hover:border-[var(--primary)] disabled:opacity-60"
+                >
+                  {onboardingBusy ? "Creating..." : "+ Create Swimlane"}
+                </button>
+              </form>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs">
+                <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                <span>
+                  Want GPT 6.2 to set up columns &amp; swimlanes automatically?
+                </span>
+              </div>
+              <Link
+                href={`/settings?group=${data.group.id}`}
+                className="px-3 py-1.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs font-semibold hover:border-[var(--primary)]"
+              >
+                Open AI / MCP Keys
+              </Link>
+            </div>
+          </div>
+        ) : viewMode === "board" ? (
+          <>
+            {/* Desktop Kanban */}
+            <div className="hidden md:block">
+              <DesktopKanban
+                columns={data.columns}
+                swimlanes={data.swimlanes}
+                cards={filteredAndSortedCards}
+                members={data.members}
+                agents={data.agents}
+                groupBy={groupBy}
+                onOpenCard={(id) => setOpenCardId(id)}
+                onMoveCard={handleMoveCard}
+                onQuickAddCard={handleQuickAddCard}
+                onAddColumn={async (name, color, isDone) => {
+                  await handleAddColumn(name, color, isDone);
+                }}
+                onUpdateColumn={handleUpdateColumn}
+                onDeleteColumn={handleDeleteColumn}
+                onAddSwimlane={async (name, color) => {
+                  await handleAddSwimlane(name, color);
+                }}
+                onDeleteSwimlane={handleDeleteSwimlane}
+              />
+            </div>
+
+            {/* Mobile Phone Zero-Horizontal-Scroll Kanban */}
+            <div className="md:hidden">
+              <MobileKanban
+                columns={data.columns}
+                swimlanes={data.swimlanes}
+                cards={filteredAndSortedCards}
+                onOpenCard={(id) => setOpenCardId(id)}
+                onMoveCard={handleMoveCard}
+                onQuickAddCard={handleQuickAddCard}
+              />
+            </div>
+          </>
+        ) : viewMode === "calendar" ? (
+          <CalendarView
+            groupId={data.group.id}
+            boardId={data.board.id}
+            icsToken={data.board.calendar_ics_token}
+            cards={filteredAndSortedCards}
+            columns={data.columns}
+            onOpenCard={(id) => setOpenCardId(id)}
+            onRefresh={refreshBoard}
+            onCardUpdated={handleCardUpdated}
+          />
+        ) : (
+          /* Clean Table/List View */
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
+                <tr>
+                  <th className="p-3 font-semibold">Ticket</th>
+                  <th className="p-3 font-semibold">Column</th>
+                  <th className="p-3 font-semibold">Assigned To</th>
+                  <th className="p-3 font-semibold">Scheduled</th>
+                  <th className="p-3 font-semibold">Copy Blocks</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {filteredAndSortedCards.map((c) => (
+                  <tr
+                    key={c.id}
+                    onClick={() => setOpenCardId(c.id)}
+                    className="hover:bg-[var(--surface-2)]/60 cursor-pointer"
+                  >
+                    <td className="p-3 font-semibold">{c.title}</td>
+                    <td className="p-3">{columnMap.get(c.column_id)?.name}</td>
+                    <td className="p-3">
+                      {c.assignees.map((a) => a.display_name).join(", ") ||
+                        (c.assigned_agent ? `AI: ${c.assigned_agent.name}` : "Unassigned")}
+                    </td>
+                    <td className="p-3">
+                      {c.scheduled_at
+                        ? formatScheduledBadge(c.scheduled_at, c.has_specific_time)
+                        : "—"}
+                    </td>
+                    <td className="p-3">{c.copy_fields.length}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Card Detail Modal / Sheet */}
+      {activeCard && (
+        <CardDetailModal
+          groupId={data.group.id}
+          boardId={data.board.id}
+          card={activeCard}
+          columns={data.columns}
+          swimlanes={data.swimlanes}
+          members={data.members}
+          agents={data.agents}
+          labels={data.labels}
+          onClose={() => setOpenCardId(null)}
+          onRefresh={refreshBoard}
+          onCardUpdated={handleCardUpdated}
+        />
+      )}
+
+      {/* New Ticket Modal */}
+      {createCardOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => setCreateCardOpen(false)}
+        >
+          <form
+            onSubmit={handleCreateCardModal}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">New Ticket</h2>
+              <button
+                type="button"
+                onClick={() => setCreateCardOpen(false)}
+                className="p-1.5 rounded-lg bg-[var(--surface-2)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">Title</label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={newCardTitle}
+                  onChange={(e) => setNewCardTitle(e.target.value)}
+                  placeholder="e.g., AI Desk Setup Reel"
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-medium text-[var(--muted)] block mb-1">Column</label>
+                  <select
+                    value={newCardColId || data.columns[0]?.id || ""}
+                    onChange={(e) => setNewCardColId(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                  >
+                    {data.columns.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {data.swimlanes.length > 0 && (
+                  <div>
+                    <label className="font-medium text-[var(--muted)] block mb-1">Swimlane</label>
+                    <select
+                      value={newCardLaneId}
+                      onChange={(e) => setNewCardLaneId(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                    >
+                      <option value="">None</option>
+                      {data.swimlanes.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {data.templates.length > 0 && (
+                <div>
+                  <label className="font-medium text-[var(--muted)] block mb-1">
+                    Card Template (Optional)
+                  </label>
+                  <select
+                    value={newCardTemplateId}
+                    onChange={(e) => setNewCardTemplateId(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                  >
+                    <option value="">Blank Ticket</option>
+                    {data.templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">
+                  Assign To
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {data.members.map((m) => {
+                    const active = newCardAssignees.includes(m.user_id);
+                    return (
+                      <button
+                        key={m.user_id}
+                        type="button"
+                        onClick={() =>
+                          setNewCardAssignees((prev) =>
+                            active
+                              ? prev.filter((id) => id !== m.user_id)
+                              : [...prev, m.user_id]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-full border ${
+                          active
+                            ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                            : "bg-[var(--surface-2)] border-[var(--border)]"
+                        }`}
+                      >
+                        {m.profile?.display_name || m.profile?.email}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="font-medium text-[var(--muted)] block mb-1">
+                  Scheduled Date (Optional)
+                </label>
+                <input
+                  type="date"
+                  value={newCardDate}
+                  onChange={(e) => setNewCardDate(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={creatingCard}
+                onClick={() => setCreateCardOpen(false)}
+                className="px-3.5 py-2 rounded-xl border border-[var(--border)] text-xs disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingCard}
+                className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-60"
+              >
+                {creatingCard ? "Creating..." : "Create Ticket"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </AppShell>
+  );
+}

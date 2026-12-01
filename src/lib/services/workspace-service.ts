@@ -1,0 +1,715 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { slugify } from "@/lib/utils";
+import {
+  assertBoardInGroup,
+  logActivity,
+  nextFractionalPosition,
+  type ActorContext,
+} from "./context";
+import type {
+  AgentIdentity,
+  Board,
+  BoardWorkspaceData,
+  CardAttachment,
+  CardComment,
+  CardFull,
+  CardLink,
+  CardTemplate,
+  Checklist,
+  ChecklistItem,
+  Column,
+  CopyField,
+  Group,
+  GroupMember,
+  Label,
+  Profile,
+  Swimlane,
+} from "@/types/database";
+
+export async function hydrateCardsForBoard(
+  db: SupabaseClient,
+  rawCards: Record<string, unknown>[],
+  members: GroupMember[],
+  agents: AgentIdentity[],
+  labels: Label[]
+): Promise<CardFull[]> {
+  if (rawCards.length === 0) return [];
+  const cardIds = rawCards.map((c) => String(c.id));
+
+  const [
+    assigneesRes,
+    cardLabelsRes,
+    copyFieldsRes,
+    checklistsRes,
+    linksRes,
+    attachmentsRes,
+    commentsRes,
+  ] = await Promise.all([
+    db.from("card_assignees").select("card_id, user_id").in("card_id", cardIds),
+    db.from("card_labels").select("card_id, label_id").in("card_id", cardIds),
+    db
+      .from("card_copy_fields")
+      .select("*")
+      .in("card_id", cardIds)
+      .order("position", { ascending: true }),
+    db
+      .from("checklists")
+      .select("*, checklist_items(*)")
+      .in("card_id", cardIds)
+      .order("position", { ascending: true }),
+    db
+      .from("card_links")
+      .select("*")
+      .in("card_id", cardIds)
+      .order("position", { ascending: true }),
+    db
+      .from("card_attachments")
+      .select("*")
+      .in("card_id", cardIds)
+      .order("created_at", { ascending: true }),
+    db
+      .from("card_comments")
+      .select("*")
+      .in("card_id", cardIds)
+      .order("created_at", { ascending: true }),
+  ]);
+
+  const profileMap = new Map<string, Profile>();
+  members.forEach((m) => {
+    if (m.profile) profileMap.set(m.user_id, m.profile);
+  });
+  const agentMap = new Map<string, AgentIdentity>();
+  agents.forEach((a) => agentMap.set(a.id, a));
+  const labelMap = new Map<string, Label>();
+  labels.forEach((l) => labelMap.set(l.id, l));
+
+  // Generate short-lived signed URLs for attachments
+  const attachmentRows = (attachmentsRes.data ?? []) as CardAttachment[];
+  const signedUrlMap = new Map<string, string>();
+  if (attachmentRows.length > 0) {
+    const paths = attachmentRows.map((a) => a.storage_path);
+    const { data: signed } = await db.storage
+      .from("card-assets")
+      .createSignedUrls(paths, 3600);
+    if (signed) {
+      signed.forEach((item, idx) => {
+        if (item.signedUrl && attachmentRows[idx]) {
+          signedUrlMap.set(attachmentRows[idx].id, item.signedUrl);
+        }
+      });
+    }
+  }
+
+  return rawCards.map((c) => {
+    const cid = String(c.id);
+    const cardAssignees = (assigneesRes.data ?? [])
+      .filter((a) => a.card_id === cid)
+      .map((a) => profileMap.get(a.user_id))
+      .filter((p): p is Profile => Boolean(p));
+
+    const cardLabels = (cardLabelsRes.data ?? [])
+      .filter((l) => l.card_id === cid)
+      .map((l) => labelMap.get(l.label_id))
+      .filter((l): l is Label => Boolean(l));
+
+    const copyFields = ((copyFieldsRes.data ?? []) as CopyField[]).filter(
+      (cf) => cf.card_id === cid
+    );
+
+    const checklists = ((checklistsRes.data ?? []) as Array<Checklist & { checklist_items?: ChecklistItem[] }>)
+      .filter((cl) => cl.card_id === cid)
+      .map((cl) => ({
+        ...cl,
+        items: [...(cl.checklist_items ?? [])].sort((a, b) => a.position - b.position),
+      }));
+
+    const links = ((linksRes.data ?? []) as CardLink[]).filter((l) => l.card_id === cid);
+
+    const attachments = attachmentRows
+      .filter((a) => a.card_id === cid)
+      .map((a) => ({
+        ...a,
+        signed_url: signedUrlMap.get(a.id) ?? null,
+      }));
+
+    const comments = ((commentsRes.data ?? []) as CardComment[])
+      .filter((cm) => cm.card_id === cid)
+      .map((cm) => {
+        if (cm.author_agent_id) {
+          const ag = agentMap.get(cm.author_agent_id);
+          return { ...cm, author_name: ag ? ag.name : "AI Agent", is_agent: true };
+        }
+        const pr = cm.author_user_id ? profileMap.get(cm.author_user_id) : undefined;
+        return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
+      });
+
+    const coverAttachmentId = (c.cover_attachment_id as string | null) ?? null;
+    const coverAtt = coverAttachmentId
+      ? attachments.find((a) => a.id === coverAttachmentId)
+      : attachments.find((a) => a.mime_type.startsWith("image/"));
+
+    return {
+      ...(c as unknown as CardFull),
+      assignees: cardAssignees,
+      assigned_agent: c.assigned_agent_id
+        ? agentMap.get(String(c.assigned_agent_id)) ?? null
+        : null,
+      created_by_agent: c.created_by_agent_id
+        ? agentMap.get(String(c.created_by_agent_id)) ?? null
+        : null,
+      labels: cardLabels,
+      copy_fields: copyFields,
+      checklists,
+      links,
+      attachments,
+      comments,
+      cover_url: coverAtt?.signed_url ?? null,
+    };
+  });
+}
+
+export async function getGroupDirectory(
+  db: SupabaseClient,
+  groupId: string
+): Promise<{ members: GroupMember[]; agents: AgentIdentity[]; labels: Label[] }> {
+  const [membersRes, agentsRes, labelsRes] = await Promise.all([
+    db
+      .from("group_members")
+      .select("group_id, user_id, role, joined_at, profile:profiles(*)")
+      .eq("group_id", groupId),
+    db
+      .from("group_agents")
+      .select("*")
+      .eq("group_id", groupId)
+      .is("revoked_at", null)
+      .order("created_at", { ascending: true }),
+    db
+      .from("labels")
+      .select("*")
+      .eq("group_id", groupId)
+      .order("name", { ascending: true }),
+  ]);
+
+  const members: GroupMember[] = (membersRes.data ?? []).map((m) => ({
+    group_id: m.group_id,
+    user_id: m.user_id,
+    role: m.role,
+    joined_at: m.joined_at,
+    profile: Array.isArray(m.profile) ? m.profile[0] : m.profile,
+  }));
+
+  return {
+    members,
+    agents: (agentsRes.data ?? []) as AgentIdentity[],
+    labels: (labelsRes.data ?? []) as Label[],
+  };
+}
+
+export async function getBoardWorkspaceData(
+  db: SupabaseClient,
+  userId: string,
+  options?: { groupId?: string; boardId?: string }
+): Promise<BoardWorkspaceData | null> {
+  const { data: memberships } = await db
+    .from("group_members")
+    .select("group_id, groups(*)")
+    .eq("user_id", userId);
+
+  const groups: Group[] = (memberships ?? [])
+    .map((m) => (Array.isArray(m.groups) ? m.groups[0] : m.groups) as Group | null)
+    .filter((g): g is Group => Boolean(g));
+
+  if (groups.length === 0) return null;
+
+  let activeBoard: Board | null = null;
+  let activeGroup: Group | null = null;
+
+  if (options?.boardId) {
+    const { data: boardRow } = await db
+      .from("boards")
+      .select("*")
+      .eq("id", options.boardId)
+      .maybeSingle();
+    if (boardRow) {
+      activeBoard = boardRow as Board;
+      activeGroup = groups.find((g) => g.id === boardRow.group_id) ?? null;
+    }
+  }
+
+  if (!activeGroup) {
+    activeGroup =
+      (options?.groupId ? groups.find((g) => g.id === options.groupId) : null) ?? groups[0];
+  }
+
+  const { data: boardRows } = await db
+    .from("boards")
+    .select("*")
+    .eq("group_id", activeGroup.id)
+    .eq("is_archived", false)
+    .order("position", { ascending: true });
+
+  const boards = (boardRows ?? []) as Board[];
+  if (!activeBoard) {
+    activeBoard = boards[0] ?? null;
+  }
+
+  if (!activeBoard) {
+    // Auto-create an empty board if the group somehow has none
+    const { data: created } = await db
+      .from("boards")
+      .insert({ group_id: activeGroup.id, name: "Content Pipeline", position: 1000 })
+      .select("*")
+      .single();
+    activeBoard = created as Board;
+    boards.push(activeBoard);
+  }
+
+  const [{ members, agents, labels }, colsRes, lanesRes, tplRes, cardsRes, storageRes] =
+    await Promise.all([
+      getGroupDirectory(db, activeGroup.id),
+      db
+        .from("columns")
+        .select("*")
+        .eq("board_id", activeBoard.id)
+        .order("position", { ascending: true }),
+      db
+        .from("swimlanes")
+        .select("*")
+        .eq("board_id", activeBoard.id)
+        .order("position", { ascending: true }),
+      db
+        .from("card_templates")
+        .select("*")
+        .eq("board_id", activeBoard.id)
+        .order("created_at", { ascending: true }),
+      db
+        .from("cards")
+        .select("*")
+        .eq("board_id", activeBoard.id)
+        .eq("is_archived", false)
+        .order("position", { ascending: true }),
+      db
+        .from("card_attachments")
+        .select("size_bytes, cards!inner(board_id, boards!inner(group_id))")
+        .eq("cards.boards.group_id", activeGroup.id),
+    ]);
+
+  const cards = await hydrateCardsForBoard(
+    db,
+    (cardsRes.data ?? []) as Record<string, unknown>[],
+    members,
+    agents,
+    labels
+  );
+
+  const storageBytesUsed = (storageRes.data ?? []).reduce(
+    (sum, r) => sum + Number((r as { size_bytes: number }).size_bytes || 0),
+    0
+  );
+
+  return {
+    group: activeGroup,
+    groups,
+    board: activeBoard,
+    boards,
+    members,
+    agents,
+    columns: (colsRes.data ?? []) as Column[],
+    swimlanes: (lanesRes.data ?? []) as Swimlane[],
+    labels,
+    templates: (tplRes.data ?? []) as CardTemplate[],
+    cards,
+    storageBytesUsed,
+  };
+}
+
+export async function getWorkspaceContextForGroup(
+  db: SupabaseClient,
+  groupId: string,
+  boardId?: string
+) {
+  const [{ data: group }, { data: boards }, directory] = await Promise.all([
+    db.from("groups").select("*").eq("id", groupId).single(),
+    db
+      .from("boards")
+      .select("*")
+      .eq("group_id", groupId)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+    getGroupDirectory(db, groupId),
+  ]);
+
+  const boardList = (boards ?? []) as Board[];
+  const targetBoard =
+    (boardId ? boardList.find((b) => b.id === boardId) : boardList[0]) ?? null;
+
+  let columns: Column[] = [];
+  let swimlanes: Swimlane[] = [];
+  let templates: CardTemplate[] = [];
+
+  if (targetBoard) {
+    const [colsRes, lanesRes, tplRes] = await Promise.all([
+      db.from("columns").select("*").eq("board_id", targetBoard.id).order("position"),
+      db.from("swimlanes").select("*").eq("board_id", targetBoard.id).order("position"),
+      db.from("card_templates").select("*").eq("board_id", targetBoard.id).order("created_at"),
+    ]);
+    columns = (colsRes.data ?? []) as Column[];
+    swimlanes = (lanesRes.data ?? []) as Swimlane[];
+    templates = (tplRes.data ?? []) as CardTemplate[];
+  }
+
+  return {
+    group: group as Group,
+    boards: boardList,
+    active_board: targetBoard,
+    columns,
+    swimlanes,
+    members: directory.members.map((m) => ({
+      user_id: m.user_id,
+      role: m.role,
+      display_name: m.profile?.display_name ?? "",
+      email: m.profile?.email ?? "",
+    })),
+    agents: directory.agents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      role: a.role,
+    })),
+    labels: directory.labels,
+    templates,
+  };
+}
+
+export async function assertUniqueBoardName(
+  db: SupabaseClient,
+  groupId: string,
+  candidateName: string,
+  excludeBoardId?: string
+): Promise<string> {
+  const trimmed = candidateName.trim();
+  if (!trimmed) {
+    throw new Error("Board name is required.");
+  }
+
+  const { data: existingBoards } = await db
+    .from("boards")
+    .select("id, name")
+    .eq("group_id", groupId)
+    .eq("is_archived", false);
+
+  const duplicate = (existingBoards ?? []).some(
+    (b) =>
+      b.id !== excludeBoardId &&
+      String(b.name).trim().toLowerCase() === trimmed.toLowerCase()
+  );
+
+  if (duplicate) {
+    throw new Error(`A board named "${trimmed}" already exists in this group.`);
+  }
+  return trimmed;
+}
+
+export async function createGroup(db: SupabaseClient, userId: string, name: string) {
+  const baseSlug = slugify(name);
+  const uniqueSlug = `${baseSlug}-${Math.random().toString(36).slice(2, 6)}`;
+
+  const { data: group, error } = await db
+    .from("groups")
+    .insert({ name: name.trim(), slug: uniqueSlug, created_by: userId })
+    .select("*")
+    .single();
+
+  if (error || !group) throw new Error(error?.message ?? "Failed to create group");
+
+  await db.from("group_members").insert({
+    group_id: group.id,
+    user_id: userId,
+    role: "owner",
+  });
+
+  // Create one empty board (zero columns by default per user requirement)
+  const { data: board } = await db
+    .from("boards")
+    .insert({ group_id: group.id, name: "Content Pipeline", position: 1000 })
+    .select("*")
+    .single();
+
+  return { group: group as Group, board: board as Board };
+}
+
+export async function addGroupMemberByEmail(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  email: string,
+  role: "admin" | "member" = "member"
+) {
+  // Verify caller is group owner/admin
+  const { data: membership } = await callerDb
+    .from("group_members")
+    .select("role")
+    .eq("group_id", groupId)
+    .eq("user_id", callerUserId)
+    .maybeSingle();
+
+  if (!membership || !["owner", "admin"].includes(membership.role)) {
+    throw new Error("Only group owners or admins can add members");
+  }
+
+  const admin = createAdminClient();
+  const { data: targetProfile } = await admin
+    .from("profiles")
+    .select("id, email, display_name")
+    .ilike("email", email.trim())
+    .maybeSingle();
+
+  if (!targetProfile) {
+    throw new Error(
+      "No user found with that email. Add the user in Supabase Auth first (profile is auto-created)."
+    );
+  }
+
+  const { error } = await admin.from("group_members").upsert(
+    {
+      group_id: groupId,
+      user_id: targetProfile.id,
+      role,
+    },
+    { onConflict: "group_id,user_id" }
+  );
+
+  if (error) throw new Error(error.message);
+  return targetProfile;
+}
+
+export async function createColumn(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  input: {
+    boardId: string;
+    name: string;
+    color?: string;
+    wipLimit?: number | null;
+    isDoneColumn?: boolean;
+    position?: number;
+  }
+): Promise<Column> {
+  await assertBoardInGroup(db, input.boardId, groupId);
+  let position = input.position;
+  if (position === undefined) {
+    const { data: existing } = await db
+      .from("columns")
+      .select("position")
+      .eq("board_id", input.boardId);
+    position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+  }
+
+  const { data, error } = await db
+    .from("columns")
+    .insert({
+      board_id: input.boardId,
+      name: input.name.trim(),
+      color: input.color ?? "slate",
+      wip_limit: input.wipLimit ?? null,
+      is_done_column: input.isDoneColumn ?? false,
+      position,
+    })
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to create column");
+
+  await logActivity(db, {
+    groupId,
+    boardId: input.boardId,
+    actor,
+    action: "column.created",
+    metadata: { column_id: data.id, name: data.name },
+  });
+
+  return data as Column;
+}
+
+export async function updateColumn(
+  db: SupabaseClient,
+  groupId: string,
+  columnId: string,
+  patch: {
+    name?: string;
+    color?: string;
+    wipLimit?: number | null;
+    isDoneColumn?: boolean;
+    position?: number;
+  }
+): Promise<Column> {
+  const { data: existing } = await db
+    .from("columns")
+    .select("id, board_id, boards!inner(group_id)")
+    .eq("id", columnId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Column not found in this group");
+
+  const updatePayload: Record<string, unknown> = {};
+  if (patch.name !== undefined) updatePayload.name = patch.name.trim();
+  if (patch.color !== undefined) updatePayload.color = patch.color;
+  if (patch.wipLimit !== undefined) updatePayload.wip_limit = patch.wipLimit;
+  if (patch.isDoneColumn !== undefined) updatePayload.is_done_column = patch.isDoneColumn;
+  if (patch.position !== undefined) updatePayload.position = patch.position;
+
+  const { data, error } = await db
+    .from("columns")
+    .update(updatePayload)
+    .eq("id", columnId)
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to update column");
+  return data as Column;
+}
+
+export async function deleteColumn(db: SupabaseClient, groupId: string, columnId: string) {
+  const { data: existing } = await db
+    .from("columns")
+    .select("id, boards!inner(group_id)")
+    .eq("id", columnId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Column not found in this group");
+
+  const { error } = await db.from("columns").delete().eq("id", columnId);
+  if (error) throw new Error(error.message);
+}
+
+export async function createSwimlane(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  input: { boardId: string; name: string; color?: string; position?: number }
+): Promise<Swimlane> {
+  await assertBoardInGroup(db, input.boardId, groupId);
+  let position = input.position;
+  if (position === undefined) {
+    const { data: existing } = await db
+      .from("swimlanes")
+      .select("position")
+      .eq("board_id", input.boardId);
+    position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+  }
+
+  const { data, error } = await db
+    .from("swimlanes")
+    .insert({
+      board_id: input.boardId,
+      name: input.name.trim(),
+      color: input.color ?? "indigo",
+      position,
+    })
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to create swimlane");
+
+  await logActivity(db, {
+    groupId,
+    boardId: input.boardId,
+    actor,
+    action: "swimlane.created",
+    metadata: { swimlane_id: data.id, name: data.name },
+  });
+
+  return data as Swimlane;
+}
+
+export async function updateSwimlane(
+  db: SupabaseClient,
+  groupId: string,
+  swimlaneId: string,
+  patch: { name?: string; color?: string; position?: number; isCollapsed?: boolean }
+): Promise<Swimlane> {
+  const { data: existing } = await db
+    .from("swimlanes")
+    .select("id, boards!inner(group_id)")
+    .eq("id", swimlaneId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Swimlane not found in this group");
+
+  const updatePayload: Record<string, unknown> = {};
+  if (patch.name !== undefined) updatePayload.name = patch.name.trim();
+  if (patch.color !== undefined) updatePayload.color = patch.color;
+  if (patch.position !== undefined) updatePayload.position = patch.position;
+  if (patch.isCollapsed !== undefined) updatePayload.is_collapsed = patch.isCollapsed;
+
+  const { data, error } = await db
+    .from("swimlanes")
+    .update(updatePayload)
+    .eq("id", swimlaneId)
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to update swimlane");
+  return data as Swimlane;
+}
+
+export async function deleteSwimlane(db: SupabaseClient, groupId: string, swimlaneId: string) {
+  const { data: existing } = await db
+    .from("swimlanes")
+    .select("id, boards!inner(group_id)")
+    .eq("id", swimlaneId)
+    .eq("boards.group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error("Swimlane not found in this group");
+
+  const { error } = await db.from("swimlanes").delete().eq("id", swimlaneId);
+  if (error) throw new Error(error.message);
+}
+
+export async function createLabel(
+  db: SupabaseClient,
+  groupId: string,
+  name: string,
+  color: string
+): Promise<Label> {
+  const { data, error } = await db
+    .from("labels")
+    .insert({ group_id: groupId, name: name.trim(), color })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "Failed to create label");
+  return data as Label;
+}
+
+export async function createCardTemplate(
+  db: SupabaseClient,
+  groupId: string,
+  input: {
+    boardId: string;
+    name: string;
+    defaultLabelIds?: string[];
+    defaultCopyFields?: unknown[];
+    defaultChecklists?: unknown[];
+  }
+): Promise<CardTemplate> {
+  await assertBoardInGroup(db, input.boardId, groupId);
+  const { data, error } = await db
+    .from("card_templates")
+    .insert({
+      board_id: input.boardId,
+      name: input.name.trim(),
+      default_label_ids: input.defaultLabelIds ?? [],
+      default_copy_fields: input.defaultCopyFields ?? [],
+      default_checklists: input.defaultChecklists ?? [],
+    })
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to create template");
+  return data as CardTemplate;
+}

@@ -1,0 +1,720 @@
+"use client";
+
+import React, { useRef, useState } from "react";
+import {
+  DndContext,
+  DragOverlay,
+  PointerSensor,
+  closestCorners,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+} from "@dnd-kit/core";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { Check, ChevronDown, ChevronRight, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { CardSummary } from "./card-summary";
+import type { AgentIdentity, CardFull, Column, GroupMember, Swimlane } from "@/types/database";
+
+export type GroupByMode = "columns" | "swimlanes" | "assignee";
+
+interface DesktopKanbanProps {
+  columns: Column[];
+  swimlanes: Swimlane[];
+  cards: CardFull[];
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  groupBy: GroupByMode;
+  onOpenCard: (cardId: string) => void;
+  onMoveCard: (
+    cardId: string,
+    target: { columnId?: string; swimlaneId?: string | null; position?: number }
+  ) => Promise<void>;
+  onQuickAddCard: (columnId: string, swimlaneId: string | null, title: string) => Promise<void>;
+  onAddColumn: (name: string, color: string, isDoneColumn: boolean) => Promise<void>;
+  onUpdateColumn: (
+    columnId: string,
+    patch: { name?: string; color?: string; isDoneColumn?: boolean }
+  ) => Promise<void>;
+  onDeleteColumn: (columnId: string) => Promise<void>;
+  onAddSwimlane: (name: string, color: string) => Promise<void>;
+  onDeleteSwimlane: (swimlaneId: string) => Promise<void>;
+}
+
+const COLUMN_COLORS = ["slate", "indigo", "amber", "emerald", "rose", "cyan"];
+
+const COLOR_DOT: Record<string, string> = {
+  slate: "bg-slate-400",
+  indigo: "bg-indigo-500",
+  amber: "bg-amber-500",
+  emerald: "bg-emerald-500",
+  rose: "bg-rose-500",
+  cyan: "bg-cyan-500",
+};
+
+function SortableCardItem({
+  card,
+  column,
+  swimlane,
+  onOpenCard,
+}: {
+  card: CardFull;
+  column?: Column;
+  swimlane?: Swimlane | null;
+  onOpenCard: (id: string) => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: card.id,
+    data: { type: "card", card },
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.35 : 1,
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} {...attributes} {...listeners}>
+      <CardSummary
+        card={card}
+        column={column}
+        swimlane={swimlane}
+        onOpenCard={onOpenCard}
+      />
+    </div>
+  );
+}
+
+function DroppableZone({
+  id,
+  children,
+  className = "",
+}: {
+  id: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  const { setNodeRef, isOver } = useDroppable({ id });
+  return (
+    <div
+      ref={setNodeRef}
+      className={`${className} ${isOver ? "ring-2 ring-[var(--primary)]/70" : ""}`}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function DesktopKanban({
+  columns,
+  swimlanes,
+  cards,
+  members,
+  agents,
+  groupBy,
+  onOpenCard,
+  onMoveCard,
+  onQuickAddCard,
+  onAddColumn,
+  onUpdateColumn,
+  onDeleteColumn,
+  onAddSwimlane,
+  onDeleteSwimlane,
+}: DesktopKanbanProps) {
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    })
+  );
+
+  const [activeCard, setActiveCard] = useState<CardFull | null>(null);
+  const [addingCardKey, setAddingCardKey] = useState<string | null>(null);
+  const [newCardTitle, setNewCardTitle] = useState("");
+  const [addingCol, setAddingCol] = useState(false);
+  const [newColName, setNewColName] = useState("");
+  const [newColColor, setNewColColor] = useState("indigo");
+  const [newColDone, setNewColDone] = useState(false);
+  const [editingColId, setEditingColId] = useState<string | null>(null);
+  const [editColName, setEditColName] = useState("");
+  const [addingLane, setAddingLane] = useState(false);
+  const [newLaneName, setNewLaneName] = useState("");
+  const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({});
+  const [busyAction, setBusyAction] = useState(false);
+  const actionLockRef = useRef(false);
+
+  const swimlaneMap = new Map(swimlanes.map((s) => [s.id, s]));
+  const columnMap = new Map(columns.map((c) => [c.id, c]));
+
+  function handleDragStart(event: DragStartEvent) {
+    const found = cards.find((c) => c.id === String(event.active.id));
+    if (found) setActiveCard(found);
+  }
+
+  async function handleDragEnd(event: DragEndEvent) {
+    setActiveCard(null);
+    const { active, over } = event;
+    if (!over) return;
+
+    const cardId = String(active.id);
+    const overId = String(over.id);
+    if (cardId === overId) return;
+
+    // Zone format: "zone::<columnId>::<swimlaneId|none>"
+    if (overId.startsWith("zone::")) {
+      const [, colId, lanePart] = overId.split("::");
+      const swimlaneId = lanePart === "none" ? undefined : lanePart === "null" ? null : lanePart;
+      const targetCards = cards.filter(
+        (c) =>
+          c.column_id === colId &&
+          (swimlaneId === undefined || (c.swimlane_id ?? null) === swimlaneId) &&
+          c.id !== cardId
+      );
+      const nextPos =
+        targetCards.length > 0
+          ? Math.max(...targetCards.map((c) => c.position)) + 1000
+          : 1000;
+      await onMoveCard(cardId, {
+        columnId: colId,
+        ...(swimlaneId !== undefined ? { swimlaneId } : {}),
+        position: nextPos,
+      });
+      return;
+    }
+
+    // Dropped onto another card
+    const targetCard = cards.find((c) => c.id === overId);
+    if (!targetCard) return;
+
+    const siblings = cards
+      .filter((c) => c.column_id === targetCard.column_id && c.id !== cardId)
+      .sort((a, b) => a.position - b.position);
+
+    const idx = siblings.findIndex((c) => c.id === targetCard.id);
+    const prevPos = idx > 0 ? siblings[idx - 1].position : 0;
+    const newPos = idx === 0 ? targetCard.position / 2 : (prevPos + targetCard.position) / 2;
+
+    await onMoveCard(cardId, {
+      columnId: targetCard.column_id,
+      ...(groupBy === "swimlanes" ? { swimlaneId: targetCard.swimlane_id } : {}),
+      position: newPos,
+    });
+  }
+
+  async function submitInlineCard(colId: string, laneId: string | null) {
+    const title = newCardTitle.trim();
+    if (!title || actionLockRef.current) return;
+    actionLockRef.current = true;
+    setBusyAction(true);
+    setNewCardTitle("");
+    setAddingCardKey(null);
+    try {
+      await onQuickAddCard(colId, laneId, title);
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(false);
+    }
+  }
+
+  async function submitNewColumn(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newColName.trim();
+    if (!name || actionLockRef.current) return;
+    actionLockRef.current = true;
+    setBusyAction(true);
+    setNewColName("");
+    setNewColDone(false);
+    setAddingCol(false);
+    try {
+      await onAddColumn(name, newColColor, newColDone);
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(false);
+    }
+  }
+
+  async function submitNewSwimlane(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newLaneName.trim();
+    if (!name || actionLockRef.current) return;
+    actionLockRef.current = true;
+    setBusyAction(true);
+    setNewLaneName("");
+    setAddingLane(false);
+    try {
+      await onAddSwimlane(name, "indigo");
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(false);
+    }
+  }
+
+  function renderInlineAdder(zoneKey: string, colId: string, laneId: string | null) {
+    if (addingCardKey === zoneKey) {
+      return (
+        <div className="rounded-xl border border-[var(--primary)] bg-[var(--surface)] p-2 space-y-2">
+          <input
+            type="text"
+            autoFocus
+            value={newCardTitle}
+            onChange={(e) => setNewCardTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void submitInlineCard(colId, laneId);
+              } else if (e.key === "Escape") {
+                setAddingCardKey(null);
+              }
+            }}
+            placeholder="Ticket title..."
+            className="w-full rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 text-xs focus:outline-none"
+          />
+          <div className="flex justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAddingCardKey(null)}
+              className="px-2 py-1 text-xs text-[var(--muted)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => void submitInlineCard(colId, laneId)}
+              className="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-50"
+            >
+              Add
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          setAddingCardKey(zoneKey);
+          setNewCardTitle("");
+        }}
+        className="w-full flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] transition"
+      >
+        <Plus className="h-3.5 w-3.5" /> Add Ticket
+      </button>
+    );
+  }
+
+  // Group-by Assignee Swimlane Mode
+  if (groupBy === "assignee") {
+    const lanes: Array<{ key: string; title: string; cards: CardFull[] }> = [
+      ...members.map((m) => ({
+        key: `user:${m.user_id}`,
+        title: m.profile?.display_name || m.profile?.email || "Member",
+        cards: cards.filter((c) => c.assignees.some((a) => a.id === m.user_id)),
+      })),
+      ...agents.map((ag) => ({
+        key: `agent:${ag.id}`,
+        title: `AI Queue: ${ag.name}`,
+        cards: cards.filter((c) => c.assigned_agent_id === ag.id),
+      })),
+      {
+        key: "unassigned",
+        title: "Unassigned",
+        cards: cards.filter((c) => c.assignees.length === 0 && !c.assigned_agent_id),
+      },
+    ];
+
+    return (
+      <div className="space-y-4">
+        {lanes.map((lane) => (
+          <section
+            key={lane.key}
+            className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]/60 p-3.5 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">
+                {lane.title}{" "}
+                <span className="text-xs font-normal text-[var(--muted)]">
+                  ({lane.cards.length})
+                </span>
+              </h3>
+            </div>
+            {lane.cards.length === 0 ? (
+              <div className="text-xs text-[var(--muted)] py-2">No tickets assigned</div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3">
+                {lane.cards.map((card) => {
+                  const col = columnMap.get(card.column_id);
+                  return (
+                    <div key={card.id} className="space-y-1">
+                      {col && (
+                        <div className="text-[11px] font-medium text-[var(--muted)] px-1">
+                          {col.name}
+                        </div>
+                      )}
+                      <CardSummary
+                        card={card}
+                        column={col}
+                        swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                        onOpenCard={onOpenCard}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        ))}
+      </div>
+    );
+  }
+
+  // Group-by Custom Swimlanes (2D Matrix: Swimlanes x Columns)
+  if (groupBy === "swimlanes") {
+    const laneRows: Array<{ id: string | null; name: string }> = [
+      ...swimlanes.map((s) => ({ id: s.id, name: s.name })),
+      ...(cards.some((c) => !c.swimlane_id) || swimlanes.length === 0
+        ? [{ id: null, name: swimlanes.length > 0 ? "General / No Swimlane" : "All Tickets" }]
+        : []),
+    ];
+
+    return (
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCorners}
+        onDragStart={handleDragStart}
+        onDragEnd={(e) => void handleDragEnd(e)}
+      >
+        <div className="space-y-4 overflow-x-auto pb-4">
+          <div className="flex items-center justify-between">
+            <div className="text-xs text-[var(--muted)]">
+              2D Swimlane Grid — drag cards between columns or swimlanes
+            </div>
+            {addingLane ? (
+              <form onSubmit={submitNewSwimlane} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  value={newLaneName}
+                  onChange={(e) => setNewLaneName(e.target.value)}
+                  placeholder="Swimlane name (e.g., IG Reels)"
+                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddingLane(false)}
+                  className="px-2 py-1 text-xs text-[var(--muted)]"
+                >
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAddingLane(true)}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Swimlane
+              </button>
+            )}
+          </div>
+
+          {laneRows.map((lane) => {
+            const laneKey = lane.id ?? "null";
+            const isCollapsed = collapsedLanes[laneKey];
+            const laneCount = cards.filter((c) => (c.swimlane_id ?? null) === lane.id).length;
+
+            return (
+              <div
+                key={laneKey}
+                className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]/50 p-3 space-y-2.5 min-w-max"
+              >
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedLanes((prev) => ({ ...prev, [laneKey]: !prev[laneKey] }))
+                    }
+                    className="flex items-center gap-2 text-sm font-semibold"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="h-4 w-4 text-[var(--muted)]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[var(--muted)]" />
+                    )}
+                    <span>{lane.name}</span>
+                    <span className="text-xs font-normal text-[var(--muted)]">({laneCount})</span>
+                  </button>
+                  {lane.id && (
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteSwimlane(lane.id!)}
+                      className="text-xs text-[var(--muted)] hover:text-[var(--danger)] p-1"
+                      title="Delete Swimlane"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {!isCollapsed && (
+                  <div className="flex gap-3 items-start">
+                    {columns.map((col) => {
+                      const cellCards = cards.filter(
+                        (c) => c.column_id === col.id && (c.swimlane_id ?? null) === lane.id
+                      );
+                      const zoneId = `zone::${col.id}::${lane.id ?? "null"}`;
+                      return (
+                        <DroppableZone
+                          key={zoneId}
+                          id={zoneId}
+                          className="w-72 shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-2.5 space-y-2"
+                        >
+                          <div className="flex items-center justify-between text-xs font-semibold px-1">
+                            <span>{col.name}</span>
+                            <span className="text-[var(--muted)]">{cellCards.length}</span>
+                          </div>
+                          <SortableContext
+                            items={cellCards.map((c) => c.id)}
+                            strategy={verticalListSortingStrategy}
+                          >
+                            <div className="space-y-2 min-h-[24px]">
+                              {cellCards.map((card) => (
+                                <SortableCardItem
+                                  key={card.id}
+                                  card={card}
+                                  column={col}
+                                  swimlane={lane.id ? swimlaneMap.get(lane.id) : null}
+                                  onOpenCard={onOpenCard}
+                                />
+                              ))}
+                            </div>
+                          </SortableContext>
+                          {renderInlineAdder(zoneId, col.id, lane.id)}
+                        </DroppableZone>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <DragOverlay>
+          {activeCard ? (
+            <div className="w-72 opacity-90">
+              <CardSummary card={activeCard} onOpenCard={() => {}} />
+            </div>
+          ) : null}
+        </DragOverlay>
+      </DndContext>
+    );
+  }
+
+  // Default: Classic Horizontal Columns Kanban
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCorners}
+      onDragStart={handleDragStart}
+      onDragEnd={(e) => void handleDragEnd(e)}
+    >
+      <div className="flex gap-3.5 overflow-x-auto pb-4 items-start">
+        {columns.map((col) => {
+          const colCards = cards.filter((c) => c.column_id === col.id);
+          const zoneId = `zone::${col.id}::none`;
+          const overWip = col.wip_limit ? colCards.length > col.wip_limit : false;
+
+          return (
+            <DroppableZone
+              key={col.id}
+              id={zoneId}
+              className="w-76 shrink-0 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]/80 p-3 space-y-2.5"
+            >
+              {/* Column Header */}
+              <div className="flex items-center justify-between gap-2 px-1">
+                {editingColId === col.id ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (editColName.trim()) {
+                        await onUpdateColumn(col.id, { name: editColName.trim() });
+                      }
+                      setEditingColId(null);
+                    }}
+                    className="flex items-center gap-1 flex-1"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={editColName}
+                      onChange={(e) => setEditColName(e.target.value)}
+                      className="w-full rounded-lg border border-[var(--primary)] bg-[var(--surface)] px-2 py-1 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="p-1 rounded bg-[var(--primary)] text-[var(--primary-fg)]"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingColId(col.id);
+                      setEditColName(col.name);
+                    }}
+                    className="flex items-center gap-2 min-w-0 text-left"
+                    title="Click to rename column"
+                  >
+                    <span
+                      className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                        COLOR_DOT[col.color] || "bg-slate-400"
+                      }`}
+                    />
+                    <span className="text-xs font-semibold uppercase tracking-wide truncate">
+                      {col.name}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                        overWip
+                          ? "bg-[var(--danger)]/20 text-[var(--danger)]"
+                          : "bg-[var(--surface)] text-[var(--muted)]"
+                      }`}
+                    >
+                      {colCards.length}
+                      {col.wip_limit ? `/${col.wip_limit}` : ""}
+                    </span>
+                  </button>
+                )}
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void onUpdateColumn(col.id, { isDoneColumn: !col.is_done_column })
+                    }
+                    title={col.is_done_column ? "Done column (click to unmark)" : "Mark as Done column"}
+                    className={`p-1 rounded hover:bg-[var(--surface)] ${
+                      col.is_done_column ? "text-[var(--success)]" : "text-[var(--muted)]"
+                    }`}
+                  >
+                    <MoreHorizontal className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteColumn(col.id)}
+                    title="Delete column"
+                    className="p-1 rounded text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--surface)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <SortableContext
+                items={colCards.map((c) => c.id)}
+                strategy={verticalListSortingStrategy}
+              >
+                <div className="space-y-2.5 min-h-[30px]">
+                  {colCards.map((card) => (
+                    <SortableCardItem
+                      key={card.id}
+                      card={card}
+                      column={col}
+                      swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                      onOpenCard={onOpenCard}
+                    />
+                  ))}
+                </div>
+              </SortableContext>
+
+              {renderInlineAdder(zoneId, col.id, null)}
+            </DroppableZone>
+          );
+        })}
+
+        {/* Add Column Card */}
+        <div className="w-72 shrink-0">
+          {addingCol ? (
+            <form
+              onSubmit={submitNewColumn}
+              className="rounded-2xl border border-[var(--primary)] bg-[var(--surface)] p-3 space-y-2.5"
+            >
+              <input
+                type="text"
+                autoFocus
+                required
+                value={newColName}
+                onChange={(e) => setNewColName(e.target.value)}
+                placeholder="Column name (e.g., Insta Reels)"
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+              />
+              <div className="flex items-center gap-1.5">
+                {COLUMN_COLORS.map((clr) => (
+                  <button
+                    key={clr}
+                    type="button"
+                    onClick={() => setNewColColor(clr)}
+                    className={`h-5 w-5 rounded-full ${COLOR_DOT[clr]} ${
+                      newColColor === clr ? "ring-2 ring-offset-2 ring-[var(--primary)]" : ""
+                    }`}
+                  />
+                ))}
+              </div>
+              <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={newColDone}
+                  onChange={(e) => setNewColDone(e.target.checked)}
+                />
+                Mark as completed/published column
+              </label>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddingCol(false)}
+                  className="px-2.5 py-1 text-xs text-[var(--muted)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-3 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold"
+                >
+                  Add Column
+                </button>
+              </div>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAddingCol(true)}
+              className="w-full rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)]/40 px-4 py-3 text-xs font-medium text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)] flex items-center justify-center gap-1.5 transition"
+            >
+              <Plus className="h-4 w-4" /> Add Column
+            </button>
+          )}
+        </div>
+      </div>
+
+      <DragOverlay>
+        {activeCard ? (
+          <div className="w-76 opacity-90">
+            <CardSummary card={activeCard} onOpenCard={() => {}} />
+          </div>
+        ) : null}
+      </DragOverlay>
+    </DndContext>
+  );
+}

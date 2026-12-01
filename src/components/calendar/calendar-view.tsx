@@ -1,0 +1,429 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { Calendar as CalendarIcon, ChevronLeft, ChevronRight, Copy, Plus } from "lucide-react";
+import { updateCardAction } from "@/app/actions/board-actions";
+import { useToast } from "@/components/ui/toast";
+import { formatScheduledBadge, toLocalDateKey } from "@/lib/utils";
+import type { CardFull, Column } from "@/types/database";
+
+interface CalendarViewProps {
+  groupId: string;
+  boardId?: string;
+  icsToken?: string;
+  cards: CardFull[];
+  columns: Column[];
+  onOpenCard: (cardId: string) => void;
+  onRefresh: () => void;
+  onCardUpdated?: (updated: CardFull) => void;
+}
+
+function getMonthDaysGrid(year: number, month: number): Date[] {
+  const firstDay = new Date(year, month, 1);
+  const startDayOfWeek = (firstDay.getDay() + 6) % 7; // Monday = 0
+  const start = new Date(year, month, 1 - startDayOfWeek);
+  const days: Date[] = [];
+  for (let i = 0; i < 42; i++) {
+    days.push(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
+  }
+  return days;
+}
+
+function dateKey(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate()
+  ).padStart(2, "0")}`;
+}
+
+export function CalendarView({
+  groupId,
+  boardId,
+  icsToken,
+  cards,
+  columns,
+  onOpenCard,
+  onRefresh,
+  onCardUpdated,
+}: CalendarViewProps) {
+  const { showToast } = useToast();
+  const [cursor, setCursor] = useState(() => new Date());
+  const [selectedDayKey, setSelectedDayKey] = useState(() => dateKey(new Date()));
+  const [schedulePickerCard, setSchedulePickerCard] = useState<CardFull | null>(null);
+  const [dragCardId, setDragCardId] = useState<string | null>(null);
+
+  const columnMap = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
+
+  const monthDays = useMemo(
+    () => getMonthDaysGrid(cursor.getFullYear(), cursor.getMonth()),
+    [cursor]
+  );
+
+  // 7-day strip centered around selectedDayKey for mobile
+  const weekDays = useMemo(() => {
+    const [y, m, d] = selectedDayKey.split("-").map(Number);
+    const base = new Date(y, (m || 1) - 1, d || 1);
+    const mondayOffset = (base.getDay() + 6) % 7;
+    const monday = new Date(base.getFullYear(), base.getMonth(), base.getDate() - mondayOffset);
+    return Array.from({ length: 7 }, (_, i) => {
+      return new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
+    });
+  }, [selectedDayKey]);
+
+  const cardsByDay = useMemo(() => {
+    const map = new Map<string, CardFull[]>();
+    for (const c of cards) {
+      const k = toLocalDateKey(c.scheduled_at);
+      if (!k) continue;
+      const list = map.get(k) ?? [];
+      list.push(c);
+      map.set(k, list);
+    }
+    return map;
+  }, [cards]);
+
+  const unscheduledCards = useMemo(() => cards.filter((c) => !c.scheduled_at), [cards]);
+
+  async function scheduleCardOnDate(card: CardFull, targetDateKey: string) {
+    const iso = new Date(`${targetDateKey}T12:00:00`).toISOString();
+    if (onCardUpdated) {
+      onCardUpdated({ ...card, scheduled_at: iso });
+    }
+    const updated = await updateCardAction(groupId, boardId || card.board_id, card.id, {
+      scheduledAt: iso,
+      hasSpecificTime: card.has_specific_time,
+    });
+    showToast(`Scheduled "${card.title}" on ${targetDateKey}`);
+    if (onCardUpdated) {
+      onCardUpdated(updated);
+    } else {
+      onRefresh();
+    }
+  }
+
+  async function handleCopyIcs() {
+    if (!icsToken) return;
+    const url = `${window.location.origin}/api/calendar/${icsToken}`;
+    await navigator.clipboard.writeText(url);
+    showToast("Copied .ics Calendar feed URL!");
+  }
+
+  const monthLabel = cursor.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const todayKey = dateKey(new Date());
+
+  return (
+    <div className="space-y-4">
+      {/* Calendar Header */}
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setCursor((c) => new Date(c.getFullYear(), c.getMonth() - 1, 1))
+            }
+            className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <h2 className="text-sm font-semibold min-w-[140px] text-center">{monthLabel}</h2>
+          <button
+            type="button"
+            onClick={() =>
+              setCursor((c) => new Date(c.getFullYear(), c.getMonth() + 1, 1))
+            }
+            className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const now = new Date();
+              setCursor(now);
+              setSelectedDayKey(dateKey(now));
+            }}
+            className="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-xs font-medium"
+          >
+            Today
+          </button>
+        </div>
+
+        {icsToken && (
+          <button
+            type="button"
+            onClick={() => void handleCopyIcs()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+          >
+            <Copy className="h-3.5 w-3.5" /> Copy .ics Feed
+          </button>
+        )}
+      </div>
+
+      {/* Desktop Month Grid + Unscheduled Backlog Sidebar */}
+      <div className="hidden md:grid grid-cols-[1fr_280px] gap-4 items-start">
+        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+          <div className="grid grid-cols-7 border-b border-[var(--border)] bg-[var(--surface-2)] text-center text-xs font-semibold text-[var(--muted)] py-2">
+            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
+              <div key={d}>{d}</div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-7">
+            {monthDays.map((day) => {
+              const k = dateKey(day);
+              const inMonth = day.getMonth() === cursor.getMonth();
+              const dayCards = cardsByDay.get(k) ?? [];
+              const isToday = k === todayKey;
+
+              return (
+                <div
+                  key={k}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={async () => {
+                    if (!dragCardId) return;
+                    const found = cards.find((c) => c.id === dragCardId);
+                    setDragCardId(null);
+                    if (found) await scheduleCardOnDate(found, k);
+                  }}
+                  className={`min-h-[120px] border-b border-r border-[var(--border)] p-1.5 space-y-1 transition ${
+                    inMonth ? "bg-[var(--surface)]" : "bg-[var(--surface-2)]/40 opacity-60"
+                  }`}
+                >
+                  <div className="flex items-center justify-between px-1">
+                    <span
+                      className={`text-xs font-semibold px-1.5 py-0.5 rounded-md ${
+                        isToday ? "bg-[var(--primary)] text-[var(--primary-fg)]" : ""
+                      }`}
+                    >
+                      {day.getDate()}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    {dayCards.map((c) => {
+                      const col = columnMap.get(c.column_id);
+                      return (
+                        <div
+                          key={c.id}
+                          draggable
+                          onDragStart={() => setDragCardId(c.id)}
+                          onClick={() => onOpenCard(c.id)}
+                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] hover:border-[var(--primary)] space-y-0.5"
+                        >
+                          <div className="font-semibold truncate">{c.title}</div>
+                          <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
+                            <span className="truncate">{col?.name}</span>
+                            {c.has_specific_time && (
+                              <span>
+                                {new Date(c.scheduled_at!).toLocaleTimeString("en-US", {
+                                  hour: "numeric",
+                                  minute: "2-digit",
+                                })}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Unscheduled Backlog Drawer */}
+        <aside className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-3">
+          <div>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+              Unscheduled ({unscheduledCards.length})
+            </h3>
+            <p className="text-[11px] text-[var(--muted)] mt-0.5">
+              Drag any ticket onto a day cell, or click to schedule.
+            </p>
+          </div>
+          <div className="space-y-2 max-h-[600px] overflow-y-auto">
+            {unscheduledCards.length === 0 ? (
+              <div className="text-xs text-[var(--muted)] py-4 text-center">
+                All tickets are scheduled!
+              </div>
+            ) : (
+              unscheduledCards.map((c) => {
+                const col = columnMap.get(c.column_id);
+                return (
+                  <div
+                    key={c.id}
+                    draggable
+                    onDragStart={() => setDragCardId(c.id)}
+                    className="cursor-grab rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 space-y-1.5 hover:border-[var(--primary)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenCard(c.id)}
+                      className="text-left text-xs font-semibold hover:text-[var(--primary)] block w-full"
+                    >
+                      {c.title}
+                    </button>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
+                      <span>{col?.name ?? "Unassigned"}</span>
+                      <button
+                        type="button"
+                        onClick={() => setSchedulePickerCard(c)}
+                        className="text-[var(--primary)] font-medium hover:underline"
+                      >
+                        Schedule
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* Mobile 7-Day Strip + Vertical Day Agenda */}
+      <div className="md:hidden space-y-3">
+        <div className="grid grid-cols-7 gap-1 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2">
+          {weekDays.map((day) => {
+            const k = dateKey(day);
+            const active = k === selectedDayKey;
+            const count = (cardsByDay.get(k) ?? []).length;
+            return (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setSelectedDayKey(k)}
+                className={`rounded-xl py-2 text-center text-xs transition ${
+                  active
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                    : "hover:bg-[var(--surface-2)]"
+                }`}
+              >
+                <div className="text-[10px] opacity-80">
+                  {day.toLocaleDateString("en-US", { weekday: "narrow" })}
+                </div>
+                <div className="text-sm">{day.getDate()}</div>
+                <div className="text-[10px] h-3">
+                  {count > 0 ? "•".repeat(Math.min(count, 3)) : ""}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Agenda · {selectedDayKey}
+            </span>
+          </div>
+
+          {(cardsByDay.get(selectedDayKey) ?? []).length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[var(--border)] p-6 text-center text-xs text-[var(--muted)]">
+              No posts scheduled for this day.
+            </div>
+          ) : (
+            (cardsByDay.get(selectedDayKey) ?? []).map((c) => {
+              const col = columnMap.get(c.column_id);
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => onOpenCard(c.id)}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                    <span className="font-semibold text-[var(--primary)]">
+                      {formatScheduledBadge(c.scheduled_at, c.has_specific_time)}
+                    </span>
+                    <span>{col?.name}</span>
+                  </div>
+                  <div className="text-sm font-semibold">{c.title}</div>
+                  <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+                    <span>
+                      {c.assignees.map((a) => a.display_name).join(", ") || "Unassigned"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSchedulePickerCard(c);
+                      }}
+                      className="inline-flex items-center gap-1 text-[var(--primary)] font-medium"
+                    >
+                      <CalendarIcon className="h-3 w-3" /> Reschedule
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {unscheduledCards.length > 0 && (
+          <div className="space-y-2 pt-2">
+            <div className="text-xs font-semibold uppercase text-[var(--muted)] px-1">
+              Unscheduled Backlog ({unscheduledCards.length})
+            </div>
+            {unscheduledCards.slice(0, 8).map((c) => (
+              <div
+                key={c.id}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex items-center justify-between gap-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenCard(c.id)}
+                  className="text-left text-xs font-semibold truncate flex-1"
+                >
+                  {c.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchedulePickerCard(c)}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] px-2.5 py-1 text-xs font-semibold"
+                >
+                  <Plus className="h-3 w-3" /> Pick Date
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Quick Date Picker Modal */}
+      {schedulePickerCard && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => setSchedulePickerCard(null)}
+        >
+          <div
+            className="w-full max-w-xs rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm font-semibold truncate">
+              Schedule: {schedulePickerCard.title}
+            </div>
+            <input
+              type="date"
+              defaultValue={selectedDayKey}
+              onChange={async (e) => {
+                if (!e.target.value) return;
+                await scheduleCardOnDate(schedulePickerCard, e.target.value);
+                setSchedulePickerCard(null);
+              }}
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setSchedulePickerCard(null)}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
