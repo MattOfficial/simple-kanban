@@ -9,6 +9,7 @@ import {
   ChevronDown,
   Copy,
   Link2,
+  Loader2,
   Paperclip,
 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
@@ -53,6 +54,8 @@ export function CardSummary({
     }
   }
 
+  const isSaving = card.id.startsWith("temp-");
+
   return (
     <div
       onClick={() => onOpenCard(card.id)}
@@ -61,7 +64,9 @@ export function CardSummary({
       onKeyDown={(e) => {
         if (e.key === "Enter") onOpenCard(card.id);
       }}
-      className="group cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5 hover:border-[var(--primary)] transition shadow-sm"
+      className={`group cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5 hover:border-[var(--primary)] transition shadow-sm ${
+        isSaving ? "opacity-80" : ""
+      }`}
     >
       {/* Cover Image */}
       {card.cover_url && (
@@ -148,6 +153,12 @@ export function CardSummary({
       {/* Footer Meta: Scheduled Date, Checklists, Links/Files, Assignees & AI */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)]/70 text-[11px] text-[var(--muted)]">
         <div className="flex flex-wrap items-center gap-2">
+          {isSaving && (
+            <span className="inline-flex items-center gap-1 text-[var(--primary)] font-medium">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              Saving...
+            </span>
+          )}
           {card.scheduled_at && (
             <span className="inline-flex items-center gap-1 text-[var(--fg)] font-medium">
               <Calendar className="h-3 w-3 text-[var(--primary)]" />

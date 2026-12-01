@@ -8,6 +8,7 @@ import {
   Calendar,
   Kanban,
   List as ListIcon,
+  Loader2,
   Plus,
   Search,
   Sparkles,
@@ -84,6 +85,7 @@ export function BoardWorkspace({
   const [newCardAssignees, setNewCardAssignees] = useState<string[]>([]);
   const [newCardDate, setNewCardDate] = useState("");
 
+  const [pendingOps, setPendingOps] = useState(0);
   const lastLocalMutationRef = useRef<number>(0);
   const createCardLockRef = useRef(false);
   const onboardingLockRef = useRef(false);
@@ -91,6 +93,15 @@ export function BoardWorkspace({
   const markLocalMutation = useCallback(() => {
     lastLocalMutationRef.current = Date.now();
   }, []);
+
+  async function withSync<T>(fn: () => Promise<T>): Promise<T> {
+    setPendingOps((n) => n + 1);
+    try {
+      return await fn();
+    } finally {
+      setPendingOps((n) => Math.max(0, n - 1));
+    }
+  }
 
   useEffect(() => {
     setData(initialData);
@@ -240,7 +251,9 @@ export function BoardWorkspace({
     }));
 
     try {
-      const updated = await moveCardAction(data.group.id, data.board.id, cardId, target);
+      const updated = await withSync(() =>
+        moveCardAction(data.group.id, data.board.id, cardId, target)
+      );
       markLocalMutation();
       setData((prev) => ({
         ...prev,
@@ -257,6 +270,10 @@ export function BoardWorkspace({
     swimlaneId: string | null,
     title: string
   ) {
+    if (columnId.startsWith("temp-col-")) {
+      showToast("Wait a moment while the column finishes saving.", "info");
+      return;
+    }
     markLocalMutation();
     const tempId = `temp-${crypto.randomUUID()}`;
     const maxPos = data.cards
@@ -296,12 +313,14 @@ export function BoardWorkspace({
     setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
 
     try {
-      const created = await createCardAction(data.group.id, {
-        boardId: data.board.id,
-        columnId,
-        swimlaneId,
-        title,
-      });
+      const created = await withSync(() =>
+        createCardAction(data.group.id, {
+          boardId: data.board.id,
+          columnId,
+          swimlaneId,
+          title,
+        })
+      );
       markLocalMutation();
       setData((prev) => ({
         ...prev,
@@ -320,31 +339,89 @@ export function BoardWorkspace({
   async function handleCreateCardModal(e: React.FormEvent) {
     e.preventDefault();
     const targetCol = newCardColId || data.columns[0]?.id;
-    if (!targetCol || !newCardTitle.trim() || createCardLockRef.current) return;
+    const trimmed = newCardTitle.trim();
+    if (!targetCol || !trimmed || createCardLockRef.current) return;
+    if (targetCol.startsWith("temp-col-")) {
+      showToast("Wait a moment while the column finishes saving.", "info");
+      return;
+    }
 
     createCardLockRef.current = true;
     setCreatingCard(true);
     markLocalMutation();
 
+    const tempId = `temp-${crypto.randomUUID()}`;
+    const maxPos = data.cards
+      .filter((c) => c.column_id === targetCol)
+      .reduce((m, c) => Math.max(m, c.position), 0);
+    const chosenAssignees = data.members
+      .filter((m) => newCardAssignees.includes(m.user_id) && m.profile)
+      .map((m) => m.profile!);
+    const scheduledIso = newCardDate ? new Date(`${newCardDate}T12:00:00`).toISOString() : null;
+
+    const optimisticCard: CardFull = {
+      id: tempId,
+      board_id: data.board.id,
+      column_id: targetCol,
+      swimlane_id: newCardLaneId || null,
+      position: maxPos + 1000,
+      title: trimmed,
+      description: "",
+      priority: "medium",
+      scheduled_at: scheduledIso,
+      has_specific_time: false,
+      cover_attachment_id: null,
+      is_archived: false,
+      created_by_user_id: profile.id,
+      created_by_agent_id: null,
+      assigned_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      assignees: chosenAssignees,
+      assigned_agent: null,
+      created_by_agent: null,
+      labels: [],
+      copy_fields: [],
+      checklists: [],
+      links: [],
+      attachments: [],
+      comments: [],
+      cover_url: null,
+    };
+
+    const capturedLane = newCardLaneId || null;
+    const capturedTemplate = newCardTemplateId || null;
+    const capturedAssignees = [...newCardAssignees];
+
+    setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
+    setCreateCardOpen(false);
+    setNewCardTitle("");
+    setNewCardAssignees([]);
+    setNewCardDate("");
+
     try {
-      const created = await createCardAction(data.group.id, {
-        boardId: data.board.id,
-        columnId: targetCol,
-        swimlaneId: newCardLaneId || null,
-        title: newCardTitle.trim(),
-        templateId: newCardTemplateId || null,
-        assigneeIds: newCardAssignees,
-        scheduledAt: newCardDate ? new Date(`${newCardDate}T12:00:00`).toISOString() : null,
-      });
+      const created = await withSync(() =>
+        createCardAction(data.group.id, {
+          boardId: data.board.id,
+          columnId: targetCol,
+          swimlaneId: capturedLane,
+          title: trimmed,
+          templateId: capturedTemplate,
+          assigneeIds: capturedAssignees,
+          scheduledAt: scheduledIso,
+        })
+      );
       markLocalMutation();
-      setData((prev) => ({ ...prev, cards: [...prev.cards, created] }));
-      setCreateCardOpen(false);
-      setNewCardTitle("");
-      setNewCardAssignees([]);
-      setNewCardDate("");
-      setOpenCardId(created.id);
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === tempId ? created : c)),
+      }));
       showToast("Ticket created");
     } catch (err) {
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.filter((c) => c.id !== tempId),
+      }));
       showToast(err instanceof Error ? err.message : "Failed to create ticket", "error");
     } finally {
       createCardLockRef.current = false;
@@ -357,13 +434,23 @@ export function BoardWorkspace({
     color = "slate",
     isDone = false
   ): Promise<Column | void> {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const duplicate = data.columns.some(
+      (c) => c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      showToast(`A column named "${trimmed}" already exists on this board.`, "error");
+      return;
+    }
+
     markLocalMutation();
     const tempId = `temp-col-${crypto.randomUUID()}`;
     const maxPos = data.columns.reduce((m, c) => Math.max(m, c.position), 0);
     const optimisticCol: Column = {
       id: tempId,
       board_id: data.board.id,
-      name: name.trim(),
+      name: trimmed,
       color,
       position: maxPos + 1000,
       wip_limit: null,
@@ -372,13 +459,8 @@ export function BoardWorkspace({
     };
     setData((prev) => ({ ...prev, columns: [...prev.columns, optimisticCol] }));
     try {
-      const created = await createColumnAction(
-        data.group.id,
-        data.board.id,
-        name,
-        color,
-        null,
-        isDone
+      const created = await withSync(() =>
+        createColumnAction(data.group.id, data.board.id, trimmed, color, null, isDone)
       );
       markLocalMutation();
       setData((prev) => ({
@@ -399,6 +481,19 @@ export function BoardWorkspace({
     colId: string,
     patch: { name?: string; color?: string; isDoneColumn?: boolean }
   ) {
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (!trimmed) return;
+      const duplicate = data.columns.some(
+        (c) => c.id !== colId && c.name.trim().toLowerCase() === trimmed.toLowerCase()
+      );
+      if (duplicate) {
+        showToast(`A column named "${trimmed}" already exists on this board.`, "error");
+        return;
+      }
+      patch = { ...patch, name: trimmed };
+    }
+
     markLocalMutation();
     const snapshot = data.columns;
     setData((prev) => ({
@@ -415,7 +510,7 @@ export function BoardWorkspace({
       ),
     }));
     try {
-      await updateColumnAction(data.group.id, data.board.id, colId, patch);
+      await withSync(() => updateColumnAction(data.group.id, data.board.id, colId, patch));
       markLocalMutation();
     } catch (err) {
       setData((prev) => ({ ...prev, columns: snapshot }));
@@ -424,6 +519,7 @@ export function BoardWorkspace({
   }
 
   async function handleDeleteColumn(colId: string) {
+    if (colId.startsWith("temp-col-")) return;
     markLocalMutation();
     const prevCols = data.columns;
     const prevCards = data.cards;
@@ -433,7 +529,7 @@ export function BoardWorkspace({
       cards: prev.cards.filter((c) => c.column_id !== colId),
     }));
     try {
-      await deleteColumnAction(data.group.id, data.board.id, colId);
+      await withSync(() => deleteColumnAction(data.group.id, data.board.id, colId));
       markLocalMutation();
     } catch (err) {
       setData((prev) => ({ ...prev, columns: prevCols, cards: prevCards }));
@@ -442,13 +538,23 @@ export function BoardWorkspace({
   }
 
   async function handleAddSwimlane(name: string, color = "indigo"): Promise<Swimlane | void> {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const duplicate = data.swimlanes.some(
+      (s) => s.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      showToast(`A swimlane named "${trimmed}" already exists on this board.`, "error");
+      return;
+    }
+
     markLocalMutation();
     const tempId = `temp-lane-${crypto.randomUUID()}`;
     const maxPos = data.swimlanes.reduce((m, s) => Math.max(m, s.position), 0);
     const optimisticLane: Swimlane = {
       id: tempId,
       board_id: data.board.id,
-      name: name.trim(),
+      name: trimmed,
       color,
       position: maxPos + 1000,
       is_collapsed: false,
@@ -456,7 +562,9 @@ export function BoardWorkspace({
     };
     setData((prev) => ({ ...prev, swimlanes: [...prev.swimlanes, optimisticLane] }));
     try {
-      const created = await createSwimlaneAction(data.group.id, data.board.id, name, color);
+      const created = await withSync(() =>
+        createSwimlaneAction(data.group.id, data.board.id, trimmed, color)
+      );
       markLocalMutation();
       setData((prev) => ({
         ...prev,
@@ -473,6 +581,7 @@ export function BoardWorkspace({
   }
 
   async function handleDeleteSwimlane(laneId: string) {
+    if (laneId.startsWith("temp-lane-")) return;
     markLocalMutation();
     const prevLanes = data.swimlanes;
     const prevCards = data.cards;
@@ -484,7 +593,7 @@ export function BoardWorkspace({
       ),
     }));
     try {
-      await deleteSwimlaneAction(data.group.id, data.board.id, laneId);
+      await withSync(() => deleteSwimlaneAction(data.group.id, data.board.id, laneId));
       markLocalMutation();
     } catch (err) {
       setData((prev) => ({ ...prev, swimlanes: prevLanes, cards: prevCards }));
@@ -554,6 +663,12 @@ export function BoardWorkspace({
           </div>
 
           <div className="flex items-center gap-2">
+            {pendingOps > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)]">
+                <Loader2 className="h-3 w-3 animate-spin text-[var(--primary)]" />
+                Syncing...
+              </span>
+            )}
             {data.columns.length > 0 && (
               <button
                 type="button"
@@ -830,7 +945,13 @@ export function BoardWorkspace({
                 members={data.members}
                 agents={data.agents}
                 groupBy={groupBy}
-                onOpenCard={(id) => setOpenCardId(id)}
+                onOpenCard={(id) => {
+                  if (id.startsWith("temp-")) {
+                    showToast("Still saving this ticket — open in a second.", "info");
+                    return;
+                  }
+                  setOpenCardId(id);
+                }}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
                 onAddColumn={async (name, color, isDone) => {
@@ -851,7 +972,13 @@ export function BoardWorkspace({
                 columns={data.columns}
                 swimlanes={data.swimlanes}
                 cards={filteredAndSortedCards}
-                onOpenCard={(id) => setOpenCardId(id)}
+                onOpenCard={(id) => {
+                  if (id.startsWith("temp-")) {
+                    showToast("Still saving this ticket — open in a second.", "info");
+                    return;
+                  }
+                  setOpenCardId(id);
+                }}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
               />

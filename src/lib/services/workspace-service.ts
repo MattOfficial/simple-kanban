@@ -483,6 +483,17 @@ export async function addGroupMemberByEmail(
   return targetProfile;
 }
 
+function findDuplicateByName(
+  rows: Array<{ id: string; name: string }>,
+  candidateName: string,
+  excludeId?: string
+): boolean {
+  const normalized = candidateName.trim().toLowerCase();
+  return rows.some(
+    (r) => r.id !== excludeId && String(r.name).trim().toLowerCase() === normalized
+  );
+}
+
 export async function createColumn(
   db: SupabaseClient,
   groupId: string,
@@ -497,20 +508,29 @@ export async function createColumn(
   }
 ): Promise<Column> {
   await assertBoardInGroup(db, input.boardId, groupId);
-  let position = input.position;
-  if (position === undefined) {
-    const { data: existing } = await db
-      .from("columns")
-      .select("position")
-      .eq("board_id", input.boardId);
-    position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+  const trimmedName = input.name.trim();
+  if (!trimmedName) throw new Error("Column name is required.");
+
+  const { data: existing } = await db
+    .from("columns")
+    .select("id, name, position")
+    .eq("board_id", input.boardId);
+
+  const rows = (existing ?? []) as Array<{ id: string; name: string; position: number }>;
+  if (findDuplicateByName(rows, trimmedName)) {
+    throw new Error(`A column named "${trimmedName}" already exists on this board.`);
   }
+
+  const position =
+    input.position !== undefined
+      ? input.position
+      : nextFractionalPosition(rows.map((r) => Number(r.position)));
 
   const { data, error } = await db
     .from("columns")
     .insert({
       board_id: input.boardId,
-      name: input.name.trim(),
+      name: trimmedName,
       color: input.color ?? "slate",
       wip_limit: input.wipLimit ?? null,
       is_done_column: input.isDoneColumn ?? false,
@@ -519,7 +539,12 @@ export async function createColumn(
     .select("*")
     .single();
 
-  if (error || !data) throw new Error(error?.message ?? "Failed to create column");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A column named "${trimmedName}" already exists on this board.`);
+    }
+    throw new Error(error?.message ?? "Failed to create column");
+  }
 
   await logActivity(db, {
     groupId,
@@ -554,7 +579,18 @@ export async function updateColumn(
   if (!existing) throw new Error("Column not found in this group");
 
   const updatePayload: Record<string, unknown> = {};
-  if (patch.name !== undefined) updatePayload.name = patch.name.trim();
+  if (patch.name !== undefined) {
+    const trimmedName = patch.name.trim();
+    if (!trimmedName) throw new Error("Column name cannot be empty.");
+    const { data: siblings } = await db
+      .from("columns")
+      .select("id, name")
+      .eq("board_id", existing.board_id);
+    if (findDuplicateByName((siblings ?? []) as Array<{ id: string; name: string }>, trimmedName, columnId)) {
+      throw new Error(`A column named "${trimmedName}" already exists on this board.`);
+    }
+    updatePayload.name = trimmedName;
+  }
   if (patch.color !== undefined) updatePayload.color = patch.color;
   if (patch.wipLimit !== undefined) updatePayload.wip_limit = patch.wipLimit;
   if (patch.isDoneColumn !== undefined) updatePayload.is_done_column = patch.isDoneColumn;
@@ -567,7 +603,12 @@ export async function updateColumn(
     .select("*")
     .single();
 
-  if (error || !data) throw new Error(error?.message ?? "Failed to update column");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A column named "${patch.name?.trim()}" already exists on this board.`);
+    }
+    throw new Error(error?.message ?? "Failed to update column");
+  }
   return data as Column;
 }
 
@@ -592,27 +633,41 @@ export async function createSwimlane(
   input: { boardId: string; name: string; color?: string; position?: number }
 ): Promise<Swimlane> {
   await assertBoardInGroup(db, input.boardId, groupId);
-  let position = input.position;
-  if (position === undefined) {
-    const { data: existing } = await db
-      .from("swimlanes")
-      .select("position")
-      .eq("board_id", input.boardId);
-    position = nextFractionalPosition((existing ?? []).map((r) => Number(r.position)));
+  const trimmedName = input.name.trim();
+  if (!trimmedName) throw new Error("Swimlane name is required.");
+
+  const { data: existing } = await db
+    .from("swimlanes")
+    .select("id, name, position")
+    .eq("board_id", input.boardId);
+
+  const rows = (existing ?? []) as Array<{ id: string; name: string; position: number }>;
+  if (findDuplicateByName(rows, trimmedName)) {
+    throw new Error(`A swimlane named "${trimmedName}" already exists on this board.`);
   }
+
+  const position =
+    input.position !== undefined
+      ? input.position
+      : nextFractionalPosition(rows.map((r) => Number(r.position)));
 
   const { data, error } = await db
     .from("swimlanes")
     .insert({
       board_id: input.boardId,
-      name: input.name.trim(),
+      name: trimmedName,
       color: input.color ?? "indigo",
       position,
     })
     .select("*")
     .single();
 
-  if (error || !data) throw new Error(error?.message ?? "Failed to create swimlane");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A swimlane named "${trimmedName}" already exists on this board.`);
+    }
+    throw new Error(error?.message ?? "Failed to create swimlane");
+  }
 
   await logActivity(db, {
     groupId,
@@ -633,7 +688,7 @@ export async function updateSwimlane(
 ): Promise<Swimlane> {
   const { data: existing } = await db
     .from("swimlanes")
-    .select("id, boards!inner(group_id)")
+    .select("id, board_id, boards!inner(group_id)")
     .eq("id", swimlaneId)
     .eq("boards.group_id", groupId)
     .maybeSingle();
@@ -641,7 +696,18 @@ export async function updateSwimlane(
   if (!existing) throw new Error("Swimlane not found in this group");
 
   const updatePayload: Record<string, unknown> = {};
-  if (patch.name !== undefined) updatePayload.name = patch.name.trim();
+  if (patch.name !== undefined) {
+    const trimmedName = patch.name.trim();
+    if (!trimmedName) throw new Error("Swimlane name cannot be empty.");
+    const { data: siblings } = await db
+      .from("swimlanes")
+      .select("id, name")
+      .eq("board_id", existing.board_id);
+    if (findDuplicateByName((siblings ?? []) as Array<{ id: string; name: string }>, trimmedName, swimlaneId)) {
+      throw new Error(`A swimlane named "${trimmedName}" already exists on this board.`);
+    }
+    updatePayload.name = trimmedName;
+  }
   if (patch.color !== undefined) updatePayload.color = patch.color;
   if (patch.position !== undefined) updatePayload.position = patch.position;
   if (patch.isCollapsed !== undefined) updatePayload.is_collapsed = patch.isCollapsed;
@@ -653,7 +719,12 @@ export async function updateSwimlane(
     .select("*")
     .single();
 
-  if (error || !data) throw new Error(error?.message ?? "Failed to update swimlane");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A swimlane named "${patch.name?.trim()}" already exists on this board.`);
+    }
+    throw new Error(error?.message ?? "Failed to update swimlane");
+  }
   return data as Swimlane;
 }
 
@@ -677,12 +748,28 @@ export async function createLabel(
   name: string,
   color: string
 ): Promise<Label> {
+  const trimmedName = name.trim();
+  if (!trimmedName) throw new Error("Label name is required.");
+
+  const { data: existingLabels } = await db
+    .from("labels")
+    .select("id, name")
+    .eq("group_id", groupId);
+  if (findDuplicateByName((existingLabels ?? []) as Array<{ id: string; name: string }>, trimmedName)) {
+    throw new Error(`A label named "${trimmedName}" already exists in this group.`);
+  }
+
   const { data, error } = await db
     .from("labels")
-    .insert({ group_id: groupId, name: name.trim(), color })
+    .insert({ group_id: groupId, name: trimmedName, color })
     .select("*")
     .single();
-  if (error || !data) throw new Error(error?.message ?? "Failed to create label");
+  if (error || !data) {
+    if (error?.code === "23505") {
+      throw new Error(`A label named "${trimmedName}" already exists in this group.`);
+    }
+    throw new Error(error?.message ?? "Failed to create label");
+  }
   return data as Label;
 }
 

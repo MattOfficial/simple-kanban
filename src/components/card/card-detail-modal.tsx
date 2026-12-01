@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Link2,
+  Loader2,
   Paperclip,
   Pencil,
   Plus,
@@ -455,6 +456,12 @@ export function CardDetailModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {(busy || uploading) && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] text-[var(--muted)]">
+                <Loader2 className="h-3 w-3 animate-spin text-[var(--primary)]" />
+                {uploading ? "Uploading..." : "Saving..."}
+              </span>
+            )}
             {canCopyCombo && (
               <button
                 type="button"

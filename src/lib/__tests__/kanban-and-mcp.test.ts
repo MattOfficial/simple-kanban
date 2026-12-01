@@ -8,7 +8,13 @@ import {
   type AuthenticatedAgent,
 } from "@/lib/auth/agent-auth";
 import { createKanbanMcpServer } from "@/lib/mcp/server";
-import { assertUniqueBoardName } from "@/lib/services/workspace-service";
+import {
+  assertUniqueBoardName,
+  createColumn,
+  createLabel,
+  createSwimlane,
+  updateColumn,
+} from "@/lib/services/workspace-service";
 import { detectLinkProvider, formatBytes, slugify } from "@/lib/utils";
 import {
   copyFieldInputSchema,
@@ -510,5 +516,31 @@ describe("Self-Documenting Remote MCP Server", () => {
     await expect(
       assertUniqueBoardName(client, groupId, "Sponsor Pipeline")
     ).resolves.toBe("Sponsor Pipeline");
+  });
+
+  it("rejects duplicate column, swimlane, and label names (case-insensitive)", async () => {
+    const { client, groupId, boardId } = createMockSupabase();
+    const actor = { kind: "user" as const, userId: "33333333-3333-4333-8333-333333333333", displayName: "Owner" };
+
+    const col1 = await createColumn(client, groupId, actor, { boardId, name: "DOG" });
+    await createColumn(client, groupId, actor, { boardId, name: "CAT" });
+
+    await expect(
+      createColumn(client, groupId, actor, { boardId, name: "  dog " })
+    ).rejects.toThrow("already exists");
+
+    await expect(
+      updateColumn(client, groupId, col1.id, { name: "cat" })
+    ).rejects.toThrow("already exists");
+
+    await createSwimlane(client, groupId, actor, { boardId, name: "IG Reels" });
+    await expect(
+      createSwimlane(client, groupId, actor, { boardId, name: "ig reels" })
+    ).rejects.toThrow("already exists");
+
+    await createLabel(client, groupId, "YouTube", "#ef4444");
+    await expect(createLabel(client, groupId, "youtube", "#ef4444")).rejects.toThrow(
+      "already exists"
+    );
   });
 });

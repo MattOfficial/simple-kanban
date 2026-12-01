@@ -14,7 +14,7 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Check, ChevronDown, ChevronRight, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { CardSummary } from "./card-summary";
 import type { AgentIdentity, CardFull, Column, GroupMember, Swimlane } from "@/types/database";
 
@@ -533,12 +533,15 @@ export function DesktopKanban({
           const colCards = cards.filter((c) => c.column_id === col.id);
           const zoneId = `zone::${col.id}::none`;
           const overWip = col.wip_limit ? colCards.length > col.wip_limit : false;
+          const isSavingCol = col.id.startsWith("temp-col-");
 
           return (
             <DroppableZone
               key={col.id}
               id={zoneId}
-              className="w-76 shrink-0 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]/80 p-3 space-y-2.5"
+              className={`w-76 shrink-0 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]/80 p-3 space-y-2.5 ${
+                isSavingCol ? "opacity-80" : ""
+              }`}
             >
               {/* Column Header */}
               <div className="flex items-center justify-between gap-2 px-1">
@@ -622,24 +625,36 @@ export function DesktopKanban({
                 </div>
               </div>
 
-              <SortableContext
-                items={colCards.map((c) => c.id)}
-                strategy={verticalListSortingStrategy}
-              >
-                <div className="space-y-2.5 min-h-[30px]">
-                  {colCards.map((card) => (
-                    <SortableCardItem
-                      key={card.id}
-                      card={card}
-                      column={col}
-                      swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                      onOpenCard={onOpenCard}
-                    />
-                  ))}
+              {isSavingCol ? (
+                <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)]/50 p-3 space-y-2 animate-pulse">
+                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--primary)] font-medium">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Saving column...
+                  </div>
+                  <div className="h-10 rounded-lg bg-[var(--surface-2)]" />
                 </div>
-              </SortableContext>
+              ) : (
+                <>
+                  <SortableContext
+                    items={colCards.map((c) => c.id)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    <div className="space-y-2.5 min-h-[30px]">
+                      {colCards.map((card) => (
+                        <SortableCardItem
+                          key={card.id}
+                          card={card}
+                          column={col}
+                          swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                          onOpenCard={onOpenCard}
+                        />
+                      ))}
+                    </div>
+                  </SortableContext>
 
-              {renderInlineAdder(zoneId, col.id, null)}
+                  {renderInlineAdder(zoneId, col.id, null)}
+                </>
+              )}
             </DroppableZone>
           );
         })}
