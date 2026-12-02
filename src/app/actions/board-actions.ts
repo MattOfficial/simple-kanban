@@ -4,7 +4,14 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { generateAgentToken } from "@/lib/auth/agent-auth";
-import { sendTelegramTestMessage } from "@/lib/notifications/dispatch";
+import {
+  escapeHtml,
+  fetchTelegramRecentChats,
+  getTelegramBotDiagnostics,
+  registerTelegramWebhook,
+  sendTelegramDetailed,
+  type DetectedTelegramChat,
+} from "@/lib/notifications/dispatch";
 import type { ActorContext } from "@/lib/services/context";
 import * as workspaceService from "@/lib/services/workspace-service";
 import * as cardService from "@/lib/services/card-service";
@@ -63,14 +70,98 @@ export async function updateGroupTelegramAction(groupId: string, chatId: string 
 
 export async function testTelegramAction(chatId: string) {
   await requireUserActor();
-  const ok = await sendTelegramTestMessage(
+  const res = await sendTelegramDetailed(
     chatId,
     "<b>Simple Kanban Connected!</b>\nTelegram notifications are active."
   );
-  if (!ok) {
-    throw new Error("Could not send Telegram message. Check TELEGRAM_BOT_TOKEN and chat ID.");
+  if (!res.ok) {
+    throw new Error(
+      res.error || "Could not send Telegram message. Check TELEGRAM_BOT_TOKEN and chat ID."
+    );
   }
   return { ok: true };
+}
+
+export async function getTelegramDiagnosticsAction() {
+  await requireUserActor();
+  return getTelegramBotDiagnostics();
+}
+
+export async function syncTelegramFromBotAction(): Promise<{
+  linkedChatId: string | null;
+  webhookActive: boolean;
+  chats: DetectedTelegramChat[];
+  error?: string;
+}> {
+  const { supabase, user } = await requireUserActor();
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("display_name, telegram_link_code")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  const updates = await fetchTelegramRecentChats();
+  if (!updates.ok) {
+    return {
+      linkedChatId: null,
+      webhookActive: updates.webhookActive,
+      chats: [],
+      error: updates.error,
+    };
+  }
+
+  let linkedChatId: string | null = null;
+  const linkCode = profile?.telegram_link_code?.trim();
+  if (linkCode) {
+    const match = updates.chats.find(
+      (c) => c.text === `/start ${linkCode}` || c.text.startsWith(`/start ${linkCode} `)
+    );
+    if (match) {
+      await supabase
+        .from("profiles")
+        .update({ telegram_chat_id: match.chatId, telegram_link_code: null })
+        .eq("id", user.id);
+
+      linkedChatId = match.chatId;
+      await sendTelegramDetailed(
+        match.chatId,
+        `Linked! Hi <b>${escapeHtml(profile?.display_name || "there")}</b>, you will now receive ticket alerts here.`
+      );
+      revalidatePath("/settings");
+    }
+  }
+
+  // Deduplicate chats by chatId (keeping the latest update per chat)
+  const seen = new Set<string>();
+  const uniqueChats: DetectedTelegramChat[] = [];
+  for (const chat of updates.chats) {
+    if (!seen.has(chat.chatId)) {
+      seen.add(chat.chatId);
+      uniqueChats.push(chat);
+    }
+  }
+
+  return {
+    linkedChatId,
+    webhookActive: false,
+    chats: uniqueChats,
+  };
+}
+
+export async function registerTelegramWebhookAction(groupId: string, originUrl?: string) {
+  const { supabase, user } = await requireUserActor();
+  const { data: member } = await supabase
+    .from("group_members")
+    .select("role")
+    .eq("group_id", groupId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!member || (member.role !== "owner" && member.role !== "admin")) {
+    throw new Error("Only group admins can register the Telegram webhook.");
+  }
+
+  return registerTelegramWebhook(originUrl);
 }
 
 export async function createBoardAction(groupId: string, name: string, description = "") {

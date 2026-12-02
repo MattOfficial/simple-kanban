@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { sendTelegramTestMessage } from "@/lib/notifications/dispatch";
+import { escapeHtml, sendTelegramTestMessage } from "@/lib/notifications/dispatch";
 
 interface TelegramUpdate {
   message?: {
@@ -11,7 +11,7 @@ interface TelegramUpdate {
 }
 
 export async function POST(request: NextRequest) {
-  const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
   if (expectedSecret) {
     const provided = request.headers.get("x-telegram-bot-api-secret-token");
     if (provided !== expectedSecret) {
@@ -33,6 +33,7 @@ export async function POST(request: NextRequest) {
   }
 
   const admin = createAdminClient();
+  const cmd = text.split(/\s+/)[0]?.toLowerCase() ?? "";
 
   if (text.startsWith("/start ")) {
     const code = text.slice("/start ".length).trim();
@@ -51,19 +52,24 @@ export async function POST(request: NextRequest) {
 
         await sendTelegramTestMessage(
           chatId,
-          `Linked! Hi <b>${profile.display_name}</b>, you will now receive ticket alerts here.`
+          `Linked! Hi <b>${escapeHtml(profile.display_name || "there")}</b>, you will now receive ticket alerts here.`
         );
       } else {
         await sendTelegramTestMessage(
           chatId,
-          "That link code expired or was not found. Generate a fresh code in Settings -> Notifications."
+          `That link code expired or was not found.\n\nYour Telegram Chat ID is <code>${escapeHtml(chatId)}</code> — generate a fresh Link Code or paste this ID in Settings -> Notifications.`
         );
       }
     }
-  } else if (text === "/chatid") {
+  } else if (cmd === "/start" || cmd.startsWith("/start@")) {
     await sendTelegramTestMessage(
       chatId,
-      `Your Telegram Chat ID is:\n<code>${chatId}</code>\nPaste this in Settings -> Notifications or Group Telegram settings.`
+      `Welcome! Your Telegram Chat ID is:\n<code>${escapeHtml(chatId)}</code>\nPaste this in Settings -> Notifications (or generate a Link Code in Settings and send <code>/start CODE</code>).`
+    );
+  } else if (cmd === "/chatid" || cmd.startsWith("/chatid@")) {
+    await sendTelegramTestMessage(
+      chatId,
+      `Your Telegram Chat ID is:\n<code>${escapeHtml(chatId)}</code>\nPaste this in Settings -> Notifications or Group Telegram settings.`
     );
   }
 

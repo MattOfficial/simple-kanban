@@ -368,22 +368,83 @@ export async function createCard(
     }
   }
 
-  if (input.assigneeIds && input.assigneeIds.length > 0) {
-    const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
-    await dispatchNotifications({
-      groupId,
-      cardId: card.id,
-      recipientUserIds: input.assigneeIds.filter(
-        (uid) => actor.kind !== "user" || uid !== actor.userId
-      ),
-      type: "assigned",
-      title: `Assigned: ${card.title}`,
-      body: `${actorName} assigned you to "${card.title}".`,
-      actionPath: `/boards/${input.boardId}?card=${card.id}`,
-    });
-  }
+  const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+  const allAssignees = [...new Set(input.assigneeIds ?? [])];
+  const otherAssignees = allAssignees.filter(
+    (uid) => actor.kind !== "user" || uid !== actor.userId
+  );
+
+  await dispatchNotifications({
+    groupId,
+    cardId: card.id,
+    recipientUserIds: otherAssignees,
+    type: otherAssignees.length > 0 ? "assigned" : actor.kind === "agent" ? "agent_update" : "moved",
+    title:
+      otherAssignees.length > 0 ? `Assigned: ${card.title}` : `New Ticket: ${card.title}`,
+    body:
+      otherAssignees.length > 0
+        ? `${actorName} assigned you to "${card.title}".`
+        : `${actorName} created "${card.title}".`,
+    groupTitle:
+      allAssignees.length > 0 ? `New Ticket Assigned: ${card.title}` : `New Ticket: ${card.title}`,
+    groupBodyTemplate:
+      allAssignees.length > 0
+        ? `${actorName} created "${card.title}" and assigned it to {{mentions}}.`
+        : undefined,
+    mentionUserIds: allAssignees,
+    actionPath: `/boards/${input.boardId}?card=${card.id}`,
+    db,
+  });
 
   return getCardFull(db, groupId, card.id);
+}
+
+async function notifyCardMoved(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  boardId: string,
+  cardTitle: string,
+  targetColumnId: string,
+  knownColumnName?: string
+) {
+  let colName = knownColumnName;
+  if (!colName) {
+    const { data: col } = await db
+      .from("columns")
+      .select("name")
+      .eq("id", targetColumnId)
+      .maybeSingle();
+    colName = col?.name ?? undefined;
+  }
+  if (!colName) return;
+
+  const { data: assignees } = await db
+    .from("card_assignees")
+    .select("user_id")
+    .eq("card_id", cardId);
+  const allAssigneeIds = [...new Set((assignees ?? []).map((a) => String(a.user_id)))];
+  const recipientIds = allAssigneeIds.filter(
+    (uid) => actor.kind !== "user" || uid !== actor.userId
+  );
+
+  const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+  await dispatchNotifications({
+    groupId,
+    cardId,
+    recipientUserIds: recipientIds,
+    type: "moved",
+    title: `Moved to ${colName}: ${cardTitle}`,
+    body: `${actorName} moved "${cardTitle}" to ${colName}.`,
+    groupBodyTemplate:
+      allAssigneeIds.length > 0
+        ? `${actorName} moved "${cardTitle}" to ${colName} (Assigned: {{mentions}}).`
+        : undefined,
+    mentionUserIds: allAssigneeIds,
+    actionPath: `/boards/${boardId}?card=${cardId}`,
+    db,
+  });
 }
 
 export async function updateCard(
@@ -442,19 +503,24 @@ export async function updateCard(
       );
     }
 
-    const newlyAdded = patch.assigneeIds.filter(
-      (uid) => !prevSet.has(uid) && (actor.kind !== "user" || uid !== actor.userId)
+    const newlyAddedAll = [...new Set(patch.assigneeIds)].filter((uid) => !prevSet.has(uid));
+    const newlyAddedOther = newlyAddedAll.filter(
+      (uid) => actor.kind !== "user" || uid !== actor.userId
     );
-    if (newlyAdded.length > 0) {
+    if (newlyAddedAll.length > 0) {
+      const cardTitle = patch.title ?? existing.title;
       const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
       await dispatchNotifications({
         groupId,
         cardId,
-        recipientUserIds: newlyAdded,
+        recipientUserIds: newlyAddedOther,
         type: "assigned",
-        title: `Assigned: ${patch.title ?? existing.title}`,
-        body: `${actorName} assigned you to "${patch.title ?? existing.title}".`,
+        title: `Assigned: ${cardTitle}`,
+        body: `${actorName} assigned you to "${cardTitle}".`,
+        groupBodyTemplate: `${actorName} assigned {{mentions}} to "${cardTitle}".`,
+        mentionUserIds: newlyAddedAll,
         actionPath: `/boards/${existing.board_id}?card=${cardId}`,
+        db,
       });
     }
   }
@@ -475,6 +541,18 @@ export async function updateCard(
         patch.categoryIds.map((cid) => ({ card_id: cardId, category_id: cid }))
       );
     }
+  }
+
+  if (patch.columnId && patch.columnId !== existing.column_id) {
+    await notifyCardMoved(
+      db,
+      groupId,
+      actor,
+      cardId,
+      existing.board_id,
+      patch.title ?? existing.title,
+      patch.columnId
+    );
   }
 
   await logActivity(db, {
@@ -589,25 +667,16 @@ export async function moveCard(
   });
 
   if (targetColumnId !== existing.column_id) {
-    const { data: assignees } = await db
-      .from("card_assignees")
-      .select("user_id")
-      .eq("card_id", cardId);
-    const recipientIds = (assignees ?? [])
-      .map((a) => String(a.user_id))
-      .filter((uid) => actor.kind !== "user" || uid !== actor.userId);
-    if (recipientIds.length > 0 && targetColumnLabel) {
-      const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
-      await dispatchNotifications({
-        groupId,
-        cardId,
-        recipientUserIds: recipientIds,
-        type: "moved",
-        title: `Moved to ${targetColumnLabel}: ${existing.title}`,
-        body: `${actorName} moved "${existing.title}" to ${targetColumnLabel}.`,
-        actionPath: `/boards/${existing.board_id}?card=${cardId}`,
-      });
-    }
+    await notifyCardMoved(
+      db,
+      groupId,
+      actor,
+      cardId,
+      existing.board_id,
+      existing.title,
+      targetColumnId,
+      targetColumnLabel || undefined
+    );
   }
 
   return getCardFull(db, groupId, cardId);
@@ -892,25 +961,29 @@ export async function addCardComment(
     .filter((m) => m.profile && lowerBody.includes(`@${m.profile.display_name.toLowerCase()}`))
     .map((m) => m.user_id);
 
-  const recipients = [
+  const targetIds = [
     ...new Set([
       ...(assignees ?? []).map((a) => String(a.user_id)),
       ...mentionedIds,
     ]),
-  ].filter((uid) => actor.kind !== "user" || uid !== actor.userId);
+  ];
+  const recipients = targetIds.filter((uid) => actor.kind !== "user" || uid !== actor.userId);
 
-  if (recipients.length > 0) {
-    const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
-    await dispatchNotifications({
-      groupId,
-      cardId,
-      recipientUserIds: recipients,
-      type: "mentioned",
-      title: `Comment on ${card.title}`,
-      body: `${actorName}: ${body.trim().slice(0, 140)}`,
-      actionPath: `/boards/${card.board_id}?card=${cardId}`,
-    });
-  }
+  const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+  const commentSnippet = body.trim().slice(0, 140);
+  await dispatchNotifications({
+    groupId,
+    cardId,
+    recipientUserIds: recipients,
+    type: "mentioned",
+    title: `Comment on ${card.title}`,
+    body: `${actorName}: ${commentSnippet}`,
+    groupBodyTemplate:
+      targetIds.length > 0 ? `${actorName}: ${commentSnippet} (cc: {{mentions}})` : undefined,
+    mentionUserIds: targetIds,
+    actionPath: `/boards/${card.board_id}?card=${cardId}`,
+    db,
+  });
 
   return data;
 }

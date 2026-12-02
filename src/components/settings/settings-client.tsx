@@ -3,14 +3,19 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   Bot,
   Check,
+  CheckCircle2,
   Copy,
+  ExternalLink,
   FolderKanban,
   HardDrive,
   KeyRound,
+  Loader2,
   MessageSquare,
   Plus,
+  RefreshCw,
   Send,
   Tag,
   Trash2,
@@ -28,12 +33,16 @@ import {
   createTemplateAction,
   deleteCategoryAction,
   deleteTemplateAction,
+  getTelegramDiagnosticsAction,
+  registerTelegramWebhookAction,
   revokeAgentTokenAction,
+  syncTelegramFromBotAction,
   testTelegramAction,
   updateGroupTelegramAction,
 } from "@/app/actions/board-actions";
 import { AppShell } from "@/components/navigation/app-shell";
 import { useToast } from "@/components/ui/toast";
+import type { DetectedTelegramChat, TelegramDiagnostics } from "@/lib/notifications/dispatch";
 import { formatBytes } from "@/lib/utils";
 import type {
   AgentIdentity,
@@ -89,11 +98,96 @@ export function SettingsClient({
   const [telegramLink, setTelegramLink] = useState<{ code: string; botUsername: string | null } | null>(
     null
   );
+  const [tgDiag, setTgDiag] = useState<TelegramDiagnostics | null>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [syncingBot, setSyncingBot] = useState(false);
+  const [registeringWebhook, setRegisteringWebhook] = useState(false);
+  const [detectedChats, setDetectedChats] = useState<DetectedTelegramChat[]>([]);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [testingPersonal, setTestingPersonal] = useState(false);
+  const [testingGroup, setTestingGroup] = useState(false);
 
   // Group Member & Group Telegram
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
   const [groupTgChatId, setGroupTgChatId] = useState(activeGroup.telegram_group_chat_id ?? "");
+
+  async function handleCheckBotStatus() {
+    setLoadingDiag(true);
+    try {
+      const diag = await getTelegramDiagnosticsAction();
+      setTgDiag(diag);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not check bot status", "error");
+    } finally {
+      setLoadingDiag(false);
+    }
+  }
+
+  async function handleSyncFromBot(autoSelectGroup = false) {
+    setSyncingBot(true);
+    try {
+      const res = await syncTelegramFromBotAction();
+      if (res.linkedChatId) {
+        setTelegramChatId(res.linkedChatId);
+        setTelegramLink(null);
+        router.refresh();
+        showToast("Linked your personal Telegram Chat ID!");
+      } else if (res.webhookActive) {
+        showToast(
+          "Webhook is already active — send /start or /chatid to the bot in Telegram.",
+          "info"
+        );
+      } else if (res.error) {
+        showToast(res.error, "error");
+      } else if (res.chats.length === 0) {
+        showToast(
+          "No recent messages found. Open your bot in Telegram, press Start / send /chatid, then try again.",
+          "info"
+        );
+      } else if (autoSelectGroup) {
+        const groupChat = res.chats.find(
+          (c) => c.chatType === "group" || c.chatType === "supergroup"
+        );
+        if (groupChat) {
+          setGroupTgChatId(groupChat.chatId);
+          await updateGroupTelegramAction(activeGroup.id, groupChat.chatId);
+          router.refresh();
+          showToast(`Linked group "${groupChat.title}" (${groupChat.chatId})!`);
+        } else {
+          showToast(
+            "Bot has not seen a group message yet. Add your bot to the Telegram group and send /chatid there, then try again.",
+            "info"
+          );
+        }
+      } else {
+        showToast(`Found ${res.chats.length} recent chat(s) from bot`);
+      }
+      setDetectedChats(res.chats);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to sync bot messages", "error");
+    } finally {
+      setSyncingBot(false);
+    }
+  }
+
+  async function handleRegisterWebhook() {
+    setRegisteringWebhook(true);
+    try {
+      const currentOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
+      const res = await registerTelegramWebhookAction(activeGroup.id, currentOrigin);
+      if (res.ok) {
+        showToast("Telegram webhook registered!");
+        await handleCheckBotStatus();
+      } else {
+        showToast(res.error || "Could not register webhook", "error");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not register webhook", "error");
+    } finally {
+      setRegisteringWebhook(false);
+    }
+  }
 
   // AI Agent Token creation
   const [agentName, setAgentName] = useState("GPT 6.2");
@@ -374,33 +468,71 @@ export function SettingsClient({
                       const res = await createTelegramLinkCodeAction();
                       setTelegramLink(res);
                     }}
-                    className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium"
+                    className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium hover:border-[var(--primary)]"
                   >
                     Link Code
                   </button>
-                  {telegramChatId && (
+                  {telegramChatId.trim() && (
                     <button
                       type="button"
+                      disabled={testingPersonal}
+                      title="Send test Telegram alert"
                       onClick={async () => {
+                        setTestingPersonal(true);
                         try {
-                          await testTelegramAction(telegramChatId);
+                          await testTelegramAction(telegramChatId.trim());
                           showToast("Test Telegram message sent!");
                         } catch (err) {
                           showToast(err instanceof Error ? err.message : "Failed", "error");
+                        } finally {
+                          setTestingPersonal(false);
                         }
                       }}
-                      className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]"
+                      className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--primary)] disabled:opacity-50"
                     >
-                      <Send className="h-3.5 w-3.5" />
+                      {testingPersonal ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
                     </button>
                   )}
                 </div>
                 {telegramLink && (
-                  <div className="mt-2 rounded-xl bg-[var(--surface-2)] p-2.5 text-[11px] space-y-1">
+                  <div className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[11px] space-y-2">
                     <div>
-                      Send <code>/start {telegramLink.code}</code> to your Telegram bot
-                      {telegramLink.botUsername ? ` (@${telegramLink.botUsername})` : ""}.
+                      1. Send <code>/start {telegramLink.code}</code> to{" "}
+                      {telegramLink.botUsername ? `@${telegramLink.botUsername}` : "your bot"}:
                     </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {telegramLink.botUsername && (
+                        <a
+                          href={`https://t.me/${telegramLink.botUsername}?start=${encodeURIComponent(telegramLink.code)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 font-semibold text-[var(--primary-fg)] hover:opacity-90"
+                        >
+                          Open @{telegramLink.botUsername}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        disabled={syncingBot}
+                        onClick={() => void handleSyncFromBot()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                      >
+                        {syncingBot ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        2. Verify &amp; Link Chat ID
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-[var(--muted)]">
+                      Running locally? Press Start in Telegram, then click &ldquo;Verify &amp; Link Chat ID&rdquo;. Once deployed to Vercel HTTPS with a webhook registered, linking happens automatically.
+                    </p>
                   </div>
                 )}
               </div>
@@ -441,22 +573,186 @@ export function SettingsClient({
                 <span>Gmail Alert on comment / @mention</span>
               </label>
 
+              <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+                Personal DMs alert you when a teammate or AI agent (GPT 6.2) assigns, mentions, or moves your ticket. To receive alerts for all activity (including your own moves/assignments), link a Shared Group Chat below.
+              </p>
+
               <button
                 type="button"
+                disabled={savingProfile}
                 onClick={async () => {
-                  await updateProfileAction({
-                    displayName,
-                    telegramChatId: telegramChatId || null,
-                    notificationPrefs: prefs,
-                  });
-                  router.refresh();
-                  showToast("Saved notification settings");
+                  setSavingProfile(true);
+                  try {
+                    await updateProfileAction({
+                      displayName,
+                      telegramChatId: telegramChatId.trim() || null,
+                      notificationPrefs: prefs,
+                    });
+                    router.refresh();
+                    showToast("Saved notification settings");
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : "Failed to save", "error");
+                  } finally {
+                    setSavingProfile(false);
+                  }
                 }}
-                className="mt-2 px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                className="mt-2 px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
               >
-                Save Preferences
+                {savingProfile ? "Saving..." : "Save Preferences"}
               </button>
             </div>
+          </div>
+
+          {/* Telegram Diagnostics, Chat Auto-Discovery & Webhook Registration */}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-3.5 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold">Telegram Bot Setup &amp; Diagnostics</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingDiag}
+                  onClick={handleCheckBotStatus}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                >
+                  {loadingDiag ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  Check Bot Status
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingBot}
+                  onClick={() => void handleSyncFromBot()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                >
+                  {syncingBot ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <MessageSquare className="h-3.5 w-3.5" />
+                  )}
+                  Fetch Recent Bot Chats
+                </button>
+                <button
+                  type="button"
+                  disabled={registeringWebhook}
+                  onClick={handleRegisterWebhook}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 font-semibold text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50"
+                >
+                  {registeringWebhook && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Register Webhook (HTTPS)
+                </button>
+              </div>
+            </div>
+
+            {tgDiag && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex items-start gap-2">
+                  {tgDiag.botInfo ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />
+                  )}
+                  <div>
+                    <div className="font-semibold">
+                      Bot Token:{" "}
+                      {tgDiag.botInfo ? `@${tgDiag.botInfo.username} (Connected)` : "Invalid / Missing"}
+                    </div>
+                    {tgDiag.botError && (
+                      <div className="text-red-500">{tgDiag.botError}</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2">
+                  {tgDiag.webhookUrl ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-semibold">
+                      Webhook: {tgDiag.webhookUrl ? "Registered" : "Not Registered (Local Sync Mode)"}
+                    </div>
+                    <div className="text-[var(--muted)] truncate">
+                      {tgDiag.webhookUrl || "Use 'Fetch Recent Bot Chats' locally until deployed to HTTPS"}
+                    </div>
+                    {tgDiag.webhookLastError && (
+                      <div className="text-red-500">Telegram error: {tgDiag.webhookLastError}</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="text-[var(--muted)]">
+                  Webhook Secret:{" "}
+                  <span className="font-medium text-[var(--fg)]">
+                    {tgDiag.webhookSecretConfigured ? "Configured" : "Not set (optional locally)"}
+                  </span>
+                </div>
+                <div className="text-[var(--muted)]">
+                  App URL:{" "}
+                  <span className="font-medium text-[var(--fg)]">{tgDiag.appUrl}</span>
+                  {!tgDiag.isPublicHttpsUrl && " (local — button links hidden until HTTPS)"}
+                </div>
+              </div>
+            )}
+
+            {detectedChats.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-[var(--muted)]">
+                  Recent Chats Messaged Your Bot ({detectedChats.length}):
+                </div>
+                <div className="space-y-1.5">
+                  {detectedChats.map((chat) => (
+                    <div
+                      key={chat.chatId}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold">{chat.title}</span>{" "}
+                        <span className="text-[11px] text-[var(--muted)]">
+                          ({chat.chatType} · ID: <code>{chat.chatId}</code>)
+                        </span>
+                        {chat.text && (
+                          <div className="text-[11px] text-[var(--muted)] truncate">
+                            Last message: &ldquo;{chat.text}&rdquo;
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setTelegramChatId(chat.chatId);
+                            await updateProfileAction({ telegramChatId: chat.chatId });
+                            router.refresh();
+                            showToast(`Saved personal Chat ID (${chat.chatId})`);
+                          }}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+                        >
+                          Use for Personal
+                        </button>
+                        {(chat.chatType === "group" || chat.chatType === "supergroup") && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setGroupTgChatId(chat.chatId);
+                              await updateGroupTelegramAction(activeGroup.id, chat.chatId);
+                              router.refresh();
+                              showToast(`Saved group Chat ID (${chat.chatId})`);
+                            }}
+                            className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--primary-fg)]"
+                          >
+                            Use as Group Chat
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -526,25 +822,75 @@ export function SettingsClient({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await updateGroupTelegramAction(activeGroup.id, groupTgChatId || null);
-              router.refresh();
-              showToast("Saved shared group Telegram chat ID");
+              try {
+                await updateGroupTelegramAction(activeGroup.id, groupTgChatId.trim() || null);
+                router.refresh();
+                showToast("Saved shared group Telegram chat ID");
+              } catch (err) {
+                showToast(
+                  err instanceof Error ? err.message : "Failed to save group chat ID",
+                  "error"
+                );
+              }
             }}
-            className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border)] text-xs"
+            className="space-y-2 pt-3 border-t border-[var(--border)] text-xs"
           >
-            <input
-              type="text"
-              value={groupTgChatId}
-              onChange={(e) => setGroupTgChatId(e.target.value)}
-              placeholder="Shared Telegram Group Chat ID (send /chatid to bot in group)"
-              className="flex-1 min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
-            />
-            <button
-              type="submit"
-              className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold"
-            >
-              Save Group Telegram
-            </button>
+            <div className="font-medium text-[var(--muted)]">
+              Shared Team Telegram Group Chat (receives ALL ticket creations, assignments, moves &amp; comments)
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={groupTgChatId}
+                onChange={(e) => setGroupTgChatId(e.target.value)}
+                placeholder="Shared Telegram Group Chat ID (e.g., -5586942512)"
+                className="flex-1 min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+              />
+              <button
+                type="button"
+                disabled={syncingBot}
+                onClick={() => void handleSyncFromBot(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium hover:border-[var(--primary)] disabled:opacity-50"
+              >
+                {syncingBot ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Detect Group from Bot
+              </button>
+              {groupTgChatId.trim() && (
+                <button
+                  type="button"
+                  disabled={testingGroup}
+                  title="Send test message to group chat"
+                  onClick={async () => {
+                    setTestingGroup(true);
+                    try {
+                      await testTelegramAction(groupTgChatId.trim());
+                      showToast("Sent test message to group chat!");
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : "Failed", "error");
+                    } finally {
+                      setTestingGroup(false);
+                    }
+                  }}
+                  className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--primary)] disabled:opacity-50"
+                >
+                  {testingGroup ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              )}
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold hover:opacity-90"
+              >
+                Save Group Telegram
+              </button>
+            </div>
           </form>
         </section>
 

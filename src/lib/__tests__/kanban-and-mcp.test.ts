@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -9,9 +9,16 @@ import {
 } from "@/lib/auth/agent-auth";
 import { createKanbanMcpServer } from "@/lib/mcp/server";
 import {
+  buildGroupTelegramMessages,
+  dispatchNotifications,
+  getNormalizedBotUsername,
+  isValidTelegramButtonUrl,
+} from "@/lib/notifications/dispatch";
+import {
   createCard,
   saveCardAsTemplate,
   searchCards,
+  updateCard,
 } from "@/lib/services/card-service";
 import {
   assertUniqueBoardName,
@@ -43,6 +50,40 @@ function createMockSupabase() {
   const userId = "33333333-3333-4333-8333-333333333333";
 
   const tables: Record<string, Row[]> = {
+    profiles: [
+      {
+        id: userId,
+        email: "owner@example.com",
+        display_name: "Studio Owner",
+        avatar_url: null,
+        telegram_chat_id: "204310381",
+        telegram_link_code: null,
+        notification_prefs: {
+          in_app: true,
+          telegram: true,
+          email_on_assign: true,
+          email_on_mention: true,
+          daily_digest: false,
+        },
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: "66666666-6666-4666-8666-666666666666",
+        email: "priyanshi@example.com",
+        display_name: "Priyanshi",
+        avatar_url: null,
+        telegram_chat_id: "987654321",
+        telegram_link_code: null,
+        notification_prefs: {
+          in_app: true,
+          telegram: true,
+          email_on_assign: false,
+          email_on_mention: false,
+          daily_digest: false,
+        },
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    ],
     groups: [{ id: groupId, name: "YT & Insta Studio", slug: "yt-insta" }],
     group_members: [
       {
@@ -608,5 +649,103 @@ describe("Self-Documenting Remote MCP Server", () => {
     expect(savedTpl.default_checklists).toEqual([
       { title: "QA", items: ["Check #ad disclosure"] },
     ]);
+  });
+
+  it("normalizes Telegram bot usernames, skips invalid localhost button URLs, and notifies shared group chats", async () => {
+    expect(isValidTelegramButtonUrl("http://localhost:3000/boards/123")).toBe(false);
+    expect(isValidTelegramButtonUrl("https://127.0.0.1:3000/boards/123")).toBe(false);
+    expect(isValidTelegramButtonUrl("https://simple-kanban.vercel.app/boards/123")).toBe(true);
+
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevUsername = process.env.TELEGRAM_BOT_USERNAME;
+    const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+    const prevFetch = globalThis.fetch;
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_TOKEN";
+    process.env.TELEGRAM_BOT_USERNAME = "@yt_kanban_alerts_bot";
+    process.env.NEXT_PUBLIC_APP_URL = "http://localhost:3000";
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      expect(getNormalizedBotUsername()).toBe("yt_kanban_alerts_bot");
+      const { client, groupId, boardId } = createMockSupabase();
+      await client
+        .from("groups")
+        .update({ telegram_group_chat_id: "-100123456789" })
+        .eq("id", groupId);
+
+      // Should still notify the shared group Telegram chat even when no personal DM recipients exist
+      await dispatchNotifications({
+        groupId,
+        recipientUserIds: [],
+        type: "moved",
+        title: "Moved to Editing: BrandX Reel",
+        body: "Matt moved BrandX Reel to Editing.",
+        actionPath: "/boards/b1?card=c1",
+        db: client,
+      });
+
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0].chat_id).toBe("-100123456789");
+      expect(sentPayloads[0].reply_markup).toBeUndefined();
+
+      // Explicit group @mentions vs unlinked bold fallback
+      const formatted = buildGroupTelegramMessages({
+        title: "Assigned: Demo <1>",
+        body: "fallback",
+        groupBodyTemplate: 'Matt assigned {{mentions}} to "Demo <1>".',
+        mentionProfiles: [
+          { display_name: "Priyanshi", telegram_chat_id: "987654321" },
+          { display_name: "Editor", telegram_chat_id: null },
+        ],
+      });
+      expect(formatted.html).toContain('<a href="tg://user?id=987654321">@Priyanshi</a>');
+      expect(formatted.html).toContain("<b>@Editor</b>");
+      expect(formatted.html).toContain("&lt;1&gt;");
+      expect(formatted.fallbackHtml).not.toContain("tg://user?id=");
+
+      // End-to-end card assignment: personal DM uses "you", group spells out & @mentions assignee
+      sentPayloads.length = 0;
+      const col = await createColumn(client, groupId, {
+        kind: "user",
+        userId: "33333333-3333-4333-8333-333333333333",
+        displayName: "Matt",
+      }, { boardId, name: "Needs Review" });
+      const card = await createCard(
+        client,
+        groupId,
+        { kind: "user", userId: "33333333-3333-4333-8333-333333333333", displayName: "Matt" },
+        { boardId, columnId: col.id, title: "BrandX Reel" }
+      );
+      sentPayloads.length = 0;
+
+      await updateCard(
+        client,
+        groupId,
+        { kind: "user", userId: "33333333-3333-4333-8333-333333333333", displayName: "Matt" },
+        card.id,
+        { assigneeIds: ["66666666-6666-4666-8666-666666666666"] }
+      );
+
+      expect(sentPayloads).toHaveLength(2);
+      const dmPayload = sentPayloads.find((p) => p.chat_id === "987654321");
+      const groupPayload = sentPayloads.find((p) => p.chat_id === "-100123456789");
+      expect(dmPayload?.text).toContain('Matt assigned you to "BrandX Reel".');
+      expect(groupPayload?.text).toContain(
+        'Matt assigned <a href="tg://user?id=987654321">@Priyanshi</a> to "BrandX Reel".'
+      );
+    } finally {
+      process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      process.env.TELEGRAM_BOT_USERNAME = prevUsername;
+      process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+      globalThis.fetch = prevFetch;
+    }
   });
 });

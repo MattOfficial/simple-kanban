@@ -1,3 +1,4 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import nodemailer from "nodemailer";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { NotificationPrefs } from "@/types/database";
@@ -6,44 +7,130 @@ export interface NotifyPayload {
   groupId: string;
   cardId?: string | null;
   recipientUserIds: string[];
-  type: "assigned" | "mentioned" | "moved" | "agent_update" | "scheduled";
+  type: "assigned" | "moved" | "mentioned" | "agent_update" | "scheduled";
   title: string;
   body: string;
+  groupTitle?: string;
+  /** Optional text template containing {{mentions}} for shared group Telegram alerts */
+  groupBodyTemplate?: string;
+  /** User IDs to render as clickable Telegram @mentions in place of {{mentions}} */
+  mentionUserIds?: string[];
   actionPath?: string;
+  db?: SupabaseClient;
 }
 
 function getAppBaseUrl(): string {
   return (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(/\/+$/, "");
 }
 
-async function sendTelegramMessage(chatId: string, text: string, buttonUrl?: string) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token || !chatId) return false;
+export function getNormalizedBotUsername(): string | null {
+  const raw = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@+/, "");
+  return raw || null;
+}
 
+export function isValidTelegramButtonUrl(url: string): boolean {
   try {
-    const payload: Record<string, unknown> = {
-      chat_id: chatId,
-      text,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-    };
-
-    if (buttonUrl) {
-      payload.reply_markup = {
-        inline_keyboard: [[{ text: "Open Ticket", url: buttonUrl }]],
-      };
-    }
-
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    return res.ok;
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host !== "localhost" && host !== "127.0.0.1" && !host.endsWith(".local");
   } catch {
     return false;
   }
+}
+
+export interface TelegramSendResult {
+  ok: boolean;
+  error?: string;
+}
+
+interface TelegramApiResponse<T> {
+  ok: boolean;
+  result?: T;
+  description?: string;
+  error_code?: number;
+}
+
+async function callTelegramApi<T>(
+  method: string,
+  body?: Record<string, unknown>
+): Promise<{ ok: boolean; result?: T; error?: string; errorCode?: number }> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    return { ok: false, error: "TELEGRAM_BOT_TOKEN is not configured in environment variables." };
+  }
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+    });
+
+    const data = (await res.json().catch(() => null)) as TelegramApiResponse<T> | null;
+    if (!res.ok || !data?.ok) {
+      const desc = data?.description || `Telegram API HTTP ${res.status}`;
+      console.error(`[telegram] ${method} failed:`, desc);
+      return { ok: false, error: desc, errorCode: data?.error_code ?? res.status };
+    }
+
+    return { ok: true, result: data.result };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error reaching Telegram API";
+    console.error(`[telegram] ${method} error:`, msg);
+    return { ok: false, error: msg };
+  }
+}
+
+export async function sendTelegramDetailed(
+  chatId: string,
+  text: string,
+  buttonUrl?: string,
+  fallbackText?: string
+): Promise<TelegramSendResult> {
+  if (!chatId.trim()) {
+    return { ok: false, error: "Telegram chat ID is empty." };
+  }
+
+  const basePayload: Record<string, unknown> = {
+    chat_id: chatId.trim(),
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  };
+
+  if (buttonUrl && isValidTelegramButtonUrl(buttonUrl)) {
+    basePayload.reply_markup = {
+      inline_keyboard: [[{ text: "Open Ticket", url: buttonUrl }]],
+    };
+  }
+
+  const res = await callTelegramApi("sendMessage", basePayload);
+  if (
+    !res.ok &&
+    fallbackText &&
+    fallbackText !== text &&
+    res.errorCode === 400 &&
+    !(res.error ?? "").toLowerCase().includes("chat not found")
+  ) {
+    const retryRes = await callTelegramApi("sendMessage", {
+      ...basePayload,
+      text: fallbackText,
+    });
+    return { ok: retryRes.ok, error: retryRes.error };
+  }
+  return { ok: res.ok, error: res.error };
+}
+
+async function sendTelegramMessage(
+  chatId: string,
+  text: string,
+  buttonUrl?: string,
+  fallbackText?: string
+) {
+  const res = await sendTelegramDetailed(chatId, text, buttonUrl, fallbackText);
+  return res.ok;
 }
 
 async function sendGmailEmail(to: string, subject: string, html: string) {
@@ -71,11 +158,53 @@ async function sendGmailEmail(to: string, subject: string, html: string) {
   }
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+export function formatTelegramUserMention(
+  profile: { display_name: string; telegram_chat_id?: string | null },
+  useNativeLink = true
+): string {
+  const safeName = escapeHtml(profile.display_name || "Teammate");
+  const chatId = profile.telegram_chat_id?.trim() ?? "";
+  if (useNativeLink && /^\d+$/.test(chatId)) {
+    return `<a href="tg://user?id=${chatId}">@${safeName}</a>`;
+  }
+  return `<b>@${safeName}</b>`;
+}
+
+export function buildGroupTelegramMessages(params: {
+  title: string;
+  body: string;
+  groupTitle?: string;
+  groupBodyTemplate?: string;
+  mentionProfiles?: Array<{ display_name: string; telegram_chat_id?: string | null }>;
+}): { html: string; fallbackHtml: string } {
+  const titleHtml = `<b>${escapeHtml(params.groupTitle || params.title)}</b>`;
+  if (!params.groupBodyTemplate || !params.groupBodyTemplate.includes("{{mentions}}")) {
+    const plain = `${titleHtml}\n${escapeHtml(params.body)}`;
+    return { html: plain, fallbackHtml: plain };
+  }
+
+  const profiles = params.mentionProfiles ?? [];
+  const parts = params.groupBodyTemplate.split("{{mentions}}").map(escapeHtml);
+  const nativeMentions =
+    profiles.length > 0
+      ? profiles.map((p) => formatTelegramUserMention(p, true)).join(", ")
+      : "teammates";
+  const plainMentions =
+    profiles.length > 0
+      ? profiles.map((p) => formatTelegramUserMention(p, false)).join(", ")
+      : "teammates";
+
+  return {
+    html: `${titleHtml}\n${parts.join(nativeMentions)}`,
+    fallbackHtml: `${titleHtml}\n${parts.join(plainMentions)}`,
+  };
 }
 
 /**
@@ -84,16 +213,24 @@ function escapeHtml(text: string): string {
  */
 export async function dispatchNotifications(payload: NotifyPayload): Promise<void> {
   const uniqueUsers = [...new Set(payload.recipientUserIds.filter(Boolean))];
-  if (uniqueUsers.length === 0) return;
+  const uniqueUserSet = new Set(uniqueUsers);
+  const mentionUserIds = [...new Set((payload.mentionUserIds ?? []).filter(Boolean))];
+  const allUserIds = [...new Set([...uniqueUsers, ...mentionUserIds])];
 
-  const admin = createAdminClient();
+  const admin =
+    process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
+      ? createAdminClient()
+      : payload.db;
+  if (!admin) return;
   const actionUrl = payload.actionPath ? `${getAppBaseUrl()}${payload.actionPath}` : getAppBaseUrl();
 
-  const [{ data: profiles }, { data: group }] = await Promise.all([
-    admin
-      .from("profiles")
-      .select("id, email, display_name, telegram_chat_id, notification_prefs")
-      .in("id", uniqueUsers),
+  const [profilesRes, groupRes] = await Promise.all([
+    allUserIds.length > 0
+      ? admin
+          .from("profiles")
+          .select("id, email, display_name, telegram_chat_id, notification_prefs")
+          .in("id", allUserIds)
+      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
     admin
       .from("groups")
       .select("id, name, telegram_group_chat_id")
@@ -101,7 +238,16 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
       .maybeSingle(),
   ]);
 
-  if (!profiles || profiles.length === 0) return;
+  const allProfiles = (profilesRes.data ?? []) as Array<{
+    id: string;
+    email: string;
+    display_name: string;
+    telegram_chat_id: string | null;
+    notification_prefs: Partial<NotificationPrefs> | null;
+  }>;
+  const profileById = new Map(allProfiles.map((p) => [p.id, p]));
+  const profiles = allProfiles.filter((p) => uniqueUserSet.has(p.id));
+  const group = groupRes.data;
 
   for (const profile of profiles) {
     const prefs = (profile.notification_prefs || {}) as Partial<NotificationPrefs>;
@@ -148,11 +294,179 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
 
   // Optional shared group Telegram notification when configured
   if (group?.telegram_group_chat_id) {
-    const msg = `<b>${escapeHtml(payload.title)}</b>\n${escapeHtml(payload.body)}`;
-    await sendTelegramMessage(group.telegram_group_chat_id, msg, actionUrl);
+    const mentionProfiles = mentionUserIds
+      .map((uid) => profileById.get(uid))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+    const { html, fallbackHtml } = buildGroupTelegramMessages({
+      title: payload.title,
+      body: payload.body,
+      groupTitle: payload.groupTitle,
+      groupBodyTemplate: payload.groupBodyTemplate,
+      mentionProfiles,
+    });
+    await sendTelegramMessage(group.telegram_group_chat_id, html, actionUrl, fallbackHtml);
   }
 }
 
 export async function sendTelegramTestMessage(chatId: string, text: string): Promise<boolean> {
   return sendTelegramMessage(chatId, text);
+}
+
+export interface TelegramDiagnostics {
+  tokenConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  envBotUsername: string | null;
+  appUrl: string;
+  isPublicHttpsUrl: boolean;
+  botInfo: { id: number; username: string; first_name: string } | null;
+  botError: string | null;
+  webhookUrl: string | null;
+  webhookPendingCount: number;
+  webhookLastError: string | null;
+}
+
+export async function getTelegramBotDiagnostics(): Promise<TelegramDiagnostics> {
+  const tokenConfigured = Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim());
+  const webhookSecretConfigured = Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim());
+  const envBotUsername = getNormalizedBotUsername();
+  const appUrl = getAppBaseUrl();
+  const isPublicHttpsUrl = isValidTelegramButtonUrl(appUrl);
+
+  if (!tokenConfigured) {
+    return {
+      tokenConfigured: false,
+      webhookSecretConfigured,
+      envBotUsername,
+      appUrl,
+      isPublicHttpsUrl,
+      botInfo: null,
+      botError: "TELEGRAM_BOT_TOKEN is not set in environment variables.",
+      webhookUrl: null,
+      webhookPendingCount: 0,
+      webhookLastError: null,
+    };
+  }
+
+  const [meRes, whRes] = await Promise.all([
+    callTelegramApi<{ id: number; username: string; first_name: string }>("getMe"),
+    callTelegramApi<{
+      url?: string;
+      pending_update_count?: number;
+      last_error_message?: string;
+    }>("getWebhookInfo"),
+  ]);
+
+  return {
+    tokenConfigured: true,
+    webhookSecretConfigured,
+    envBotUsername,
+    appUrl,
+    isPublicHttpsUrl,
+    botInfo: meRes.ok ? (meRes.result ?? null) : null,
+    botError: meRes.ok ? null : (meRes.error ?? "Failed to verify bot token"),
+    webhookUrl: whRes.ok ? whRes.result?.url || null : null,
+    webhookPendingCount: whRes.ok ? whRes.result?.pending_update_count ?? 0 : 0,
+    webhookLastError: whRes.ok ? whRes.result?.last_error_message || null : whRes.error ?? null,
+  };
+}
+
+export interface DetectedTelegramChat {
+  chatId: string;
+  chatType: string;
+  title: string;
+  username: string | null;
+  text: string;
+  date: number;
+}
+
+interface TelegramGetUpdateItem {
+  update_id: number;
+  message?: {
+    chat?: { id: number | string; type?: string; title?: string; first_name?: string; username?: string };
+    text?: string;
+    date?: number;
+    from?: { first_name?: string; username?: string };
+  };
+  my_chat_member?: {
+    chat?: { id: number | string; type?: string; title?: string; first_name?: string; username?: string };
+    date?: number;
+  };
+}
+
+export async function fetchTelegramRecentChats(): Promise<{
+  ok: boolean;
+  webhookActive: boolean;
+  chats: DetectedTelegramChat[];
+  error?: string;
+}> {
+  const res = await callTelegramApi<TelegramGetUpdateItem[]>("getUpdates", {
+    limit: 30,
+    timeout: 0,
+    allowed_updates: ["message", "my_chat_member"],
+  });
+
+  if (!res.ok) {
+    const isWebhookConflict =
+      res.errorCode === 409 || (res.error ?? "").toLowerCase().includes("webhook");
+    return {
+      ok: false,
+      webhookActive: isWebhookConflict,
+      chats: [],
+      error: res.error,
+    };
+  }
+
+  const items = res.result ?? [];
+  const chats: DetectedTelegramChat[] = [];
+  for (const item of items) {
+    const msg = item.message;
+    const memberChat = item.my_chat_member?.chat;
+    const chat = msg?.chat ?? memberChat;
+    if (!chat?.id) continue;
+
+    const chatId = String(chat.id);
+    const label =
+      chat.title ||
+      [chat.first_name, msg?.from?.first_name].find(Boolean) ||
+      (chat.username ? `@${chat.username}` : `Chat ${chatId}`);
+
+    chats.push({
+      chatId,
+      chatType: chat.type ?? "private",
+      title: label,
+      username: chat.username ?? msg?.from?.username ?? null,
+      text: (msg?.text ?? "").trim(),
+      date: msg?.date ?? item.my_chat_member?.date ?? 0,
+    });
+  }
+
+  return { ok: true, webhookActive: false, chats: chats.reverse() };
+}
+
+export async function registerTelegramWebhook(
+  baseUrl?: string
+): Promise<{ ok: boolean; webhookUrl?: string; error?: string }> {
+  const targetBase = (baseUrl || getAppBaseUrl()).trim().replace(/\/+$/, "");
+  if (!isValidTelegramButtonUrl(targetBase)) {
+    return {
+      ok: false,
+      error:
+        "Telegram webhooks require a public HTTPS URL (not localhost). Deploy to Vercel first, or test locally using the 'Verify / Sync from Bot' button.",
+    };
+  }
+
+  const webhookUrl = `${targetBase}/api/telegram/webhook`;
+  const payload: Record<string, unknown> = {
+    url: webhookUrl,
+    allowed_updates: ["message", "my_chat_member"],
+  };
+
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  if (secret) {
+    payload.secret_token = secret;
+  }
+
+  const res = await callTelegramApi("setWebhook", payload);
+  return res.ok ? { ok: true, webhookUrl } : { ok: false, error: res.error };
 }

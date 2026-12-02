@@ -3,6 +3,7 @@
 import crypto from "crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { getNormalizedBotUsername } from "@/lib/notifications/dispatch";
 import { createClient } from "@/lib/supabase/server";
 import type { NotificationPrefs } from "@/types/database";
 
@@ -77,6 +78,6 @@ export async function createTelegramLinkCodeAction(): Promise<{ code: string; bo
 
   return {
     code,
-    botUsername: process.env.TELEGRAM_BOT_USERNAME || null,
+    botUsername: getNormalizedBotUsername(),
   };
 }

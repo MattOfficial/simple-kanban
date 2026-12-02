@@ -115,12 +115,14 @@ export function BoardWorkspace({
     }
   }
 
-  useEffect(() => {
+  const [prevInitialData, setPrevInitialData] = useState(initialData);
+  if (initialData !== prevInitialData) {
+    setPrevInitialData(initialData);
     setData(initialData);
     if (!newCardColId && initialData.columns[0]) {
       setNewCardColId(initialData.columns[0].id);
     }
-  }, [initialData, newCardColId]);
+  }
 
   const refreshBoard = useCallback(() => {
     router.refresh();
