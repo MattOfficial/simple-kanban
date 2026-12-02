@@ -349,21 +349,27 @@ export async function deleteSwimlaneAction(groupId: string, _boardId: string, sw
 export async function createLabelAction(groupId: string, name: string, color: string) {
   const { supabase } = await requireUserActor();
   const label = await workspaceService.createLabel(supabase, groupId, name, color);
-  revalidatePath("/settings");
+  revalidatePath("/", "layout");
   return label;
+}
+
+export async function deleteLabelAction(groupId: string, labelId: string) {
+  const { supabase } = await requireUserActor();
+  await workspaceService.deleteLabel(supabase, groupId, labelId);
+  revalidatePath("/", "layout");
 }
 
 export async function createCategoryAction(groupId: string, name: string, color: string) {
   const { supabase } = await requireUserActor();
   const category = await workspaceService.createCategory(supabase, groupId, name, color);
-  revalidatePath("/settings");
+  revalidatePath("/", "layout");
   return category;
 }
 
 export async function deleteCategoryAction(groupId: string, categoryId: string) {
   const { supabase } = await requireUserActor();
   await workspaceService.deleteCategory(supabase, groupId, categoryId);
-  revalidatePath("/settings");
+  revalidatePath("/", "layout");
 }
 
 export async function createTemplateAction(

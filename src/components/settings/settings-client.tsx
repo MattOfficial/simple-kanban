@@ -33,6 +33,7 @@ import {
   createLabelAction,
   createTemplateAction,
   deleteCategoryAction,
+  deleteLabelAction,
   deleteTemplateAction,
   getTelegramDiagnosticsAction,
   registerTelegramWebhookAction,
@@ -42,6 +43,7 @@ import {
   updateGroupTelegramAction,
   updateMemberTelegramUsernameAction,
 } from "@/app/actions/board-actions";
+import { SignOutButton } from "@/components/auth/sign-out-button";
 import { AppShell } from "@/components/navigation/app-shell";
 import { useToast } from "@/components/ui/toast";
 import type { DetectedTelegramChat, TelegramDiagnostics } from "@/lib/notifications/dispatch";
@@ -217,6 +219,38 @@ export function SettingsClient({
   const [catColor, setCatColor] = useState("#10b981");
   const [labelName, setLabelName] = useState("");
   const [labelColor, setLabelColor] = useState("#6366f1");
+  const [deletingTagKey, setDeletingTagKey] = useState<string | null>(null);
+  const [removedTagKeys, setRemovedTagKeys] = useState<string[]>([]);
+
+  const visibleCategories = categories.filter(
+    (cat) => !removedTagKeys.includes(`category:${cat.id}`)
+  );
+  const visibleLabels = labels.filter(
+    (lb) => !removedTagKeys.includes(`label:${lb.id}`)
+  );
+
+  async function handleDeleteTaxonomy(kind: "category" | "label", id: string, name: string) {
+    const key = `${kind}:${id}`;
+    if (deletingTagKey) return;
+    setDeletingTagKey(key);
+    try {
+      if (kind === "category") {
+        await deleteCategoryAction(activeGroup.id, id);
+      } else {
+        await deleteLabelAction(activeGroup.id, id);
+      }
+      setRemovedTagKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+      router.refresh();
+      showToast(`Deleted ${kind} "${name}"`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : `Failed to delete ${kind}`,
+        "error"
+      );
+    } finally {
+      setDeletingTagKey(null);
+    }
+  }
   const [tplBoardId, setTplBoardId] = useState(boards[0]?.id ?? "");
   const [tplName, setTplName] = useState("");
   const [tplDesc, setTplDesc] = useState("");
@@ -267,11 +301,19 @@ export function SettingsClient({
       notifications={notifications}
     >
       <div className="max-w-5xl mx-auto p-3 sm:p-6 space-y-6">
-        <div>
-          <h1 className="text-lg font-semibold">Workspace, AI Agents &amp; Notifications</h1>
-          <p className="text-xs text-[var(--muted)]">
-            Manage {activeGroup.name}, connect AI agents (GPT 6.2) via MCP, and configure Telegram/Gmail notifications.
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-semibold">Workspace, AI Agents &amp; Notifications</h1>
+            <p className="text-xs text-[var(--muted)]">
+              Manage {activeGroup.name}, connect AI agents (GPT 6.2) via MCP, and configure Telegram/Gmail notifications.
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span className="hidden sm:inline text-xs text-[var(--muted)]">
+              Signed in as <strong className="text-[var(--fg)]">{profile.email}</strong>
+            </span>
+            <SignOutButton showLabelOnMobile />
+          </div>
         </div>
 
         {/* 1. AI Agents & MCP Connection */}
@@ -1149,15 +1191,15 @@ export function SettingsClient({
             {/* Categories */}
             <div className="space-y-2">
               <div className="text-xs font-semibold text-[var(--muted)]">
-                Categories ({categories.length})
+                Categories ({visibleCategories.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {categories.length === 0 && (
+                {visibleCategories.length === 0 && (
                   <span className="text-[11px] text-[var(--muted)]">
-                    No categories yet (e.g., Sponsorship, Tutorial,Vlog, Ad Read).
+                    No categories yet (e.g., Sponsorship, Tutorial, Vlog, Ad Read).
                   </span>
                 )}
-                {categories.map((cat) => (
+                {visibleCategories.map((cat) => (
                   <span
                     key={cat.id}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
@@ -1174,22 +1216,17 @@ export function SettingsClient({
                     {cat.name}
                     <button
                       type="button"
-                      title="Delete category"
-                      onClick={async () => {
-                        try {
-                          await deleteCategoryAction(activeGroup.id, cat.id);
-                          router.refresh();
-                          showToast(`Deleted category "${cat.name}"`);
-                        } catch (err) {
-                          showToast(
-                            err instanceof Error ? err.message : "Failed to delete category",
-                            "error"
-                          );
-                        }
-                      }}
-                      className="opacity-70 hover:opacity-100"
+                      disabled={deletingTagKey === `category:${cat.id}`}
+                      title={`Delete category "${cat.name}"`}
+                      aria-label={`Delete category ${cat.name}`}
+                      onClick={() => void handleDeleteTaxonomy("category", cat.id, cat.name)}
+                      className="opacity-70 hover:opacity-100 disabled:opacity-40"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      {deletingTagKey === `category:${cat.id}` ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
                     </button>
                   </span>
                 ))}
@@ -1240,13 +1277,18 @@ export function SettingsClient({
             <div className="space-y-2 pt-3 border-t border-[var(--border)]">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
                 <Tag className="h-3.5 w-3.5" />
-                Labels ({labels.length})
+                Labels ({visibleLabels.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {labels.map((lb) => (
+                {visibleLabels.length === 0 && (
+                  <span className="text-[11px] text-[var(--muted)]">
+                    No labels yet (e.g., IG Reel, YT Short).
+                  </span>
+                )}
+                {visibleLabels.map((lb) => (
                   <span
                     key={lb.id}
-                    className="px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
                     style={{
                       backgroundColor: `${lb.color}22`,
                       color: lb.color,
@@ -1254,6 +1296,20 @@ export function SettingsClient({
                     }}
                   >
                     {lb.name}
+                    <button
+                      type="button"
+                      disabled={deletingTagKey === `label:${lb.id}`}
+                      title={`Delete label "${lb.name}"`}
+                      aria-label={`Delete label ${lb.name}`}
+                      onClick={() => void handleDeleteTaxonomy("label", lb.id, lb.name)}
+                      className="opacity-70 hover:opacity-100 disabled:opacity-40"
+                    >
+                      {deletingTagKey === `label:${lb.id}` ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                    </button>
                   </span>
                 ))}
               </div>

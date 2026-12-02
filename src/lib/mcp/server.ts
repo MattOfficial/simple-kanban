@@ -256,6 +256,25 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
   );
 
   server.registerTool(
+    "delete_label",
+    {
+      description: "Delete a group-level label/tag by ID.",
+      inputSchema: {
+        label_id: z.string().uuid(),
+      },
+    },
+    async ({ label_id }) => {
+      try {
+        requireAdmin();
+        await workspaceService.deleteLabel(db, auth.groupId, label_id);
+        return jsonResult({ deleted: true, label_id });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : "Failed to delete label");
+      }
+    }
+  );
+
+  server.registerTool(
     "create_category",
     {
       description:
@@ -272,6 +291,25 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         return jsonResult(category);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : "Failed to create category");
+      }
+    }
+  );
+
+  server.registerTool(
+    "delete_category",
+    {
+      description: "Delete a group-level category by ID.",
+      inputSchema: {
+        category_id: z.string().uuid(),
+      },
+    },
+    async ({ category_id }) => {
+      try {
+        requireAdmin();
+        await workspaceService.deleteCategory(db, auth.groupId, category_id);
+        return jsonResult({ deleted: true, category_id });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : "Failed to delete category");
       }
     }
   );

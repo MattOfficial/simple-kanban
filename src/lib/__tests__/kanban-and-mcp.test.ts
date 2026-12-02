@@ -27,6 +27,8 @@ import {
   createColumn,
   createLabel,
   createSwimlane,
+  deleteCategory,
+  deleteLabel,
   updateColumn,
 } from "@/lib/services/workspace-service";
 import { detectLinkProvider, formatBytes, normalizeTelegramUsername, slugify } from "@/lib/utils";
@@ -753,5 +755,71 @@ describe("Self-Documenting Remote MCP Server", () => {
       process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it("deletes labels and categories, scrubs template defaults, and enforces MCP admin role", async () => {
+    const { client, tables, groupId, boardId } = createMockSupabase();
+    const labelA = await createLabel(client, groupId, "IG Reel", "#6366f1");
+    const labelB = await createLabel(client, groupId, "YT Short", "#ef4444");
+    const catA = await createCategory(client, groupId, "Sponsorship", "#10b981");
+
+    const tpl = await createCardTemplate(client, groupId, {
+      boardId,
+      name: "Promo Blueprint",
+      defaultLabelIds: [labelA.id, labelB.id],
+      defaultCategoryIds: [catA.id],
+    });
+
+    await deleteLabel(client, groupId, labelA.id);
+    expect(tables.labels.map((l) => l.id)).toEqual([labelB.id]);
+
+    const refreshedTpl = tables.card_templates.find((t) => t.id === tpl.id);
+    expect(refreshedTpl?.default_label_ids).toEqual([labelB.id]);
+
+    await expect(deleteLabel(client, groupId, labelA.id)).rejects.toThrow("not found");
+    await expect(
+      deleteLabel(client, "99999999-9999-4999-8999-999999999999", labelB.id)
+    ).rejects.toThrow("not found");
+
+    const readAuth: AuthenticatedAgent = {
+      groupId,
+      role: "read",
+      agent: {
+        id: "55555555-5555-4555-8555-555555555555",
+        group_id: groupId,
+        name: "Viewer Bot",
+        token_prefix: "sk_kb_read00",
+        role: "read",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    };
+    const deniedRes = await callMcpJsonRpc(client, readAuth, {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: { name: "delete_label", arguments: { label_id: labelB.id } },
+    });
+    expect((deniedRes.body.result as { isError?: boolean }).isError).toBe(true);
+    expect(tables.labels).toHaveLength(1);
+
+    const adminAuth: AuthenticatedAgent = {
+      ...readAuth,
+      role: "admin",
+      agent: { ...readAuth.agent, role: "admin" },
+    };
+    await callMcpJsonRpc(client, adminAuth, {
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: { name: "delete_label", arguments: { label_id: labelB.id } },
+    });
+    expect(tables.labels).toHaveLength(0);
+
+    await deleteCategory(client, groupId, catA.id);
+    expect(tables.categories).toHaveLength(0);
+    expect(refreshedTpl?.default_category_ids).toEqual([]);
   });
 });

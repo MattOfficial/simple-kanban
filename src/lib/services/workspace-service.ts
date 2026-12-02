@@ -967,13 +967,54 @@ export async function createCategory(
   return data as Category;
 }
 
-export async function deleteCategory(db: SupabaseClient, groupId: string, categoryId: string) {
-  const { error } = await db
-    .from("categories")
-    .delete()
-    .eq("id", categoryId)
-    .eq("group_id", groupId);
+async function deleteGroupTaxonomyItem(
+  db: SupabaseClient,
+  table: "labels" | "categories",
+  templateField: "default_label_ids" | "default_category_ids",
+  groupId: string,
+  itemId: string
+) {
+  const kindLabel = table === "labels" ? "Label" : "Category";
+  const { data: existing } = await db
+    .from(table)
+    .select("id")
+    .eq("id", itemId)
+    .eq("group_id", groupId)
+    .maybeSingle();
+
+  if (!existing) throw new Error(`${kindLabel} not found in this group.`);
+
+  const { error } = await db.from(table).delete().eq("id", itemId).eq("group_id", groupId);
   if (error) throw new Error(error.message);
+
+  // Clean deleted IDs out of any board card templates so template instantiation stays valid.
+  const { data: boardRows } = await db.from("boards").select("id").eq("group_id", groupId);
+  const boardIds = (boardRows ?? []).map((b) => String(b.id));
+  if (boardIds.length === 0) return;
+
+  const { data: templates } = await db
+    .from("card_templates")
+    .select(`id, ${templateField}`)
+    .in("board_id", boardIds);
+
+  for (const tpl of templates ?? []) {
+    const row = tpl as Record<string, unknown>;
+    const currentIds = Array.isArray(row[templateField]) ? (row[templateField] as string[]) : [];
+    if (currentIds.includes(itemId)) {
+      await db
+        .from("card_templates")
+        .update({ [templateField]: currentIds.filter((id) => id !== itemId) })
+        .eq("id", String(row.id));
+    }
+  }
+}
+
+export async function deleteLabel(db: SupabaseClient, groupId: string, labelId: string) {
+  await deleteGroupTaxonomyItem(db, "labels", "default_label_ids", groupId, labelId);
+}
+
+export async function deleteCategory(db: SupabaseClient, groupId: string, categoryId: string) {
+  await deleteGroupTaxonomyItem(db, "categories", "default_category_ids", groupId, categoryId);
 }
 
 export async function createCardTemplate(

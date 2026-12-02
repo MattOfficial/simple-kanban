@@ -11,14 +11,12 @@ import {
   FolderKanban,
   Kanban,
   Loader2,
-  LogOut,
   Pencil,
   Plus,
   Settings,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { signOutAction } from "@/app/actions/auth-actions";
 import {
   createBoardAction,
   createGroupAction,
@@ -27,6 +25,7 @@ import {
   markNotificationReadAction,
   renameBoardAction,
 } from "@/app/actions/board-actions";
+import { SignOutButton } from "@/components/auth/sign-out-button";
 import { useToast } from "@/components/ui/toast";
 import { getInitials } from "@/lib/utils";
 import type { Board, Group, NotificationItem, Profile } from "@/types/database";
@@ -193,7 +192,7 @@ export function AppShell({
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[var(--bg)] text-[var(--fg)]">
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-64 md:shrink-0 md:flex-col border-r border-[var(--border)] bg-[var(--surface)]">
+      <aside className="hidden md:flex md:sticky md:top-0 md:h-screen md:w-64 md:shrink-0 md:flex-col border-r border-[var(--border)] bg-[var(--surface)]">
         <div className="p-4 border-b border-[var(--border)] flex items-center gap-2.5">
           <div className="h-8 w-8 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shrink-0">
             <Kanban className="h-4 w-4" />
@@ -397,15 +396,10 @@ export function AppShell({
               <div className="text-[11px] text-[var(--muted)] truncate">{profile.email}</div>
             </div>
           </div>
-          <form action={signOutAction}>
-            <button
-              type="submit"
-              title="Sign Out"
-              className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)]"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          </form>
+          <SignOutButton
+            iconOnly
+            className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+          />
         </div>
       </aside>
 
@@ -476,6 +470,8 @@ export function AppShell({
                 </span>
               )}
             </button>
+
+            <SignOutButton />
 
             {notifOpen && (
               <div className="absolute right-0 top-12 w-80 max-w-[90vw] rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl p-3 space-y-2 z-40">

@@ -2,6 +2,7 @@
 
 import crypto from "crypto";
 import { revalidatePath } from "next/cache";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { getNormalizedBotUsername } from "@/lib/notifications/dispatch";
 import { createClient } from "@/lib/supabase/server";
@@ -30,7 +31,16 @@ export async function loginWithEmail(formData: FormData): Promise<{ error?: stri
 
 export async function signOutAction() {
   const supabase = await createClient();
-  await supabase.auth.signOut();
+  try {
+    await supabase.auth.signOut({ scope: "local" });
+  } finally {
+    const cookieStore = await cookies();
+    for (const cookie of cookieStore.getAll()) {
+      if (cookie.name.startsWith("sb-") && cookie.name.includes("auth-token")) {
+        cookieStore.delete(cookie.name);
+      }
+    }
+  }
   redirect("/login");
 }
 
