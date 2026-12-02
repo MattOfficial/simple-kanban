@@ -33,6 +33,7 @@ export async function requireAuthenticatedContext(): Promise<{
     display_name: user.email?.split("@")[0] ?? "User",
     avatar_url: null,
     telegram_chat_id: null,
+    telegram_username: null,
     telegram_link_code: null,
     notification_prefs: {
       in_app: true,

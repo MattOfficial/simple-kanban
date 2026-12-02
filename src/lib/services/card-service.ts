@@ -958,7 +958,14 @@ export async function addCardComment(
 
   const lowerBody = body.toLowerCase();
   const mentionedIds = directory.members
-    .filter((m) => m.profile && lowerBody.includes(`@${m.profile.display_name.toLowerCase()}`))
+    .filter((m) => {
+      if (!m.profile) return false;
+      const byDisplay = lowerBody.includes(`@${m.profile.display_name.toLowerCase()}`);
+      const byTgHandle = m.profile.telegram_username
+        ? lowerBody.includes(`@${m.profile.telegram_username.toLowerCase()}`)
+        : false;
+      return byDisplay || byTgHandle;
+    })
     .map((m) => m.user_id);
 
   const targetIds = [

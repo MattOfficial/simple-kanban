@@ -66,3 +66,11 @@ export function formatScheduledBadge(iso: string | null, hasSpecificTime: boolea
   const timePart = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   return `${datePart} · ${timePart}`;
 }
+
+export function normalizeTelegramUsername(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^@+/, "");
+  if (!cleaned) return null;
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(cleaned)) return null;
+  return cleaned;
+}

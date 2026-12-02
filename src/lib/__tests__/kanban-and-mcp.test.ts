@@ -29,7 +29,7 @@ import {
   createSwimlane,
   updateColumn,
 } from "@/lib/services/workspace-service";
-import { detectLinkProvider, formatBytes, slugify } from "@/lib/utils";
+import { detectLinkProvider, formatBytes, normalizeTelegramUsername, slugify } from "@/lib/utils";
 import {
   copyFieldInputSchema,
   createCardSchema,
@@ -57,6 +57,7 @@ function createMockSupabase() {
         display_name: "Studio Owner",
         avatar_url: null,
         telegram_chat_id: "204310381",
+        telegram_username: "matt110110",
         telegram_link_code: null,
         notification_prefs: {
           in_app: true,
@@ -73,6 +74,7 @@ function createMockSupabase() {
         display_name: "Priyanshi",
         avatar_url: null,
         telegram_chat_id: "987654321",
+        telegram_username: "priyanshi_ig",
         telegram_link_code: null,
         notification_prefs: {
           in_app: true,
@@ -97,6 +99,7 @@ function createMockSupabase() {
           display_name: "Studio Owner",
           avatar_url: null,
           telegram_chat_id: null,
+          telegram_username: null,
           telegram_link_code: null,
           notification_prefs: {
             in_app: true,
@@ -696,22 +699,27 @@ describe("Self-Documenting Remote MCP Server", () => {
       expect(sentPayloads[0].chat_id).toBe("-100123456789");
       expect(sentPayloads[0].reply_markup).toBeUndefined();
 
-      // Explicit group @mentions vs unlinked bold fallback
+      expect(normalizeTelegramUsername("  @priyanshi_ig ")).toBe("priyanshi_ig");
+      expect(normalizeTelegramUsername("   ")).toBeNull();
+
+      // Explicit group @mentions: prefers telegram_username, falls back to tg://user?id= then bold display name
       const formatted = buildGroupTelegramMessages({
         title: "Assigned: Demo <1>",
         body: "fallback",
         groupBodyTemplate: 'Matt assigned {{mentions}} to "Demo <1>".',
         mentionProfiles: [
-          { display_name: "Priyanshi", telegram_chat_id: "987654321" },
-          { display_name: "Editor", telegram_chat_id: null },
+          { display_name: "Priyanshi", telegram_chat_id: "987654321", telegram_username: "@priyanshi_ig" },
+          { display_name: "Camera", telegram_chat_id: "555444333", telegram_username: null },
+          { display_name: "Editor", telegram_chat_id: null, telegram_username: null },
         ],
       });
-      expect(formatted.html).toContain('<a href="tg://user?id=987654321">@Priyanshi</a>');
+      expect(formatted.html).toContain("@priyanshi_ig");
+      expect(formatted.html).toContain('<a href="tg://user?id=555444333">@Camera</a>');
       expect(formatted.html).toContain("<b>@Editor</b>");
       expect(formatted.html).toContain("&lt;1&gt;");
       expect(formatted.fallbackHtml).not.toContain("tg://user?id=");
 
-      // End-to-end card assignment: personal DM uses "you", group spells out & @mentions assignee
+      // End-to-end card assignment: personal DM uses "you", group @mentions stored telegram_username
       sentPayloads.length = 0;
       const col = await createColumn(client, groupId, {
         kind: "user",
@@ -738,9 +746,7 @@ describe("Self-Documenting Remote MCP Server", () => {
       const dmPayload = sentPayloads.find((p) => p.chat_id === "987654321");
       const groupPayload = sentPayloads.find((p) => p.chat_id === "-100123456789");
       expect(dmPayload?.text).toContain('Matt assigned you to "BrandX Reel".');
-      expect(groupPayload?.text).toContain(
-        'Matt assigned <a href="tg://user?id=987654321">@Priyanshi</a> to "BrandX Reel".'
-      );
+      expect(groupPayload?.text).toContain('Matt assigned @priyanshi_ig to "BrandX Reel".');
     } finally {
       process.env.TELEGRAM_BOT_TOKEN = prevToken;
       process.env.TELEGRAM_BOT_USERNAME = prevUsername;

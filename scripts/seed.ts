@@ -64,24 +64,37 @@ async function main() {
   const ownerEmail = process.env.SEED_OWNER_EMAIL || "owner@example.com";
   const ownerPassword = process.env.SEED_OWNER_PASSWORD || "ChangeMe123!";
   const ownerName = process.env.SEED_OWNER_NAME || "Studio Owner";
+  const ownerTgUsername =
+    process.env.SEED_OWNER_TELEGRAM_USERNAME?.trim().replace(/^@+/, "") || null;
 
   const managerEmail = process.env.SEED_MANAGER_EMAIL || "manager@example.com";
   const managerPassword = process.env.SEED_MANAGER_PASSWORD || "ChangeMe123!";
   const managerName = process.env.SEED_MANAGER_NAME || "Insta Manager";
+  const managerTgUsername =
+    process.env.SEED_MANAGER_TELEGRAM_USERNAME?.trim().replace(/^@+/, "") || null;
 
   const groupName = process.env.SEED_GROUP_NAME || "YouTube & Instagram Studio";
   const boardName = process.env.SEED_BOARD_NAME || "Content Pipeline";
 
-  async function ensureUser(email: string, password: string, displayName: string): Promise<string> {
+  async function ensureUser(
+    email: string,
+    password: string,
+    displayName: string,
+    telegramUsername: string | null
+  ): Promise<string> {
     const { data: listData, error: listError } = await admin.auth.admin.listUsers({ perPage: 200 });
     if (listError) {
       throw new Error(`Failed listing users: ${listError.message}`);
     }
     const existing = listData?.users.find((u) => u.email?.toLowerCase() === email.toLowerCase());
     if (existing) {
-      await admin
-        .from("profiles")
-        .upsert({ id: existing.id, email, display_name: displayName }, { onConflict: "id" });
+      const upsertPayload: Record<string, unknown> = {
+        id: existing.id,
+        email,
+        display_name: displayName,
+      };
+      if (telegramUsername) upsertPayload.telegram_username = telegramUsername;
+      await admin.from("profiles").upsert(upsertPayload, { onConflict: "id" });
       console.log(`Found existing user: ${email}`);
       return existing.id;
     }
@@ -90,24 +103,33 @@ async function main() {
       email,
       password,
       email_confirm: true,
-      user_metadata: { display_name: displayName },
+      user_metadata: {
+        display_name: displayName,
+        ...(telegramUsername ? { telegram_username: telegramUsername } : {}),
+      },
     });
 
     if (error || !data.user) {
       throw new Error(`Failed creating user ${email}: ${error?.message}`);
     }
 
-    // Ensure profile exists with exact display_name
-    await admin
-      .from("profiles")
-      .upsert({ id: data.user.id, email, display_name: displayName }, { onConflict: "id" });
+    // Ensure profile exists with exact display_name and optional telegram_username
+    await admin.from("profiles").upsert(
+      {
+        id: data.user.id,
+        email,
+        display_name: displayName,
+        ...(telegramUsername ? { telegram_username: telegramUsername } : {}),
+      },
+      { onConflict: "id" }
+    );
 
     console.log(`Created user: ${email} (${displayName})`);
     return data.user.id;
   }
 
-  const ownerId = await ensureUser(ownerEmail, ownerPassword, ownerName);
-  const managerId = await ensureUser(managerEmail, managerPassword, managerName);
+  const ownerId = await ensureUser(ownerEmail, ownerPassword, ownerName, ownerTgUsername);
+  const managerId = await ensureUser(managerEmail, managerPassword, managerName, managerTgUsername);
 
   // Create initial group if not already created
   const { data: existingGroups } = await admin

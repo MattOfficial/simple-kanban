@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { escapeHtml, sendTelegramTestMessage } from "@/lib/notifications/dispatch";
+import { normalizeTelegramUsername } from "@/lib/utils";
 
 interface TelegramUpdate {
   message?: {
@@ -45,9 +46,16 @@ export async function POST(request: NextRequest) {
         .maybeSingle();
 
       if (profile) {
+        const tgUsername = normalizeTelegramUsername(update.message?.from?.username);
+        const updatePayload: Record<string, unknown> = {
+          telegram_chat_id: chatId,
+          telegram_link_code: null,
+        };
+        if (tgUsername) updatePayload.telegram_username = tgUsername;
+
         await admin
           .from("profiles")
-          .update({ telegram_chat_id: chatId, telegram_link_code: null })
+          .update(updatePayload)
           .eq("id", profile.id);
 
         await sendTelegramTestMessage(

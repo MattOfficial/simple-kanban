@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
@@ -29,6 +29,7 @@ import {
   addMemberAction,
   createAgentTokenAction,
   createCategoryAction,
+  createGroupUserAction,
   createLabelAction,
   createTemplateAction,
   deleteCategoryAction,
@@ -39,6 +40,7 @@ import {
   syncTelegramFromBotAction,
   testTelegramAction,
   updateGroupTelegramAction,
+  updateMemberTelegramUsernameAction,
 } from "@/app/actions/board-actions";
 import { AppShell } from "@/components/navigation/app-shell";
 import { useToast } from "@/components/ui/toast";
@@ -94,6 +96,7 @@ export function SettingsClient({
   // Profile & Notification state
   const [displayName, setDisplayName] = useState(profile.display_name);
   const [telegramChatId, setTelegramChatId] = useState(profile.telegram_chat_id ?? "");
+  const [telegramUsername, setTelegramUsername] = useState(profile.telegram_username ?? "");
   const [prefs, setPrefs] = useState<NotificationPrefs>(profile.notification_prefs);
   const [telegramLink, setTelegramLink] = useState<{ code: string; botUsername: string | null } | null>(
     null
@@ -108,9 +111,21 @@ export function SettingsClient({
   const [testingGroup, setTestingGroup] = useState(false);
 
   // Group Member & Group Telegram
+  const [memberMode, setMemberMode] = useState<"create" | "existing">("create");
   const [inviteEmail, setInviteEmail] = useState("");
+  const [invitePassword, setInvitePassword] = useState("");
+  const [inviteDisplayName, setInviteDisplayName] = useState("");
+  const [inviteTgUsername, setInviteTgUsername] = useState("");
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
+  const [memberSubmitting, setMemberSubmitting] = useState(false);
+  const [memberHandleDrafts, setMemberHandleDrafts] = useState<Record<string, string>>({});
+  const [savingMemberHandleId, setSavingMemberHandleId] = useState<string | null>(null);
   const [groupTgChatId, setGroupTgChatId] = useState(activeGroup.telegram_group_chat_id ?? "");
+
+  const isGroupAdmin = useMemo(() => {
+    const me = members.find((m) => m.user_id === profile.id);
+    return me?.role === "owner" || me?.role === "admin";
+  }, [members, profile.id]);
 
   async function handleCheckBotStatus() {
     setLoadingDiag(true);
@@ -130,6 +145,7 @@ export function SettingsClient({
       const res = await syncTelegramFromBotAction();
       if (res.linkedChatId) {
         setTelegramChatId(res.linkedChatId);
+        if (res.linkedUsername) setTelegramUsername(res.linkedUsername);
         setTelegramLink(null);
         router.refresh();
         showToast("Linked your personal Telegram Chat ID!");
@@ -441,14 +457,28 @@ export function SettingsClient({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
             <div className="space-y-3">
-              <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">Display Name</label>
-                <input
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-medium text-[var(--muted)] block mb-1">Display Name</label>
+                  <input
+                    type="text"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="font-medium text-[var(--muted)] block mb-1">
+                    Telegram Username (@handle)
+                  </label>
+                  <input
+                    type="text"
+                    value={telegramUsername}
+                    onChange={(e) => setTelegramUsername(e.target.value)}
+                    placeholder="e.g., matt110110"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                </div>
               </div>
               <div>
                 <label className="font-medium text-[var(--muted)] block mb-1">
@@ -586,6 +616,7 @@ export function SettingsClient({
                     await updateProfileAction({
                       displayName,
                       telegramChatId: telegramChatId.trim() || null,
+                      telegramUsername: telegramUsername.trim() || null,
                       notificationPrefs: prefs,
                     });
                     router.refresh();
@@ -725,7 +756,11 @@ export function SettingsClient({
                           type="button"
                           onClick={async () => {
                             setTelegramChatId(chat.chatId);
-                            await updateProfileAction({ telegramChatId: chat.chatId });
+                            if (chat.username) setTelegramUsername(chat.username);
+                            await updateProfileAction({
+                              telegramChatId: chat.chatId,
+                              ...(chat.username ? { telegramUsername: chat.username } : {}),
+                            });
                             router.refresh();
                             showToast(`Saved personal Chat ID (${chat.chatId})`);
                           }}
@@ -763,61 +798,270 @@ export function SettingsClient({
             <h2 className="text-sm font-semibold">Group Members &amp; Shared Chat</h2>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-            {members.map((m) => (
-              <div
-                key={m.user_id}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 flex items-center justify-between"
-              >
-                <div>
-                  <div className="font-semibold">{m.profile?.display_name}</div>
-                  <div className="text-[11px] text-[var(--muted)]">{m.profile?.email}</div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+            {members.map((m) => {
+              const savedHandle = m.profile?.telegram_username ?? "";
+              const draftHandle =
+                memberHandleDrafts[m.user_id] !== undefined
+                  ? memberHandleDrafts[m.user_id]
+                  : savedHandle;
+              return (
+                <div
+                  key={m.user_id}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                        <span>{m.profile?.display_name}</span>
+                        {savedHandle && (
+                          <span className="text-[11px] font-medium text-[var(--primary)]">
+                            @{savedHandle}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[var(--muted)] truncate">
+                        {m.profile?.email}
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase shrink-0">
+                      {m.role}
+                    </span>
+                  </div>
+
+                  {isGroupAdmin && (
+                    <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--border)]/60">
+                      <input
+                        type="text"
+                        value={draftHandle}
+                        onChange={(e) =>
+                          setMemberHandleDrafts((prev) => ({
+                            ...prev,
+                            [m.user_id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Telegram @username (for group pings)"
+                        className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingMemberHandleId === m.user_id}
+                        onClick={async () => {
+                          setSavingMemberHandleId(m.user_id);
+                          try {
+                            const updated = await updateMemberTelegramUsernameAction(
+                              activeGroup.id,
+                              m.user_id,
+                              draftHandle.trim() || null
+                            );
+                            setMemberHandleDrafts((prev) => ({
+                              ...prev,
+                              [m.user_id]: updated.telegram_username ?? "",
+                            }));
+                            router.refresh();
+                            showToast(
+                              updated.telegram_username
+                                ? `Saved @${updated.telegram_username} for ${m.profile?.display_name}`
+                                : `Cleared Telegram username for ${m.profile?.display_name}`
+                            );
+                          } catch (err) {
+                            showToast(
+                              err instanceof Error ? err.message : "Failed to save handle",
+                              "error"
+                            );
+                          } finally {
+                            setSavingMemberHandleId(null);
+                          }
+                        }}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                      >
+                        {savingMemberHandleId === m.user_id ? "Saving..." : "Save @"}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase">
-                  {m.role}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!inviteEmail.trim()) return;
-              try {
-                await addMemberAction(activeGroup.id, inviteEmail, inviteRole);
-                setInviteEmail("");
-                router.refresh();
-                showToast("Added member to group!");
-              } catch (err) {
-                showToast(err instanceof Error ? err.message : "Failed to add member", "error");
-              }
-            }}
-            className="flex flex-wrap gap-2 text-xs"
-          >
-            <input
-              type="email"
-              required
-              value={inviteEmail}
-              onChange={(e) => setInviteEmail(e.target.value)}
-              placeholder="Existing user email (added in Supabase Auth)"
-              className="flex-1 min-w-[200px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
-            />
-            <select
-              value={inviteRole}
-              onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
-              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
-            >
-              <option value="member">Member</option>
-              <option value="admin">Admin</option>
-            </select>
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-            >
-              Add to Group
-            </button>
-          </form>
+          {isGroupAdmin && (
+            <div className="space-y-3 pt-2 border-t border-[var(--border)] text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-[var(--muted)]">Add / Create Teammate</div>
+                <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setMemberMode("create")}
+                    className={`px-2.5 py-1 rounded-md font-medium ${
+                      memberMode === "create"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "text-[var(--muted)]"
+                    }`}
+                  >
+                    Create New User
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMemberMode("existing")}
+                    className={`px-2.5 py-1 rounded-md font-medium ${
+                      memberMode === "existing"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "text-[var(--muted)]"
+                    }`}
+                  >
+                    Add Existing User
+                  </button>
+                </div>
+              </div>
+
+              {memberMode === "create" ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (
+                      memberSubmitting ||
+                      !inviteEmail.trim() ||
+                      !inviteDisplayName.trim() ||
+                      !invitePassword
+                    ) {
+                      return;
+                    }
+                    setMemberSubmitting(true);
+                    try {
+                      const created = await createGroupUserAction(activeGroup.id, {
+                        email: inviteEmail,
+                        password: invitePassword,
+                        displayName: inviteDisplayName,
+                        telegramUsername: inviteTgUsername.trim() || null,
+                        role: inviteRole,
+                      });
+                      setInviteEmail("");
+                      setInvitePassword("");
+                      setInviteDisplayName("");
+                      setInviteTgUsername("");
+                      router.refresh();
+                      showToast(`Created user ${created.display_name} and added to group!`);
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to create user",
+                        "error"
+                      );
+                    } finally {
+                      setMemberSubmitting(false);
+                    }
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={inviteDisplayName}
+                    onChange={(e) => setInviteDisplayName(e.target.value)}
+                    placeholder="Display Name (e.g., Editor)"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <input
+                    type="email"
+                    required
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="Email address"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={invitePassword}
+                    onChange={(e) => setInvitePassword(e.target.value)}
+                    placeholder="Password (min 6 chars)"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <input
+                    type="text"
+                    value={inviteTgUsername}
+                    onChange={(e) => setInviteTgUsername(e.target.value)}
+                    placeholder="Telegram @username"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  >
+                    <option value="member">Member</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={memberSubmitting}
+                    className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
+                  >
+                    {memberSubmitting ? "Creating..." : "Create User"}
+                  </button>
+                </form>
+              ) : (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (memberSubmitting || !inviteEmail.trim()) return;
+                    setMemberSubmitting(true);
+                    try {
+                      await addMemberAction(
+                        activeGroup.id,
+                        inviteEmail,
+                        inviteRole,
+                        inviteTgUsername.trim() || null
+                      );
+                      setInviteEmail("");
+                      setInviteTgUsername("");
+                      router.refresh();
+                      showToast("Added member to group!");
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to add member",
+                        "error"
+                      );
+                    } finally {
+                      setMemberSubmitting(false);
+                    }
+                  }}
+                  className="flex flex-wrap gap-2"
+                >
+                  <input
+                    type="email"
+                    required
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="Existing user email (added in Supabase Auth)"
+                    className="flex-1 min-w-[200px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <input
+                    type="text"
+                    value={inviteTgUsername}
+                    onChange={(e) => setInviteTgUsername(e.target.value)}
+                    placeholder="Telegram @username (optional)"
+                    className="w-48 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  />
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  >
+                    <option value="member">Member</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={memberSubmitting}
+                    className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
+                  >
+                    {memberSubmitting ? "Adding..." : "Add to Group"}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
 
           <form
             onSubmit={async (e) => {

@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { getNormalizedBotUsername } from "@/lib/notifications/dispatch";
 import { createClient } from "@/lib/supabase/server";
+import { normalizeTelegramUsername } from "@/lib/utils";
 import type { NotificationPrefs } from "@/types/database";
 
 export async function loginWithEmail(formData: FormData): Promise<{ error?: string }> {
@@ -36,6 +37,7 @@ export async function signOutAction() {
 export async function updateProfileAction(input: {
   displayName?: string;
   telegramChatId?: string | null;
+  telegramUsername?: string | null;
   notificationPrefs?: NotificationPrefs;
 }) {
   const supabase = await createClient();
@@ -47,15 +49,21 @@ export async function updateProfileAction(input: {
   const payload: Record<string, unknown> = {};
   if (input.displayName !== undefined) payload.display_name = input.displayName.trim();
   if (input.telegramChatId !== undefined) payload.telegram_chat_id = input.telegramChatId || null;
+  if (input.telegramUsername !== undefined) {
+    payload.telegram_username = normalizeTelegramUsername(input.telegramUsername);
+  }
   if (input.notificationPrefs !== undefined) payload.notification_prefs = input.notificationPrefs;
 
   const { error } = await supabase.from("profiles").update(payload).eq("id", user.id);
   if (error) throw new Error(error.message);
 
-  if (input.displayName !== undefined) {
-    await supabase.auth.updateUser({
-      data: { display_name: input.displayName.trim() },
-    });
+  if (input.displayName !== undefined || input.telegramUsername !== undefined) {
+    const metadata: Record<string, unknown> = {};
+    if (input.displayName !== undefined) metadata.display_name = input.displayName.trim();
+    if (input.telegramUsername !== undefined) {
+      metadata.telegram_username = normalizeTelegramUsername(input.telegramUsername);
+    }
+    await supabase.auth.updateUser({ data: metadata });
   }
 
   revalidatePath("/", "layout");

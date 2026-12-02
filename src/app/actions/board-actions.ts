@@ -12,6 +12,7 @@ import {
   sendTelegramDetailed,
   type DetectedTelegramChat,
 } from "@/lib/notifications/dispatch";
+import { normalizeTelegramUsername } from "@/lib/utils";
 import type { ActorContext } from "@/lib/services/context";
 import * as workspaceService from "@/lib/services/workspace-service";
 import * as cardService from "@/lib/services/card-service";
@@ -44,17 +45,61 @@ export async function createGroupAction(name: string) {
   return result;
 }
 
-export async function addMemberAction(groupId: string, email: string, role: "admin" | "member") {
+export async function addMemberAction(
+  groupId: string,
+  email: string,
+  role: "admin" | "member",
+  telegramUsername?: string | null
+) {
   const { supabase, user } = await requireUserActor();
   const member = await workspaceService.addGroupMemberByEmail(
     supabase,
     user.id,
     groupId,
     email,
-    role
+    role,
+    telegramUsername
   );
   revalidatePath("/", "layout");
   return member;
+}
+
+export async function createGroupUserAction(
+  groupId: string,
+  input: {
+    email: string;
+    password: string;
+    displayName: string;
+    telegramUsername?: string | null;
+    role: "admin" | "member";
+  }
+) {
+  const { supabase, user } = await requireUserActor();
+  const profile = await workspaceService.createGroupUserAndAddMember(
+    supabase,
+    user.id,
+    groupId,
+    input
+  );
+  revalidatePath("/", "layout");
+  return profile;
+}
+
+export async function updateMemberTelegramUsernameAction(
+  groupId: string,
+  targetUserId: string,
+  telegramUsername: string | null
+) {
+  const { supabase, user } = await requireUserActor();
+  const updated = await workspaceService.updateGroupMemberTelegramUsername(
+    supabase,
+    user.id,
+    groupId,
+    targetUserId,
+    telegramUsername
+  );
+  revalidatePath("/", "layout");
+  return updated;
 }
 
 export async function updateGroupTelegramAction(groupId: string, chatId: string | null) {
@@ -89,6 +134,7 @@ export async function getTelegramDiagnosticsAction() {
 
 export async function syncTelegramFromBotAction(): Promise<{
   linkedChatId: string | null;
+  linkedUsername: string | null;
   webhookActive: boolean;
   chats: DetectedTelegramChat[];
   error?: string;
@@ -104,6 +150,7 @@ export async function syncTelegramFromBotAction(): Promise<{
   if (!updates.ok) {
     return {
       linkedChatId: null,
+      linkedUsername: null,
       webhookActive: updates.webhookActive,
       chats: [],
       error: updates.error,
@@ -111,16 +158,21 @@ export async function syncTelegramFromBotAction(): Promise<{
   }
 
   let linkedChatId: string | null = null;
+  let linkedUsername: string | null = null;
   const linkCode = profile?.telegram_link_code?.trim();
   if (linkCode) {
     const match = updates.chats.find(
       (c) => c.text === `/start ${linkCode}` || c.text.startsWith(`/start ${linkCode} `)
     );
     if (match) {
-      await supabase
-        .from("profiles")
-        .update({ telegram_chat_id: match.chatId, telegram_link_code: null })
-        .eq("id", user.id);
+      linkedUsername = normalizeTelegramUsername(match.username);
+      const updatePayload: Record<string, unknown> = {
+        telegram_chat_id: match.chatId,
+        telegram_link_code: null,
+      };
+      if (linkedUsername) updatePayload.telegram_username = linkedUsername;
+
+      await supabase.from("profiles").update(updatePayload).eq("id", user.id);
 
       linkedChatId = match.chatId;
       await sendTelegramDetailed(
@@ -143,6 +195,7 @@ export async function syncTelegramFromBotAction(): Promise<{
 
   return {
     linkedChatId,
+    linkedUsername,
     webhookActive: false,
     chats: uniqueChats,
   };

@@ -17,6 +17,7 @@ export interface Profile {
   display_name: string;
   avatar_url: string | null;
   telegram_chat_id: string | null;
+  telegram_username: string | null;
   telegram_link_code: string | null;
   notification_prefs: NotificationPrefs;
   created_at: string;

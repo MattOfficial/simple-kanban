@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { slugify } from "@/lib/utils";
+import { normalizeTelegramUsername, slugify } from "@/lib/utils";
 import {
   assertBoardInGroup,
   logActivity,
@@ -464,14 +464,11 @@ export async function createGroup(db: SupabaseClient, userId: string, name: stri
   return { group: group as Group, board: board as Board };
 }
 
-export async function addGroupMemberByEmail(
+async function assertGroupAdmin(
   callerDb: SupabaseClient,
   callerUserId: string,
-  groupId: string,
-  email: string,
-  role: "admin" | "member" = "member"
+  groupId: string
 ) {
-  // Verify caller is group owner/admin
   const { data: membership } = await callerDb
     .from("group_members")
     .select("role")
@@ -480,20 +477,39 @@ export async function addGroupMemberByEmail(
     .maybeSingle();
 
   if (!membership || !["owner", "admin"].includes(membership.role)) {
-    throw new Error("Only group owners or admins can add members");
+    throw new Error("Only group owners or admins can manage members");
   }
+}
+
+export async function addGroupMemberByEmail(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  email: string,
+  role: "admin" | "member" = "member",
+  telegramUsername?: string | null
+) {
+  await assertGroupAdmin(callerDb, callerUserId, groupId);
 
   const admin = createAdminClient();
   const { data: targetProfile } = await admin
     .from("profiles")
-    .select("id, email, display_name")
+    .select("id, email, display_name, telegram_username")
     .ilike("email", email.trim())
     .maybeSingle();
 
   if (!targetProfile) {
     throw new Error(
-      "No user found with that email. Add the user in Supabase Auth first (profile is auto-created)."
+      "No user found with that email. Use 'Create New User' or add the user in Supabase Auth first."
     );
+  }
+
+  const normalizedHandle = normalizeTelegramUsername(telegramUsername);
+  if (normalizedHandle) {
+    await admin
+      .from("profiles")
+      .update({ telegram_username: normalizedHandle })
+      .eq("id", targetProfile.id);
   }
 
   const { error } = await admin.from("group_members").upsert(
@@ -506,7 +522,123 @@ export async function addGroupMemberByEmail(
   );
 
   if (error) throw new Error(error.message);
-  return targetProfile;
+  return {
+    ...targetProfile,
+    telegram_username: normalizedHandle ?? targetProfile.telegram_username ?? null,
+  };
+}
+
+export async function createGroupUserAndAddMember(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  input: {
+    email: string;
+    password: string;
+    displayName: string;
+    telegramUsername?: string | null;
+    role?: "admin" | "member";
+  }
+) {
+  await assertGroupAdmin(callerDb, callerUserId, groupId);
+
+  const email = input.email.trim().toLowerCase();
+  const displayName = input.displayName.trim();
+  const password = input.password;
+  const tgUsername = normalizeTelegramUsername(input.telegramUsername);
+  const role = input.role ?? "member";
+
+  if (!email) throw new Error("Email is required.");
+  if (password.length < 6) throw new Error("Password must be at least 6 characters.");
+  if (!displayName) throw new Error("Display name is required.");
+
+  const admin = createAdminClient();
+  const { data: existingProfile } = await admin
+    .from("profiles")
+    .select("id")
+    .ilike("email", email)
+    .maybeSingle();
+
+  if (existingProfile) {
+    throw new Error(
+      "A user with that email already exists. Switch to 'Add Existing' to add them to this group."
+    );
+  }
+
+  const { data: created, error: createError } = await admin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: true,
+    user_metadata: {
+      display_name: displayName,
+      ...(tgUsername ? { telegram_username: tgUsername } : {}),
+    },
+  });
+
+  if (createError || !created.user) {
+    throw new Error(createError?.message || "Failed to create user");
+  }
+
+  const { data: profile, error: profileError } = await admin
+    .from("profiles")
+    .upsert(
+      {
+        id: created.user.id,
+        email,
+        display_name: displayName,
+        ...(tgUsername ? { telegram_username: tgUsername } : {}),
+      },
+      { onConflict: "id" }
+    )
+    .select("id, email, display_name, telegram_username")
+    .single();
+
+  if (profileError) throw new Error(profileError.message);
+
+  const { error: memberError } = await admin.from("group_members").upsert(
+    {
+      group_id: groupId,
+      user_id: created.user.id,
+      role,
+    },
+    { onConflict: "group_id,user_id" }
+  );
+
+  if (memberError) throw new Error(memberError.message);
+  return profile;
+}
+
+export async function updateGroupMemberTelegramUsername(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  targetUserId: string,
+  telegramUsername: string | null
+) {
+  await assertGroupAdmin(callerDb, callerUserId, groupId);
+
+  const admin = createAdminClient();
+  const { data: targetMembership } = await admin
+    .from("group_members")
+    .select("user_id")
+    .eq("group_id", groupId)
+    .eq("user_id", targetUserId)
+    .maybeSingle();
+
+  if (!targetMembership) {
+    throw new Error("Target user is not a member of this group.");
+  }
+
+  const cleaned = normalizeTelegramUsername(telegramUsername);
+  const { data, error } = await admin
+    .from("profiles")
+    .update({ telegram_username: cleaned })
+    .eq("id", targetUserId)
+    .select("id, display_name, telegram_username")
+    .single();
+
+  if (error) throw new Error(error.message);
+  return data;
 }
 
 function findDuplicateByName(

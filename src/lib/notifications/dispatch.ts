@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import nodemailer from "nodemailer";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { normalizeTelegramUsername } from "@/lib/utils";
 import type { NotificationPrefs } from "@/types/database";
 
 export interface NotifyPayload {
@@ -166,9 +167,17 @@ export function escapeHtml(text: string): string {
 }
 
 export function formatTelegramUserMention(
-  profile: { display_name: string; telegram_chat_id?: string | null },
+  profile: {
+    display_name: string;
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+  },
   useNativeLink = true
 ): string {
+  const tgUsername = normalizeTelegramUsername(profile.telegram_username);
+  if (tgUsername) {
+    return `@${escapeHtml(tgUsername)}`;
+  }
   const safeName = escapeHtml(profile.display_name || "Teammate");
   const chatId = profile.telegram_chat_id?.trim() ?? "";
   if (useNativeLink && /^\d+$/.test(chatId)) {
@@ -182,7 +191,11 @@ export function buildGroupTelegramMessages(params: {
   body: string;
   groupTitle?: string;
   groupBodyTemplate?: string;
-  mentionProfiles?: Array<{ display_name: string; telegram_chat_id?: string | null }>;
+  mentionProfiles?: Array<{
+    display_name: string;
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+  }>;
 }): { html: string; fallbackHtml: string } {
   const titleHtml = `<b>${escapeHtml(params.groupTitle || params.title)}</b>`;
   if (!params.groupBodyTemplate || !params.groupBodyTemplate.includes("{{mentions}}")) {
@@ -228,7 +241,7 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
     allUserIds.length > 0
       ? admin
           .from("profiles")
-          .select("id, email, display_name, telegram_chat_id, notification_prefs")
+          .select("id, email, display_name, telegram_chat_id, telegram_username, notification_prefs")
           .in("id", allUserIds)
       : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
     admin
@@ -243,6 +256,7 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
     email: string;
     display_name: string;
     telegram_chat_id: string | null;
+    telegram_username: string | null;
     notification_prefs: Partial<NotificationPrefs> | null;
   }>;
   const profileById = new Map(allProfiles.map((p) => [p.id, p]));
