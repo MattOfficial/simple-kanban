@@ -1,7 +1,7 @@
 import React from "react";
 import { redirect } from "next/navigation";
-import { requireAuthenticatedContext } from "@/lib/auth/session";
-import { getBoardWorkspaceData } from "@/lib/services/workspace-service";
+import { requireFastAuth } from "@/lib/auth/session";
+import { getDefaultBoardIdForUser } from "@/lib/services/workspace-service";
 import { createGroupAction } from "@/app/actions/board-actions";
 
 export const dynamic = "force-dynamic";
@@ -11,12 +11,11 @@ export default async function HomePage({
 }: {
   searchParams: Promise<{ group?: string }>;
 }) {
-  const { supabase, userId } = await requireAuthenticatedContext();
-  const sp = await searchParams;
-  const workspace = await getBoardWorkspaceData(supabase, userId, { groupId: sp.group });
+  const [{ supabase, userId }, sp] = await Promise.all([requireFastAuth(), searchParams]);
+  const boardId = await getDefaultBoardIdForUser(supabase, userId, sp.group);
 
-  if (workspace) {
-    redirect(`/boards/${workspace.board.id}`);
+  if (boardId) {
+    redirect(`/boards/${boardId}`);
   }
 
   async function handleCreateFirstGroup(formData: FormData) {

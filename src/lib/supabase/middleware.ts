@@ -1,5 +1,6 @@
 import { createServerClient, type SetAllCookies } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { getVerifiedAuthUser } from "@/lib/auth/fast-auth";
 
 const PUBLIC_PATHS = [
   "/login",
@@ -18,7 +19,13 @@ function isPublicPath(pathname: string): boolean {
 }
 
 export async function updateSession(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
   let supabaseResponse = NextResponse.next({ request });
+
+  // Public API, webhook, health, and discovery endpoints authenticate on their own (e.g. Bearer tokens).
+  if (isPublicPath(pathname) && pathname !== "/login") {
+    return supabaseResponse;
+  }
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -42,11 +49,7 @@ export async function updateSession(request: NextRequest) {
     },
   });
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  const pathname = request.nextUrl.pathname;
+  const user = await getVerifiedAuthUser(supabase);
 
   if (!user && !isPublicPath(pathname)) {
     const loginUrl = request.nextUrl.clone();

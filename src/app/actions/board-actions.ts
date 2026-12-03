@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { getVerifiedAuthUser } from "@/lib/auth/fast-auth";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { generateAgentToken } from "@/lib/auth/agent-auth";
@@ -20,9 +21,7 @@ import type { AgentRole, CardPriority, CopyFieldType } from "@/types/database";
 
 async function requireUserActor() {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedAuthUser(supabase);
   if (!user) throw new Error("Not authenticated");
 
   const metaName =
@@ -97,6 +96,23 @@ export async function updateMemberTelegramUsernameAction(
     groupId,
     targetUserId,
     telegramUsername
+  );
+  revalidatePath("/", "layout");
+  return updated;
+}
+
+export async function updateMemberCardColorAction(
+  groupId: string,
+  targetUserId: string,
+  cardColor: string | null
+) {
+  const { supabase, user } = await requireUserActor();
+  const updated = await workspaceService.updateGroupMemberCardColor(
+    supabase,
+    user.id,
+    groupId,
+    targetUserId,
+    cardColor
   );
   revalidatePath("/", "layout");
   return updated;
@@ -470,11 +486,48 @@ export async function updateCardAction(
   return cardService.updateCard(supabase, groupId, actor, cardId, patch);
 }
 
+export async function getCardDetailsAction(groupId: string, cardId: string) {
+  const { supabase } = await requireUserActor();
+  return cardService.getCardFull(supabase, groupId, cardId);
+}
+
+export async function getBoardMoveTargetsAction(groupId: string, boardId: string) {
+  const { supabase } = await requireUserActor();
+  const { data: board } = await supabase
+    .from("boards")
+    .select("id")
+    .eq("id", boardId)
+    .eq("group_id", groupId)
+    .eq("is_archived", false)
+    .maybeSingle();
+  if (!board) throw new Error("Board not found in this group.");
+
+  const [colsRes, lanesRes] = await Promise.all([
+    supabase
+      .from("columns")
+      .select("*")
+      .eq("board_id", boardId)
+      .order("position", { ascending: true }),
+    supabase
+      .from("swimlanes")
+      .select("*")
+      .eq("board_id", boardId)
+      .order("position", { ascending: true }),
+  ]);
+  if (colsRes.error) throw new Error(colsRes.error.message);
+  if (lanesRes.error) throw new Error(lanesRes.error.message);
+  return {
+    columns: colsRes.data ?? [],
+    swimlanes: lanesRes.data ?? [],
+  };
+}
+
 export async function moveCardAction(
   groupId: string,
   _boardId: string,
   cardId: string,
   target: {
+    boardId?: string;
     columnId?: string;
     swimlaneId?: string | null;
     position?: number | "top" | "bottom";

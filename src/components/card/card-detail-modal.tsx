@@ -3,6 +3,7 @@
 import React, { useRef, useState } from "react";
 import {
   Archive,
+  ArrowRightLeft,
   Bot,
   Calendar,
   Check,
@@ -35,6 +36,8 @@ import {
   deleteChecklistAction,
   deleteChecklistItemAction,
   deleteCopyFieldAction,
+  getBoardMoveTargetsAction,
+  moveCardAction,
   registerAttachmentAction,
   saveCardAsTemplateAction,
   toggleChecklistItemAction,
@@ -42,9 +45,11 @@ import {
   upsertCopyFieldsAction,
 } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { getUserCardColor } from "@/lib/member-colors";
 import { formatBytes, getInitials } from "@/lib/utils";
 import type {
   AgentIdentity,
+  Board,
   CardFull,
   CardPriority,
   CardTemplate,
@@ -59,6 +64,7 @@ import type {
 interface CardDetailModalProps {
   groupId: string;
   boardId: string;
+  boards?: Board[];
   card: CardFull;
   columns: Column[];
   swimlanes: Swimlane[];
@@ -69,6 +75,7 @@ interface CardDetailModalProps {
   onClose: () => void;
   onRefresh: () => void;
   onCardUpdated?: (updated: CardFull) => void;
+  onCardMovedToBoard?: (updated: CardFull, targetBoardName: string) => void;
   onCategoryCreated?: (cat: Category) => void;
   onTemplateCreated?: (tpl: CardTemplate) => void;
 }
@@ -90,6 +97,7 @@ const QUICK_COPY_PRESETS: Array<{
 export function CardDetailModal({
   groupId,
   boardId,
+  boards = [],
   card,
   columns,
   swimlanes,
@@ -100,6 +108,7 @@ export function CardDetailModal({
   onClose,
   onRefresh,
   onCardUpdated,
+  onCardMovedToBoard,
   onCategoryCreated,
   onTemplateCreated,
 }: CardDetailModalProps) {
@@ -121,6 +130,61 @@ export function CardDetailModal({
   const [showSaveTemplateForm, setShowSaveTemplateForm] = useState(false);
   const [saveTemplateName, setSaveTemplateName] = useState(card.title);
   const [savingTemplate, setSavingTemplate] = useState(false);
+
+  const otherBoards = boards.filter((b) => b.id !== boardId);
+  const [showMoveBoardForm, setShowMoveBoardForm] = useState(false);
+  const [targetBoardId, setTargetBoardId] = useState(otherBoards[0]?.id ?? "");
+  const [targetColumns, setTargetColumns] = useState<Column[]>([]);
+  const [targetSwimlanes, setTargetSwimlanes] = useState<Swimlane[]>([]);
+  const [targetColId, setTargetColId] = useState("");
+  const [targetLaneId, setTargetLaneId] = useState("");
+  const [loadingTargets, setLoadingTargets] = useState(false);
+  const [movingBoard, setMovingBoard] = useState(false);
+
+  async function loadTargetBoardStructure(destBoardId: string) {
+    if (!destBoardId) return;
+    setTargetBoardId(destBoardId);
+    setLoadingTargets(true);
+    try {
+      const res = await getBoardMoveTargetsAction(groupId, destBoardId);
+      const cols = res.columns as Column[];
+      const lanes = res.swimlanes as Swimlane[];
+      setTargetColumns(cols);
+      setTargetSwimlanes(lanes);
+      setTargetColId(cols[0]?.id ?? "");
+      setTargetLaneId("");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to load target board", "error");
+    } finally {
+      setLoadingTargets(false);
+    }
+  }
+
+  async function handleMoveToBoard(e: React.FormEvent) {
+    e.preventDefault();
+    if (!targetBoardId || !targetColId || movingBoard) return;
+    const destBoardName = boards.find((b) => b.id === targetBoardId)?.name ?? "board";
+    setMovingBoard(true);
+    try {
+      const moved = await moveCardAction(groupId, boardId, card.id, {
+        boardId: targetBoardId,
+        columnId: targetColId,
+        swimlaneId: targetLaneId || null,
+      });
+      setShowMoveBoardForm(false);
+      showToast(`Moved "${card.title}" to ${destBoardName}`);
+      if (onCardMovedToBoard) {
+        onCardMovedToBoard(moved, destBoardName);
+      } else {
+        applyCardUpdate(moved);
+        onClose();
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to move ticket", "error");
+    } finally {
+      setMovingBoard(false);
+    }
+  }
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(card.title);
@@ -529,6 +593,26 @@ export function CardDetailModal({
                 {uploading ? "Uploading..." : "Saving..."}
               </span>
             )}
+            {otherBoards.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !showMoveBoardForm;
+                  setShowMoveBoardForm(nextOpen);
+                  if (nextOpen) {
+                    const dest = targetBoardId && otherBoards.some((b) => b.id === targetBoardId)
+                      ? targetBoardId
+                      : otherBoards[0].id;
+                    void loadTargetBoardStructure(dest);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+                title="Move this ticket to another board"
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--primary)]" />
+                <span className="hidden sm:inline">Move Board</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -570,6 +654,81 @@ export function CardDetailModal({
             </button>
           </div>
         </div>
+
+        {showMoveBoardForm && otherBoards.length > 0 && (
+          <form
+            onSubmit={handleMoveToBoard}
+            className="flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-2)] text-xs"
+          >
+            <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--primary)] shrink-0" />
+            <span className="font-semibold">Move to board:</span>
+            <select
+              value={targetBoardId}
+              onChange={(e) => void loadTargetBoardStructure(e.target.value)}
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium"
+            >
+              {otherBoards.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+
+            {loadingTargets ? (
+              <span className="inline-flex items-center gap-1 text-[var(--muted)]">
+                <Loader2 className="h-3 w-3 animate-spin" /> Loading columns...
+              </span>
+            ) : targetColumns.length === 0 ? (
+              <span className="text-[var(--warning)] font-medium">
+                No columns on selected board yet.
+              </span>
+            ) : (
+              <>
+                <select
+                  value={targetColId}
+                  onChange={(e) => setTargetColId(e.target.value)}
+                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                >
+                  {targetColumns.map((col) => (
+                    <option key={col.id} value={col.id}>
+                      {col.name}
+                    </option>
+                  ))}
+                </select>
+                {targetSwimlanes.length > 0 && (
+                  <select
+                    value={targetLaneId}
+                    onChange={(e) => setTargetLaneId(e.target.value)}
+                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="">No Swimlane</option>
+                    {targetSwimlanes.map((lane) => (
+                      <option key={lane.id} value={lane.id}>
+                        {lane.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </>
+            )}
+
+            <button
+              type="submit"
+              disabled={movingBoard || loadingTargets || !targetColId}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-3 py-1.5 font-semibold text-[var(--primary-fg)] disabled:opacity-50"
+            >
+              {movingBoard && <Loader2 className="h-3 w-3 animate-spin" />}
+              {movingBoard ? "Moving..." : "Move Ticket"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMoveBoardForm(false)}
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
 
         {showSaveTemplateForm && (
           <form
@@ -1200,18 +1359,35 @@ export function CardDetailModal({
                 {members.map((m) => {
                   const selected = card.assignees.some((a) => a.id === m.user_id);
                   const name = m.profile?.display_name || m.profile?.email || "Member";
+                  const memberColor = m.profile ? getUserCardColor(m.profile) : "#6366f1";
                   return (
                     <button
                       key={m.user_id}
                       type="button"
                       onClick={() => void handleToggleAssignee(m.user_id)}
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs border transition ${
+                      style={
                         selected
-                          ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                          : "bg-[var(--surface)] border-[var(--border)]"
+                          ? {
+                              backgroundColor: memberColor,
+                              borderColor: memberColor,
+                              color: "#ffffff",
+                            }
+                          : {
+                              borderColor: `color-mix(in srgb, ${memberColor} 45%, var(--border))`,
+                            }
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs border transition ${
+                        selected ? "font-semibold" : "bg-[var(--surface)]"
                       }`}
                     >
-                      <span className="h-4 w-4 rounded-full bg-black/20 flex items-center justify-center text-[10px]">
+                      <span
+                        style={
+                          selected
+                            ? { backgroundColor: "rgba(0,0,0,0.22)" }
+                            : { backgroundColor: memberColor, color: "#ffffff" }
+                        }
+                        className="h-4 w-4 rounded-full flex items-center justify-center text-[10px] font-semibold"
+                      >
                         {getInitials(name)}
                       </span>
                       {name}

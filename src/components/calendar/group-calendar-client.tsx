@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { getCardDetailsAction } from "@/app/actions/board-actions";
 import { AppShell } from "@/components/navigation/app-shell";
 import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
@@ -45,12 +46,43 @@ export function GroupCalendarClient({
   agents,
   labels,
   categories,
-  cards,
+  cards: initialCards,
   notifications,
 }: GroupCalendarClientProps) {
   const router = useRouter();
+  const [cards, setCards] = useState<CardFull[]>(initialCards);
+  const [prevInitialCards, setPrevInitialCards] = useState(initialCards);
+  const [hydratedCardIds, setHydratedCardIds] = useState<Record<string, boolean>>({});
   const [assigneeFilter, setAssigneeFilter] = useState("all");
   const [openCardId, setOpenCardId] = useState<string | null>(null);
+
+  if (initialCards !== prevInitialCards) {
+    setPrevInitialCards(initialCards);
+    setCards(initialCards);
+    setHydratedCardIds({});
+  }
+
+  function handleCardUpdated(updated: CardFull) {
+    setHydratedCardIds((prev) => ({ ...prev, [updated.id]: true }));
+    setCards((prev) =>
+      updated.is_archived
+        ? prev.filter((c) => c.id !== updated.id)
+        : prev.map((c) => (c.id === updated.id ? updated : c))
+    );
+  }
+
+  function handleOpenCard(cardId: string) {
+    setOpenCardId(cardId);
+    if (!hydratedCardIds[cardId]) {
+      void getCardDetailsAction(activeGroup.id, cardId)
+        .then((fullCard) => {
+          handleCardUpdated(fullCard);
+        })
+        .catch(() => {
+          // Modal still renders core metadata if background fetch fails.
+        });
+    }
+  }
 
   const filteredCards = useMemo(() => {
     if (assigneeFilter === "all") return cards;
@@ -129,8 +161,9 @@ export function GroupCalendarClient({
           icsToken={boards[0]?.calendar_ics_token}
           cards={filteredCards}
           columns={columns}
-          onOpenCard={(id) => setOpenCardId(id)}
+          onOpenCard={handleOpenCard}
           onRefresh={() => router.refresh()}
+          onCardUpdated={handleCardUpdated}
         />
       </div>
 
@@ -138,6 +171,7 @@ export function GroupCalendarClient({
         <CardDetailModal
           groupId={activeGroup.id}
           boardId={activeCard.board_id}
+          boards={boards}
           card={activeCard}
           columns={columns.filter((c) => c.board_id === activeCard.board_id)}
           swimlanes={swimlanes.filter((s) => s.board_id === activeCard.board_id)}
@@ -147,6 +181,8 @@ export function GroupCalendarClient({
           categories={categories}
           onClose={() => setOpenCardId(null)}
           onRefresh={() => router.refresh()}
+          onCardUpdated={handleCardUpdated}
+          onCardMovedToBoard={(updated) => handleCardUpdated(updated)}
         />
       )}
     </AppShell>

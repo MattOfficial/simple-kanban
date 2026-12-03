@@ -1,4 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { VerifiedAuthUser } from "@/lib/auth/fast-auth";
+import { buildFallbackProfile } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeTelegramUsername, slugify } from "@/lib/utils";
 import {
@@ -24,9 +26,64 @@ import type {
   Group,
   GroupMember,
   Label,
+  NotificationItem,
   Profile,
   Swimlane,
 } from "@/types/database";
+
+function buildLookupMaps(
+  members: GroupMember[],
+  agents: AgentIdentity[],
+  labels: Label[],
+  categories: Category[]
+) {
+  const profileMap = new Map<string, Profile>();
+  members.forEach((m) => {
+    if (m.profile) profileMap.set(m.user_id, m.profile);
+  });
+  const agentMap = new Map<string, AgentIdentity>();
+  agents.forEach((a) => agentMap.set(a.id, a));
+  const labelMap = new Map<string, Label>();
+  labels.forEach((l) => labelMap.set(l.id, l));
+  const categoryMap = new Map<string, Category>();
+  categories.forEach((cat) => categoryMap.set(cat.id, cat));
+  return { profileMap, agentMap, labelMap, categoryMap };
+}
+
+function mapComments(
+  rawComments: CardComment[],
+  profileMap: Map<string, Profile>,
+  agentMap: Map<string, AgentIdentity>
+): CardComment[] {
+  return [...rawComments]
+    .sort((a, b) => a.created_at.localeCompare(b.created_at))
+    .map((cm) => {
+      if (cm.author_agent_id) {
+        const ag = agentMap.get(cm.author_agent_id);
+        return { ...cm, author_name: ag ? ag.name : "AI Agent", is_agent: true };
+      }
+      const pr = cm.author_user_id ? profileMap.get(cm.author_user_id) : undefined;
+      return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
+    });
+}
+
+async function signSelectedAttachmentUrls(
+  db: SupabaseClient,
+  attachments: CardAttachment[]
+): Promise<Map<string, string>> {
+  const signedUrlMap = new Map<string, string>();
+  if (attachments.length === 0) return signedUrlMap;
+  const paths = attachments.map((a) => a.storage_path);
+  const { data: signed } = await db.storage.from("card-assets").createSignedUrls(paths, 3600);
+  if (signed) {
+    signed.forEach((item, idx) => {
+      if (item.signedUrl && attachments[idx]) {
+        signedUrlMap.set(attachments[idx].id, item.signedUrl);
+      }
+    });
+  }
+  return signedUrlMap;
+}
 
 export async function hydrateCardsForBoard(
   db: SupabaseClient,
@@ -79,33 +136,16 @@ export async function hydrateCardsForBoard(
       .order("created_at", { ascending: true }),
   ]);
 
-  const profileMap = new Map<string, Profile>();
-  members.forEach((m) => {
-    if (m.profile) profileMap.set(m.user_id, m.profile);
-  });
-  const agentMap = new Map<string, AgentIdentity>();
-  agents.forEach((a) => agentMap.set(a.id, a));
-  const labelMap = new Map<string, Label>();
-  labels.forEach((l) => labelMap.set(l.id, l));
-  const categoryMap = new Map<string, Category>();
-  categories.forEach((cat) => categoryMap.set(cat.id, cat));
+  const { profileMap, agentMap, labelMap, categoryMap } = buildLookupMaps(
+    members,
+    agents,
+    labels,
+    categories
+  );
 
   // Generate short-lived signed URLs for attachments
   const attachmentRows = (attachmentsRes.data ?? []) as CardAttachment[];
-  const signedUrlMap = new Map<string, string>();
-  if (attachmentRows.length > 0) {
-    const paths = attachmentRows.map((a) => a.storage_path);
-    const { data: signed } = await db.storage
-      .from("card-assets")
-      .createSignedUrls(paths, 3600);
-    if (signed) {
-      signed.forEach((item, idx) => {
-        if (item.signedUrl && attachmentRows[idx]) {
-          signedUrlMap.set(attachmentRows[idx].id, item.signedUrl);
-        }
-      });
-    }
-  }
+  const signedUrlMap = await signSelectedAttachmentUrls(db, attachmentRows);
 
   return rawCards.map((c) => {
     const cid = String(c.id);
@@ -144,16 +184,11 @@ export async function hydrateCardsForBoard(
         signed_url: signedUrlMap.get(a.id) ?? null,
       }));
 
-    const comments = ((commentsRes.data ?? []) as CardComment[])
-      .filter((cm) => cm.card_id === cid)
-      .map((cm) => {
-        if (cm.author_agent_id) {
-          const ag = agentMap.get(cm.author_agent_id);
-          return { ...cm, author_name: ag ? ag.name : "AI Agent", is_agent: true };
-        }
-        const pr = cm.author_user_id ? profileMap.get(cm.author_user_id) : undefined;
-        return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
-      });
+    const comments = mapComments(
+      ((commentsRes.data ?? []) as CardComment[]).filter((cm) => cm.card_id === cid),
+      profileMap,
+      agentMap
+    );
 
     const coverAttachmentId = (c.cover_attachment_id as string | null) ?? null;
     const coverAtt = coverAttachmentId
@@ -226,6 +261,490 @@ export async function getGroupDirectory(
     agents: (agentsRes.data ?? []) as AgentIdentity[],
     labels: (labelsRes.data ?? []) as Label[],
     categories: (categoriesRes.data ?? []) as Category[],
+  };
+}
+
+const EMBEDDED_BOARD_CARDS_SELECT =
+  "*, card_assignees(user_id), card_labels(label_id), card_categories(category_id), card_copy_fields(*), checklists(*, checklist_items(*)), card_links(*), card_attachments!card_attachments_card_id_fkey(*), card_comments(*)";
+
+const EMBEDDED_CALENDAR_CARDS_SELECT =
+  "id, board_id, column_id, swimlane_id, position, title, description, priority, scheduled_at, has_specific_time, cover_attachment_id, is_archived, created_by_user_id, created_by_agent_id, assigned_agent_id, created_at, updated_at, card_assignees(user_id), card_labels(label_id), card_categories(category_id), boards!inner(group_id)";
+
+function buildDirectoryMaps(
+  members: GroupMember[],
+  agents: AgentIdentity[],
+  labels: Label[],
+  categories: Category[]
+) {
+  const profileMap = new Map<string, Profile>();
+  for (const m of members) {
+    if (m.profile) profileMap.set(m.user_id, m.profile);
+  }
+  const agentMap = new Map<string, AgentIdentity>();
+  for (const a of agents) agentMap.set(a.id, a);
+  const labelMap = new Map<string, Label>();
+  for (const l of labels) labelMap.set(l.id, l);
+  const categoryMap = new Map<string, Category>();
+  for (const cat of categories) categoryMap.set(cat.id, cat);
+  return { profileMap, agentMap, labelMap, categoryMap };
+}
+
+function findCoverAttachment(
+  attachments: CardAttachment[],
+  coverAttachmentId: string | null
+): CardAttachment | undefined {
+  return coverAttachmentId
+    ? attachments.find((a) => a.id === coverAttachmentId)
+    : attachments.find((a) => a.mime_type.startsWith("image/"));
+}
+
+async function hydrateEmbeddedCardRows(
+  db: SupabaseClient,
+  rawRows: Record<string, unknown>[],
+  members: GroupMember[],
+  agents: AgentIdentity[],
+  labels: Label[],
+  categories: Category[] = [],
+  options?: { signCoverUrlsOnly?: boolean }
+): Promise<CardFull[]> {
+  if (rawRows.length === 0) return [];
+
+  const { profileMap, agentMap, labelMap, categoryMap } = buildDirectoryMaps(
+    members,
+    agents,
+    labels,
+    categories
+  );
+
+  // Collect attachment IDs needing signed URLs (cover-only on board grid avoids signing non-cover files).
+  const attachmentsToSign: CardAttachment[] = [];
+  if (options?.signCoverUrlsOnly !== false) {
+    for (const row of rawRows) {
+      const rawAtts = (row.card_attachments as CardAttachment[] | undefined) ?? [];
+      const coverId = (row.cover_attachment_id as string | null) ?? null;
+      const cover = findCoverAttachment(rawAtts, coverId);
+      if (cover) attachmentsToSign.push(cover);
+    }
+  }
+
+  const signedUrlMap = new Map<string, string>();
+  if (attachmentsToSign.length > 0) {
+    const paths = attachmentsToSign.map((a) => a.storage_path);
+    const { data: signed } = await db.storage.from("card-assets").createSignedUrls(paths, 3600);
+    if (signed) {
+      signed.forEach((item, idx) => {
+        if (item.signedUrl && attachmentsToSign[idx]) {
+          signedUrlMap.set(attachmentsToSign[idx].id, item.signedUrl);
+        }
+      });
+    }
+  }
+
+  return rawRows.map((raw) => {
+    const {
+      card_assignees: rawAssignees,
+      card_labels: rawLabels,
+      card_categories: rawCategories,
+      card_copy_fields: rawCopyFields,
+      checklists: rawChecklists,
+      card_links: rawLinks,
+      card_attachments: rawAttachments,
+      card_comments: rawComments,
+      boards: _joinedBoard,
+      ...cardBase
+    } = raw;
+    void _joinedBoard;
+
+    const assignees = ((rawAssignees as Array<{ user_id: string }> | undefined) ?? [])
+      .map((a) => profileMap.get(a.user_id))
+      .filter((p): p is Profile => Boolean(p));
+
+    const cardLabels = ((rawLabels as Array<{ label_id: string }> | undefined) ?? [])
+      .map((l) => labelMap.get(l.label_id))
+      .filter((l): l is Label => Boolean(l));
+
+    const cardCategories = ((rawCategories as Array<{ category_id: string }> | undefined) ?? [])
+      .map((cat) => categoryMap.get(cat.category_id))
+      .filter((cat): cat is Category => Boolean(cat));
+
+    const copyFields = [...((rawCopyFields as CopyField[] | undefined) ?? [])].sort(
+      (a, b) => a.position - b.position
+    );
+
+    const checklists = [
+      ...((rawChecklists as Array<Checklist & { checklist_items?: ChecklistItem[] }> | undefined) ??
+        []),
+    ]
+      .sort((a, b) => a.position - b.position)
+      .map((cl) => ({
+        ...cl,
+        items: [...(cl.checklist_items ?? [])].sort((a, b) => a.position - b.position),
+      }));
+
+    const links = [...((rawLinks as CardLink[] | undefined) ?? [])].sort(
+      (a, b) => a.position - b.position
+    );
+
+    const attachments = [...((rawAttachments as CardAttachment[] | undefined) ?? [])]
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .map((a) => ({
+        ...a,
+        signed_url: signedUrlMap.get(a.id) ?? null,
+      }));
+
+    const comments = [...((rawComments as CardComment[] | undefined) ?? [])]
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .map((cm) => {
+        if (cm.author_agent_id) {
+          const ag = agentMap.get(cm.author_agent_id);
+          return { ...cm, author_name: ag ? ag.name : "AI Agent", is_agent: true };
+        }
+        const pr = cm.author_user_id ? profileMap.get(cm.author_user_id) : undefined;
+        return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
+      });
+
+    const coverAtt = findCoverAttachment(
+      attachments,
+      (cardBase.cover_attachment_id as string | null) ?? null
+    );
+
+    return {
+      ...(cardBase as unknown as CardFull),
+      assignees,
+      assigned_agent: cardBase.assigned_agent_id
+        ? agentMap.get(String(cardBase.assigned_agent_id)) ?? null
+        : null,
+      created_by_agent: cardBase.created_by_agent_id
+        ? agentMap.get(String(cardBase.created_by_agent_id)) ?? null
+        : null,
+      labels: cardLabels,
+      categories: cardCategories,
+      copy_fields: copyFields,
+      checklists,
+      links,
+      attachments,
+      comments,
+      cover_url: coverAtt?.signed_url ?? null,
+    };
+  });
+}
+
+function mapGroupsFromMemberships(
+  memberships: Array<{ group_id: string; groups: unknown }> | null
+): Group[] {
+  return (memberships ?? [])
+    .map((m) => (Array.isArray(m.groups) ? m.groups[0] : m.groups) as Group | null)
+    .filter((g): g is Group => Boolean(g));
+}
+
+export async function getDefaultBoardIdForUser(
+  db: SupabaseClient,
+  userId: string,
+  groupId?: string
+): Promise<string | null> {
+  const { data: memberships } = await db
+    .from("group_members")
+    .select("group_id, groups(*)")
+    .eq("user_id", userId);
+
+  const groups = mapGroupsFromMemberships(
+    memberships as Array<{ group_id: string; groups: unknown }> | null
+  );
+  if (groups.length === 0) return null;
+
+  const activeGroup = (groupId ? groups.find((g) => g.id === groupId) : null) ?? groups[0];
+  const { data: boardRows } = await db
+    .from("boards")
+    .select("id")
+    .eq("group_id", activeGroup.id)
+    .eq("is_archived", false)
+    .order("position", { ascending: true })
+    .limit(1);
+
+  if (boardRows && boardRows[0]) {
+    return String(boardRows[0].id);
+  }
+
+  const { data: created } = await db
+    .from("boards")
+    .insert({ group_id: activeGroup.id, name: "Content Pipeline", position: 1000 })
+    .select("id")
+    .single();
+
+  return created ? String(created.id) : null;
+}
+
+export async function loadBoardPageBundle(
+  db: SupabaseClient,
+  user: VerifiedAuthUser,
+  boardId: string
+): Promise<{
+  profile: Profile;
+  notifications: NotificationItem[];
+  workspace: BoardWorkspaceData;
+} | null> {
+  // Roundtrip 1: profile, notifications, memberships, and board-scoped data all in parallel.
+  const [
+    profileRes,
+    notificationsRes,
+    membershipsRes,
+    boardRes,
+    colsRes,
+    lanesRes,
+    tplRes,
+    cardsRes,
+  ] = await Promise.all([
+    db.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+    db
+      .from("notifications")
+      .select("*")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false })
+      .limit(20),
+    db.from("group_members").select("group_id, groups(*)").eq("user_id", user.id),
+    db.from("boards").select("*").eq("id", boardId).maybeSingle(),
+    db.from("columns").select("*").eq("board_id", boardId).order("position", { ascending: true }),
+    db.from("swimlanes").select("*").eq("board_id", boardId).order("position", { ascending: true }),
+    db
+      .from("card_templates")
+      .select("*")
+      .eq("board_id", boardId)
+      .order("created_at", { ascending: true }),
+    db
+      .from("cards")
+      .select(EMBEDDED_BOARD_CARDS_SELECT)
+      .eq("board_id", boardId)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+  ]);
+
+  const groups = mapGroupsFromMemberships(
+    membershipsRes.data as Array<{ group_id: string; groups: unknown }> | null
+  );
+  const activeBoard = boardRes.data as Board | null;
+  if (!activeBoard || groups.length === 0) return null;
+
+  const activeGroup = groups.find((g) => g.id === activeBoard.group_id);
+  if (!activeGroup) return null;
+
+  // Roundtrip 2: group boards + directory + cover-only signed URLs in parallel.
+  const [boardsRes, directory] = await Promise.all([
+    db
+      .from("boards")
+      .select("*")
+      .eq("group_id", activeGroup.id)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+    getGroupDirectory(db, activeGroup.id),
+  ]);
+
+  const cards = await hydrateEmbeddedCardRows(
+    db,
+    (cardsRes.data ?? []) as Record<string, unknown>[],
+    directory.members,
+    directory.agents,
+    directory.labels,
+    directory.categories,
+    { signCoverUrlsOnly: true }
+  );
+
+  return {
+    profile: (profileRes.data as Profile | null) ?? buildFallbackProfile(user),
+    notifications: (notificationsRes.data ?? []) as NotificationItem[],
+    workspace: {
+      group: activeGroup,
+      groups,
+      board: activeBoard,
+      boards: (boardsRes.data ?? []) as Board[],
+      members: directory.members,
+      agents: directory.agents,
+      columns: (colsRes.data ?? []) as Column[],
+      swimlanes: (lanesRes.data ?? []) as Swimlane[],
+      labels: directory.labels,
+      categories: directory.categories,
+      templates: (tplRes.data ?? []) as CardTemplate[],
+      cards,
+      storageBytesUsed: 0,
+    },
+  };
+}
+
+async function loadUserBootstrap(db: SupabaseClient, user: VerifiedAuthUser) {
+  const [profileRes, notificationsRes, membershipsRes] = await Promise.all([
+    db.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+    db
+      .from("notifications")
+      .select("*")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false })
+      .limit(20),
+    db.from("group_members").select("group_id, groups(*)").eq("user_id", user.id),
+  ]);
+
+  return {
+    profile: (profileRes.data as Profile | null) ?? buildFallbackProfile(user),
+    notifications: (notificationsRes.data ?? []) as NotificationItem[],
+    groups: mapGroupsFromMemberships(
+      membershipsRes.data as Array<{ group_id: string; groups: unknown }> | null
+    ),
+  };
+}
+
+export async function loadCalendarPageBundle(
+  db: SupabaseClient,
+  user: VerifiedAuthUser,
+  groupId?: string
+): Promise<{
+  profile: Profile;
+  notifications: NotificationItem[];
+  groups: Group[];
+  activeGroup: Group;
+  boards: Board[];
+  columns: Column[];
+  swimlanes: Swimlane[];
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  labels: Label[];
+  categories: Category[];
+  cards: CardFull[];
+} | null> {
+  const { profile, notifications, groups } = await loadUserBootstrap(db, user);
+  if (groups.length === 0) return null;
+
+  const activeGroup = (groupId ? groups.find((g) => g.id === groupId) : null) ?? groups[0];
+
+  // Roundtrip 2: boards, group directory, columns, swimlanes, and lightweight calendar cards in parallel.
+  const [boardsRes, directory, colsRes, lanesRes, cardsRes] = await Promise.all([
+    db
+      .from("boards")
+      .select("*")
+      .eq("group_id", activeGroup.id)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+    getGroupDirectory(db, activeGroup.id),
+    db
+      .from("columns")
+      .select("*, boards!inner(group_id)")
+      .eq("boards.group_id", activeGroup.id)
+      .order("position", { ascending: true }),
+    db
+      .from("swimlanes")
+      .select("*, boards!inner(group_id)")
+      .eq("boards.group_id", activeGroup.id)
+      .order("position", { ascending: true }),
+    db
+      .from("cards")
+      .select(EMBEDDED_CALENDAR_CARDS_SELECT)
+      .eq("boards.group_id", activeGroup.id)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+  ]);
+
+  const columns = ((colsRes.data ?? []) as Array<Column & { boards?: unknown }>).map(
+    ({ boards: _b, ...col }) => {
+      void _b;
+      return col as Column;
+    }
+  );
+  const swimlanes = ((lanesRes.data ?? []) as Array<Swimlane & { boards?: unknown }>).map(
+    ({ boards: _b, ...lane }) => {
+      void _b;
+      return lane as Swimlane;
+    }
+  );
+
+  const cards = await hydrateEmbeddedCardRows(
+    db,
+    (cardsRes.data ?? []) as Record<string, unknown>[],
+    directory.members,
+    directory.agents,
+    directory.labels,
+    directory.categories,
+    { signCoverUrlsOnly: false }
+  );
+
+  return {
+    profile,
+    notifications,
+    groups,
+    activeGroup,
+    boards: (boardsRes.data ?? []) as Board[],
+    columns,
+    swimlanes,
+    members: directory.members,
+    agents: directory.agents,
+    labels: directory.labels,
+    categories: directory.categories,
+    cards,
+  };
+}
+
+export async function loadSettingsPageBundle(
+  db: SupabaseClient,
+  user: VerifiedAuthUser,
+  groupId?: string
+): Promise<{
+  profile: Profile;
+  notifications: NotificationItem[];
+  groups: Group[];
+  activeGroup: Group;
+  boards: Board[];
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  labels: Label[];
+  categories: Category[];
+  templates: CardTemplate[];
+  storageBytesUsed: number;
+} | null> {
+  const { profile, notifications, groups } = await loadUserBootstrap(db, user);
+  if (groups.length === 0) return null;
+
+  const activeGroup = (groupId ? groups.find((g) => g.id === groupId) : null) ?? groups[0];
+
+  // Roundtrip 2: only Settings metadata (zero cards, zero columns, zero signed URLs).
+  const [boardsRes, directory, tplRes, storageRes] = await Promise.all([
+    db
+      .from("boards")
+      .select("*")
+      .eq("group_id", activeGroup.id)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+    getGroupDirectory(db, activeGroup.id),
+    db
+      .from("card_templates")
+      .select("*, boards!inner(group_id)")
+      .eq("boards.group_id", activeGroup.id)
+      .order("created_at", { ascending: true }),
+    db
+      .from("card_attachments")
+      .select("size_bytes, cards!inner(board_id, boards!inner(group_id))")
+      .eq("cards.boards.group_id", activeGroup.id),
+  ]);
+
+  const templates = ((tplRes.data ?? []) as Array<CardTemplate & { boards?: unknown }>).map(
+    ({ boards: _b, ...tpl }) => {
+      void _b;
+      return tpl as CardTemplate;
+    }
+  );
+
+  const storageBytesUsed = (storageRes.data ?? []).reduce(
+    (sum, r) => sum + Number((r as { size_bytes: number }).size_bytes || 0),
+    0
+  );
+
+  return {
+    profile,
+    notifications,
+    groups,
+    activeGroup,
+    boards: (boardsRes.data ?? []) as Board[],
+    members: directory.members,
+    agents: directory.agents,
+    labels: directory.labels,
+    categories: directory.categories,
+    templates,
+    storageBytesUsed,
   };
 }
 
@@ -608,12 +1127,11 @@ export async function createGroupUserAndAddMember(
   return profile;
 }
 
-export async function updateGroupMemberTelegramUsername(
+async function assertAdminAndTargetMembership(
   callerDb: SupabaseClient,
   callerUserId: string,
   groupId: string,
-  targetUserId: string,
-  telegramUsername: string | null
+  targetUserId: string
 ) {
   await assertGroupAdmin(callerDb, callerUserId, groupId);
 
@@ -628,7 +1146,17 @@ export async function updateGroupMemberTelegramUsername(
   if (!targetMembership) {
     throw new Error("Target user is not a member of this group.");
   }
+  return admin;
+}
 
+export async function updateGroupMemberTelegramUsername(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  targetUserId: string,
+  telegramUsername: string | null
+) {
+  const admin = await assertAdminAndTargetMembership(callerDb, callerUserId, groupId, targetUserId);
   const cleaned = normalizeTelegramUsername(telegramUsername);
   const { data, error } = await admin
     .from("profiles")
@@ -639,6 +1167,40 @@ export async function updateGroupMemberTelegramUsername(
 
   if (error) throw new Error(error.message);
   return data;
+}
+
+export async function updateGroupMemberCardColor(
+  callerDb: SupabaseClient,
+  callerUserId: string,
+  groupId: string,
+  targetUserId: string,
+  cardColor: string | null
+) {
+  const admin = await assertAdminAndTargetMembership(callerDb, callerUserId, groupId, targetUserId);
+  const { data: current } = await admin
+    .from("profiles")
+    .select("notification_prefs")
+    .eq("id", targetUserId)
+    .single();
+
+  const currentPrefs = ((current?.notification_prefs as Record<string, unknown> | null) ?? {});
+  const cleanedColor =
+    cardColor && /^#[0-9a-fA-F]{6}$/.test(cardColor.trim()) ? cardColor.trim() : null;
+
+  const { data, error } = await admin
+    .from("profiles")
+    .update({
+      notification_prefs: {
+        ...currentPrefs,
+        card_color: cleanedColor,
+      },
+    })
+    .eq("id", targetUserId)
+    .select("*")
+    .single();
+
+  if (error) throw new Error(error.message);
+  return data as Profile;
 }
 
 function findDuplicateByName(

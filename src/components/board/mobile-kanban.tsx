@@ -1,11 +1,15 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Check, Layers, LayoutTemplate, Plus, X } from "lucide-react";
+import { Check, Layers, LayoutTemplate, Loader2, Plus, X } from "lucide-react";
+import { getBoardMoveTargetsAction } from "@/app/actions/board-actions";
 import { CardSummary } from "./card-summary";
-import type { CardFull, Column, Swimlane } from "@/types/database";
+import type { Board, CardFull, Column, Swimlane } from "@/types/database";
 
 interface MobileKanbanProps {
+  groupId: string;
+  boardId: string;
+  boards?: Board[];
   columns: Column[];
   swimlanes: Swimlane[];
   cards: CardFull[];
@@ -13,13 +17,16 @@ interface MobileKanbanProps {
   onOpenCard: (cardId: string) => void;
   onMoveCard: (
     cardId: string,
-    target: { columnId?: string; swimlaneId?: string | null }
+    target: { boardId?: string; columnId?: string; swimlaneId?: string | null }
   ) => Promise<void>;
   onQuickAddCard: (columnId: string, swimlaneId: string | null, title: string) => Promise<void>;
   onOpenTemplates?: () => void;
 }
 
 export function MobileKanban({
+  groupId,
+  boardId,
+  boards = [],
   columns,
   swimlanes,
   cards,
@@ -32,10 +39,38 @@ export function MobileKanban({
   const [selectedColumnId, setSelectedColumnId] = useState<string>(columns[0]?.id ?? "");
   const [stackAll, setStackAll] = useState(false);
   const [movingCard, setMovingCard] = useState<CardFull | null>(null);
+  const [targetBoardId, setTargetBoardId] = useState<string>(boardId);
+  const [targetBoardCols, setTargetBoardCols] = useState<Column[]>(columns);
+  const [targetBoardLanes, setTargetBoardLanes] = useState<Swimlane[]>(swimlanes);
+  const [loadingTargets, setLoadingTargets] = useState(false);
   const [quickTitle, setQuickTitle] = useState("");
   const [addingHere, setAddingHere] = useState(false);
   const [busy, setBusy] = useState(false);
   const lockRef = useRef(false);
+
+  function openMoveSheet(card: CardFull) {
+    setTargetBoardId(boardId);
+    setTargetBoardCols(columns);
+    setTargetBoardLanes(swimlanes);
+    setMovingCard(card);
+  }
+
+  async function handleSelectTargetBoard(nextBoardId: string) {
+    setTargetBoardId(nextBoardId);
+    if (nextBoardId === boardId) {
+      setTargetBoardCols(columns);
+      setTargetBoardLanes(swimlanes);
+      return;
+    }
+    setLoadingTargets(true);
+    try {
+      const res = await getBoardMoveTargetsAction(groupId, nextBoardId);
+      setTargetBoardCols(res.columns as Column[]);
+      setTargetBoardLanes(res.swimlanes as Swimlane[]);
+    } finally {
+      setLoadingTargets(false);
+    }
+  }
 
   const activeColId =
     columns.find((c) => c.id === selectedColumnId)?.id ?? columns[0]?.id ?? "";
@@ -63,7 +98,7 @@ export function MobileKanban({
 
   async function handleMobileMove(
     cardId: string,
-    target: { columnId?: string; swimlaneId?: string | null }
+    target: { boardId?: string; columnId?: string; swimlaneId?: string | null }
   ) {
     if (lockRef.current) return;
     lockRef.current = true;
@@ -132,7 +167,7 @@ export function MobileKanban({
                 swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                 isMobile
                 onOpenCard={onOpenCard}
-                onOpenMobileMove={(c) => setMovingCard(c)}
+                onOpenMobileMove={openMoveSheet}
               />
             ))
           )}
@@ -217,7 +252,7 @@ export function MobileKanban({
                       swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                       isMobile
                       onOpenCard={onOpenCard}
-                      onOpenMobileMove={(c) => setMovingCard(c)}
+                      onOpenMobileMove={openMoveSheet}
                     />
                   ))
                 )}
@@ -251,33 +286,68 @@ export function MobileKanban({
               </button>
             </div>
 
+            {boards.length > 1 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                  Board
+                </div>
+                <select
+                  value={targetBoardId}
+                  onChange={(e) => void handleSelectTargetBoard(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs font-semibold"
+                >
+                  {boards.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
                 Column
               </div>
-              <div className="grid grid-cols-1 gap-1.5">
-                {columns.map((col) => {
-                  const isCurrent = movingCard.column_id === col.id;
-                  return (
-                    <button
-                      key={col.id}
-                      type="button"
-                      onClick={() => void handleMobileMove(movingCard.id, { columnId: col.id })}
-                      className={`w-full rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center justify-between border ${
-                        isCurrent
-                          ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
-                          : "bg-[var(--surface-2)] border-[var(--border)]"
-                      }`}
-                    >
-                      <span>{col.name}</span>
-                      {isCurrent && <Check className="h-4 w-4" />}
-                    </button>
-                  );
-                })}
-              </div>
+              {loadingTargets ? (
+                <div className="flex items-center gap-1.5 py-2 text-xs text-[var(--muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
+                  Loading columns...
+                </div>
+              ) : targetBoardCols.length === 0 ? (
+                <div className="text-xs text-[var(--warning)] py-1">
+                  Target board has no columns yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-1.5">
+                  {targetBoardCols.map((col) => {
+                    const isCurrent = targetBoardId === boardId && movingCard.column_id === col.id;
+                    return (
+                      <button
+                        key={col.id}
+                        type="button"
+                        onClick={() =>
+                          void handleMobileMove(movingCard.id, {
+                            ...(targetBoardId !== boardId ? { boardId: targetBoardId } : {}),
+                            columnId: col.id,
+                          })
+                        }
+                        className={`w-full rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center justify-between border ${
+                          isCurrent
+                            ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
+                            : "bg-[var(--surface-2)] border-[var(--border)]"
+                        }`}
+                      >
+                        <span>{col.name}</span>
+                        {isCurrent && <Check className="h-4 w-4" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {swimlanes.length > 0 && (
+            {targetBoardId === boardId && targetBoardLanes.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
                   Swimlane
@@ -294,7 +364,7 @@ export function MobileKanban({
                   >
                     None
                   </button>
-                  {swimlanes.map((lane) => (
+                  {targetBoardLanes.map((lane) => (
                     <button
                       key={lane.id}
                       type="button"

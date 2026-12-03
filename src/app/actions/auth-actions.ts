@@ -4,6 +4,7 @@ import crypto from "crypto";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { getVerifiedAuthUser } from "@/lib/auth/fast-auth";
 import { getNormalizedBotUsername } from "@/lib/notifications/dispatch";
 import { createClient } from "@/lib/supabase/server";
 import { normalizeTelegramUsername } from "@/lib/utils";
@@ -51,9 +52,7 @@ export async function updateProfileAction(input: {
   notificationPrefs?: NotificationPrefs;
 }) {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedAuthUser(supabase);
   if (!user) throw new Error("Not authenticated");
 
   const payload: Record<string, unknown> = {};
@@ -82,9 +81,7 @@ export async function updateProfileAction(input: {
 
 export async function createTelegramLinkCodeAction(): Promise<{ code: string; botUsername: string | null }> {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedAuthUser(supabase);
   if (!user) throw new Error("Not authenticated");
 
   const code = crypto.randomBytes(6).toString("hex");

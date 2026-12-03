@@ -13,6 +13,7 @@ import {
   Paperclip,
 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
+import { getCardTintStyle, getUserCardColor } from "@/lib/member-colors";
 import { formatScheduledBadge, getInitials } from "@/lib/utils";
 import type { CardFull, Column, Swimlane } from "@/types/database";
 
@@ -55,6 +56,7 @@ export function CardSummary({
   }
 
   const isSaving = card.id.startsWith("temp-");
+  const cardTintStyle = getCardTintStyle(card.assignees, "card");
 
   return (
     <div
@@ -64,6 +66,7 @@ export function CardSummary({
       onKeyDown={(e) => {
         if (e.key === "Enter") onOpenCard(card.id);
       }}
+      style={cardTintStyle}
       className={`group cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5 hover:border-[var(--primary)] transition shadow-sm ${
         isSaving ? "opacity-80" : ""
       }`}
@@ -230,7 +233,8 @@ export function CardSummary({
                 <span
                   key={u.id}
                   title={u.display_name}
-                  className="h-5 w-5 rounded-full bg-[var(--primary)] text-[var(--primary-fg)] text-[10px] font-semibold flex items-center justify-center ring-2 ring-[var(--surface)]"
+                  style={{ backgroundColor: getUserCardColor(u) }}
+                  className="h-5 w-5 rounded-full text-white text-[10px] font-semibold flex items-center justify-center ring-2 ring-[var(--surface)]"
                 >
                   {getInitials(u.display_name)}
                 </span>

@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { THEME_PRESETS } from "@/lib/themes";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -16,10 +19,12 @@ import {
 } from "@/lib/notifications/dispatch";
 import {
   createCard,
+  moveCard,
   saveCardAsTemplate,
   searchCards,
   updateCard,
 } from "@/lib/services/card-service";
+import { getCardTintStyle, getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
 import {
   assertUniqueBoardName,
   createCardTemplate,
@@ -220,6 +225,15 @@ function createMockSupabase() {
       },
       order() {
         return builder;
+      },
+      limit(count: number) {
+        return {
+          then(onFulfilled: (v: { data: Row[]; error: null }) => unknown) {
+            return execute().then((res) =>
+              onFulfilled({ ...res, data: res.data.slice(0, count) })
+            );
+          },
+        };
       },
       single() {
         return execute().then((res) => ({
@@ -821,5 +835,101 @@ describe("Self-Documenting Remote MCP Server", () => {
     await deleteCategory(client, groupId, catA.id);
     expect(tables.categories).toHaveLength(0);
     expect(refreshedTpl?.default_category_ids).toEqual([]);
+  });
+
+  it("moves tickets across boards cleanly and computes deterministic/custom user card colors", async () => {
+    const { client, tables, groupId, boardId } = createMockSupabase();
+    const actor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Owner",
+    };
+
+    const secondBoardId = "77777777-7777-4777-8777-777777777777";
+    tables.boards.push({
+      id: secondBoardId,
+      group_id: groupId,
+      name: "Sponsor Pipeline",
+      description: "",
+      calendar_ics_token: "ics-token-2",
+      is_archived: false,
+      position: 2000,
+      created_at: "2026-12-01T00:00:00Z",
+    });
+
+    const sourceCol = await createColumn(client, groupId, actor, { boardId, name: "Ideas" });
+    const sourceLane = await createSwimlane(client, groupId, actor, { boardId, name: "Reels" });
+    const card = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: sourceCol.id,
+      swimlaneId: sourceLane.id,
+      title: "BrandX Deal",
+    });
+
+    // Target board with zero columns should fail with clear guidance
+    await expect(
+      moveCard(client, groupId, actor, card.id, { boardId: secondBoardId })
+    ).rejects.toThrow("no columns yet");
+
+    const destCol = await createColumn(client, groupId, actor, {
+      boardId: secondBoardId,
+      name: "Inbound",
+    });
+
+    const moved = await moveCard(client, groupId, actor, card.id, {
+      boardId: secondBoardId,
+    });
+    expect(moved.board_id).toBe(secondBoardId);
+    expect(moved.column_id).toBe(destCol.id);
+    expect(moved.swimlane_id).toBeNull();
+
+    // User card tint colors: deterministic auto color + custom override support
+    const autoColor = getUserCardColor({
+      id: "33333333-3333-4333-8333-333333333333",
+      notification_prefs: {
+        in_app: true,
+        telegram: true,
+        email_on_assign: true,
+        email_on_mention: true,
+        daily_digest: false,
+      },
+    });
+    expect(USER_COLOR_PALETTE).toContain(autoColor);
+
+    const customColor = getUserCardColor({
+      id: "33333333-3333-4333-8333-333333333333",
+      notification_prefs: {
+        in_app: true,
+        telegram: true,
+        email_on_assign: true,
+        email_on_mention: true,
+        daily_digest: false,
+        card_color: "#ec4899",
+      },
+    });
+    expect(customColor).toBe("#ec4899");
+    expect(getCardTintStyle([])).toBeUndefined();
+    expect(
+      getCardTintStyle([
+        {
+          id: "33333333-3333-4333-8333-333333333333",
+          notification_prefs: {
+            in_app: true,
+            telegram: true,
+            email_on_assign: true,
+            email_on_mention: true,
+            daily_digest: false,
+            card_color: "#ec4899",
+          },
+        },
+      ])?.borderLeftColor
+    ).toBe("#ec4899");
+  });
+
+  it("defines CSS theme rules for every preset in THEME_PRESETS", () => {
+    const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    for (const preset of THEME_PRESETS) {
+      expect(css).toContain(`[data-theme="${preset.id}"]`);
+    }
   });
 });

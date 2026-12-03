@@ -1,7 +1,7 @@
 import React, { Suspense } from "react";
 import { notFound } from "next/navigation";
-import { requireAuthenticatedContext } from "@/lib/auth/session";
-import { getBoardWorkspaceData } from "@/lib/services/workspace-service";
+import { requireFastAuth } from "@/lib/auth/session";
+import { loadBoardPageBundle } from "@/lib/services/workspace-service";
 import { BoardWorkspace } from "@/components/board/board-workspace";
 
 export const dynamic = "force-dynamic";
@@ -11,17 +11,20 @@ export default async function BoardPage({
 }: {
   params: Promise<{ boardId: string }>;
 }) {
-  const { boardId } = await params;
-  const { supabase, userId, profile, notifications } = await requireAuthenticatedContext();
-  const data = await getBoardWorkspaceData(supabase, userId, { boardId });
+  const [{ boardId }, { supabase, authUser }] = await Promise.all([params, requireFastAuth()]);
+  const bundle = await loadBoardPageBundle(supabase, authUser, boardId);
 
-  if (!data) {
+  if (!bundle) {
     notFound();
   }
 
   return (
     <Suspense fallback={<div className="p-6 text-xs text-[var(--muted)]">Loading board...</div>}>
-      <BoardWorkspace profile={profile} initialData={data} notifications={notifications} />
+      <BoardWorkspace
+        profile={bundle.profile}
+        initialData={bundle.workspace}
+        notifications={bundle.notifications}
+      />
     </Suspense>
   );
 }

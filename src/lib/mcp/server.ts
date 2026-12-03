@@ -682,9 +682,10 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
   server.registerTool(
     "move_card",
     {
-      description: "Move a ticket to a different column and/or custom swimlane.",
+      description: "Move a ticket to a different board, column, and/or custom swimlane.",
       inputSchema: {
         card_id: z.string().uuid(),
+        board: z.string().optional().describe("Target Board UUID or exact name (to move between boards)"),
         column: z.string().optional().describe("Column UUID or exact name"),
         swimlane: z.string().nullable().optional().describe("Swimlane UUID, name, or null to clear"),
         position: z.enum(["top", "bottom"]).optional().default("bottom"),
@@ -697,6 +698,8 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val));
 
         const moved = await cardService.moveCard(db, auth.groupId, actor, args.card_id, {
+          boardId: isUuid(args.board) ? args.board : undefined,
+          boardName: args.board && !isUuid(args.board) ? args.board : undefined,
           columnId: isUuid(args.column) ? args.column : undefined,
           columnName: args.column && !isUuid(args.column) ? args.column : undefined,
           swimlaneId:

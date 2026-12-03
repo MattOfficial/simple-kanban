@@ -23,6 +23,7 @@ import {
   createSwimlaneAction,
   deleteColumnAction,
   deleteSwimlaneAction,
+  getCardDetailsAction,
   moveCardAction,
   updateColumnAction,
 } from "@/app/actions/board-actions";
@@ -352,22 +353,26 @@ export function BoardWorkspace({
 
   async function handleMoveCard(
     cardId: string,
-    target: { columnId?: string; swimlaneId?: string | null; position?: number }
+    target: { boardId?: string; columnId?: string; swimlaneId?: string | null; position?: number }
   ) {
     markLocalMutation();
     const snapshot = data.cards;
+    const movingToOtherBoard = Boolean(target.boardId && target.boardId !== data.board.id);
+
     setData((prev) => ({
       ...prev,
-      cards: prev.cards.map((c) =>
-        c.id === cardId
-          ? {
-              ...c,
-              ...(target.columnId ? { column_id: target.columnId } : {}),
-              ...(target.swimlaneId !== undefined ? { swimlane_id: target.swimlaneId } : {}),
-              ...(target.position !== undefined ? { position: target.position } : {}),
-            }
-          : c
-      ),
+      cards: movingToOtherBoard
+        ? prev.cards.filter((c) => c.id !== cardId)
+        : prev.cards.map((c) =>
+            c.id === cardId
+              ? {
+                  ...c,
+                  ...(target.columnId ? { column_id: target.columnId } : {}),
+                  ...(target.swimlaneId !== undefined ? { swimlane_id: target.swimlaneId } : {}),
+                  ...(target.position !== undefined ? { position: target.position } : {}),
+                }
+              : c
+          ),
     }));
 
     try {
@@ -375,10 +380,15 @@ export function BoardWorkspace({
         moveCardAction(data.group.id, data.board.id, cardId, target)
       );
       markLocalMutation();
-      setData((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => (c.id === cardId ? updated : c)),
-      }));
+      if (movingToOtherBoard) {
+        const destName = data.boards.find((b) => b.id === target.boardId)?.name ?? "board";
+        showToast(`Moved ticket to ${destName}`);
+      } else {
+        setData((prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => (c.id === cardId ? updated : c)),
+        }));
+      }
     } catch (err) {
       setData((prev) => ({ ...prev, cards: snapshot }));
       showToast(err instanceof Error ? err.message : "Failed to move ticket", "error");
@@ -743,10 +753,32 @@ export function BoardWorkspace({
     markLocalMutation();
     setData((prev) => ({
       ...prev,
-      cards: updated.is_archived
-        ? prev.cards.filter((c) => c.id !== updated.id)
-        : prev.cards.map((c) => (c.id === updated.id ? updated : c)),
+      cards:
+        updated.is_archived || updated.board_id !== prev.board.id
+          ? prev.cards.filter((c) => c.id !== updated.id)
+          : prev.cards.map((c) => (c.id === updated.id ? updated : c)),
     }));
+  }
+
+  function handleOpenCard(id: string) {
+    if (id.startsWith("temp-")) {
+      showToast("Still saving this ticket — open in a second.", "info");
+      return;
+    }
+    setOpenCardId(id);
+    const target = data.cards.find((c) => c.id === id);
+    if (target && target.attachments.some((a) => !a.signed_url)) {
+      void getCardDetailsAction(data.group.id, id)
+        .then((fullCard) => {
+          setData((prev) => ({
+            ...prev,
+            cards: prev.cards.map((c) => (c.id === id ? fullCard : c)),
+          }));
+        })
+        .catch(() => {
+          // Non-fatal if background attachment URL signing fails
+        });
+    }
   }
 
   return (
@@ -1119,13 +1151,7 @@ export function BoardWorkspace({
                 members={data.members}
                 agents={data.agents}
                 groupBy={groupBy}
-                onOpenCard={(id) => {
-                  if (id.startsWith("temp-")) {
-                    showToast("Still saving this ticket — open in a second.", "info");
-                    return;
-                  }
-                  setOpenCardId(id);
-                }}
+                onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
                 onAddColumn={async (name, color, isDone) => {
@@ -1143,17 +1169,14 @@ export function BoardWorkspace({
             {/* Mobile Phone Zero-Horizontal-Scroll Kanban */}
             <div className="md:hidden">
               <MobileKanban
+                groupId={data.group.id}
+                boardId={data.board.id}
+                boards={data.boards}
                 columns={data.columns}
                 swimlanes={data.swimlanes}
                 cards={filteredAndSortedCards}
                 templateCount={data.templates.length}
-                onOpenCard={(id) => {
-                  if (id.startsWith("temp-")) {
-                    showToast("Still saving this ticket — open in a second.", "info");
-                    return;
-                  }
-                  setOpenCardId(id);
-                }}
+                onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
                 onOpenTemplates={() => setTemplatesOpen(true)}
@@ -1167,7 +1190,7 @@ export function BoardWorkspace({
             icsToken={data.board.calendar_ics_token}
             cards={filteredAndSortedCards}
             columns={data.columns}
-            onOpenCard={(id) => setOpenCardId(id)}
+            onOpenCard={handleOpenCard}
             onRefresh={refreshBoard}
             onCardUpdated={handleCardUpdated}
           />
@@ -1188,7 +1211,7 @@ export function BoardWorkspace({
                 {filteredAndSortedCards.map((c) => (
                   <tr
                     key={c.id}
-                    onClick={() => setOpenCardId(c.id)}
+                    onClick={() => handleOpenCard(c.id)}
                     className="hover:bg-[var(--surface-2)]/60 cursor-pointer"
                   >
                     <td className="p-3 font-semibold">{c.title}</td>
@@ -1216,6 +1239,7 @@ export function BoardWorkspace({
         <CardDetailModal
           groupId={data.group.id}
           boardId={data.board.id}
+          boards={data.boards}
           card={activeCard}
           columns={data.columns}
           swimlanes={data.swimlanes}
@@ -1226,6 +1250,10 @@ export function BoardWorkspace({
           onClose={() => setOpenCardId(null)}
           onRefresh={refreshBoard}
           onCardUpdated={handleCardUpdated}
+          onCardMovedToBoard={(moved) => {
+            handleCardUpdated(moved);
+            setOpenCardId(null);
+          }}
           onCategoryCreated={handleCategoryCreated}
           onTemplateCreated={handleTemplateCreated}
         />

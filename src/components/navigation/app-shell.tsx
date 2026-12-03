@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState, useTransition } from "react";
+import React, { useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -10,7 +10,6 @@ import {
   ChevronDown,
   FolderKanban,
   Kanban,
-  Loader2,
   Pencil,
   Plus,
   Settings,
@@ -26,6 +25,7 @@ import {
   renameBoardAction,
 } from "@/app/actions/board-actions";
 import { SignOutButton } from "@/components/auth/sign-out-button";
+import { ThemeHeaderMenu } from "@/components/theme/theme-switcher";
 import { useToast } from "@/components/ui/toast";
 import { getInitials } from "@/lib/utils";
 import type { Board, Group, NotificationItem, Profile } from "@/types/database";
@@ -54,13 +54,7 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const { showToast } = useToast();
-  const [isNavigating, startNavTransition] = useTransition();
-
-  function navigateTo(href: string) {
-    startNavTransition(() => {
-      router.push(href);
-    });
-  }
+  const [hoveredNavHref, setHoveredNavHref] = useState<string | null>(null);
 
   const [notifications, setNotifications] = useState(initialNotifications);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -310,10 +304,8 @@ export function AppShell({
                 >
                   <Link
                     href={`/boards/${b.id}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigateTo(`/boards/${b.id}`);
-                    }}
+                    prefetch={hoveredNavHref === `/boards/${b.id}` ? true : undefined}
+                    onMouseEnter={() => setHoveredNavHref(`/boards/${b.id}`)}
                     className="flex items-center gap-2 flex-1 min-w-0"
                   >
                     <FolderKanban className="h-3.5 w-3.5 shrink-0" />
@@ -354,10 +346,14 @@ export function AppShell({
             </div>
             <Link
               href={`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`}
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo(`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`);
-              }}
+              prefetch={
+                hoveredNavHref === `/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
               className={`flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
                 pathname.startsWith("/calendar")
                   ? "bg-[var(--primary)] text-[var(--primary-fg)]"
@@ -369,10 +365,14 @@ export function AppShell({
             </Link>
             <Link
               href={`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`}
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo(`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`);
-              }}
+              prefetch={
+                hoveredNavHref === `/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
               className={`flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
                 pathname.startsWith("/settings")
                   ? "bg-[var(--primary)] text-[var(--primary-fg)]"
@@ -405,9 +405,6 @@ export function AppShell({
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {isNavigating && (
-          <div className="fixed top-0 inset-x-0 z-50 h-0.5 bg-[var(--primary)] animate-pulse" />
-        )}
         {/* Top Bar (Mobile + Desktop) */}
         <header className="sticky top-0 z-20 h-14 px-3 sm:px-5 border-b border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 md:hidden">
@@ -435,12 +432,6 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2 relative">
-            {isNavigating && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] text-[var(--muted)]">
-                <Loader2 className="h-3 w-3 animate-spin text-[var(--primary)]" />
-                Loading...
-              </span>
-            )}
             {/* Mobile group switcher shortcut */}
             {groups.length > 1 && (
               <select
@@ -456,6 +447,8 @@ export function AppShell({
                 ))}
               </select>
             )}
+
+            <ThemeHeaderMenu />
 
             <button
               type="button"
@@ -534,6 +527,14 @@ export function AppShell({
             </Link>
             <Link
               href={`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`}
+              prefetch={
+                hoveredNavHref === `/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
                 pathname.startsWith("/calendar")
                   ? "text-[var(--primary)]"
@@ -555,6 +556,8 @@ export function AppShell({
             ) : (
               <Link
                 href={defaultBoardHref}
+                prefetch={hoveredNavHref === defaultBoardHref ? true : undefined}
+                onMouseEnter={() => setHoveredNavHref(defaultBoardHref)}
                 className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[var(--muted)]"
               >
                 <Plus className="h-4 w-4" />
@@ -563,6 +566,14 @@ export function AppShell({
             )}
             <Link
               href={`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`}
+              prefetch={
+                hoveredNavHref === `/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
                 pathname.startsWith("/settings")
                   ? "text-[var(--primary)]"

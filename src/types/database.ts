@@ -9,6 +9,7 @@ export interface NotificationPrefs {
   email_on_assign: boolean;
   email_on_mention: boolean;
   daily_digest: boolean;
+  card_color?: string | null;
 }
 
 export interface Profile {

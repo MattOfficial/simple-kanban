@@ -170,7 +170,7 @@ export async function GET() {
       "/api/v1/cards/{cardId}/move": {
         post: {
           operationId: "moveCard",
-          summary: "Move a card to another column and/or swimlane",
+          summary: "Move a card to another board, column, and/or swimlane",
           parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Moved card" } },
         },

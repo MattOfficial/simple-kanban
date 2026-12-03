@@ -573,6 +573,8 @@ export async function moveCard(
   actor: ActorContext,
   cardId: string,
   target: {
+    boardId?: string;
+    boardName?: string;
     columnId?: string;
     columnName?: string;
     swimlaneId?: string | null;
@@ -582,19 +584,46 @@ export async function moveCard(
 ): Promise<CardFull> {
   const existing = await assertCardInGroup(db, cardId, groupId);
 
-  let targetColumnId = target.columnId ?? existing.column_id;
+  let destinationBoardId = existing.board_id;
+  let destinationBoardName = "";
+
+  if (target.boardId || target.boardName) {
+    const { data: groupBoards } = await db
+      .from("boards")
+      .select("id, name")
+      .eq("group_id", groupId)
+      .eq("is_archived", false);
+
+    const matchedBoard = (groupBoards ?? []).find((b) =>
+      target.boardId
+        ? b.id === target.boardId
+        : b.name.toLowerCase() === target.boardName!.trim().toLowerCase()
+    );
+    if (!matchedBoard) {
+      throw new Error(
+        target.boardName
+          ? `Board "${target.boardName}" not found in this group`
+          : "Target board does not belong to this group"
+      );
+    }
+    destinationBoardId = matchedBoard.id;
+    destinationBoardName = matchedBoard.name;
+  }
+
+  const switchingBoards = destinationBoardId !== existing.board_id;
+  let targetColumnId = target.columnId ?? (switchingBoards ? "" : existing.column_id);
   let targetColumnLabel = "";
 
   if (target.columnName) {
     const { data: cols } = await db
       .from("columns")
       .select("id, name")
-      .eq("board_id", existing.board_id);
+      .eq("board_id", destinationBoardId);
     const match = (cols ?? []).find(
       (c) => c.name.toLowerCase() === target.columnName!.trim().toLowerCase()
     );
     if (!match) {
-      throw new Error(`Column "${target.columnName}" not found on this board`);
+      throw new Error(`Column "${target.columnName}" not found on target board`);
     }
     targetColumnId = match.id;
     targetColumnLabel = match.name;
@@ -603,10 +632,23 @@ export async function moveCard(
       .from("columns")
       .select("id, name")
       .eq("id", target.columnId)
-      .eq("board_id", existing.board_id)
+      .eq("board_id", destinationBoardId)
       .maybeSingle();
-    if (!col) throw new Error("Target column does not belong to this board");
+    if (!col) throw new Error("Target column does not belong to the target board");
     targetColumnLabel = col.name;
+  } else if (switchingBoards) {
+    const { data: firstCols } = await db
+      .from("columns")
+      .select("id, name")
+      .eq("board_id", destinationBoardId)
+      .order("position", { ascending: true })
+      .limit(1);
+    const firstCol = firstCols?.[0];
+    if (!firstCol) {
+      throw new Error("Target board has no columns yet. Add at least one column before moving tickets there.");
+    }
+    targetColumnId = firstCol.id;
+    targetColumnLabel = firstCol.name;
   }
 
   let targetSwimlaneId: string | null | undefined = target.swimlaneId;
@@ -617,15 +659,18 @@ export async function moveCard(
       const { data: lanes } = await db
         .from("swimlanes")
         .select("id, name")
-        .eq("board_id", existing.board_id);
+        .eq("board_id", destinationBoardId);
       const laneMatch = (lanes ?? []).find(
         (l) => l.name.toLowerCase() === target.swimlaneName!.trim().toLowerCase()
       );
       if (!laneMatch) {
-        throw new Error(`Swimlane "${target.swimlaneName}" not found on this board`);
+        throw new Error(`Swimlane "${target.swimlaneName}" not found on target board`);
       }
       targetSwimlaneId = laneMatch.id;
     }
+  } else if (switchingBoards && targetSwimlaneId === undefined) {
+    // Do not retain a swimlane ID belonging to the previous board.
+    targetSwimlaneId = null;
   }
 
   let nextPos: number;
@@ -650,6 +695,9 @@ export async function moveCard(
     column_id: targetColumnId,
     position: nextPos,
   };
+  if (switchingBoards) {
+    updatePayload.board_id = destinationBoardId;
+  }
   if (targetSwimlaneId !== undefined) {
     updatePayload.swimlane_id = targetSwimlaneId;
   }
@@ -659,20 +707,26 @@ export async function moveCard(
 
   await logActivity(db, {
     groupId,
-    boardId: existing.board_id,
+    boardId: destinationBoardId,
     cardId,
     actor,
-    action: "card.moved",
-    metadata: { column_id: targetColumnId, column_name: targetColumnLabel },
+    action: switchingBoards ? "card.moved_board" : "card.moved",
+    metadata: {
+      from_board_id: existing.board_id,
+      board_id: destinationBoardId,
+      board_name: destinationBoardName || undefined,
+      column_id: targetColumnId,
+      column_name: targetColumnLabel,
+    },
   });
 
-  if (targetColumnId !== existing.column_id) {
+  if (targetColumnId !== existing.column_id || switchingBoards) {
     await notifyCardMoved(
       db,
       groupId,
       actor,
       cardId,
-      existing.board_id,
+      destinationBoardId,
       existing.title,
       targetColumnId,
       targetColumnLabel || undefined

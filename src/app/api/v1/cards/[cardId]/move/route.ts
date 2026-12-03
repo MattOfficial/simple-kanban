@@ -13,6 +13,8 @@ export async function POST(
   try {
     const { cardId } = await context.params;
     const body = (await request.json()) as {
+      boardId?: string;
+      board?: string;
       columnId?: string;
       column?: string;
       swimlaneId?: string | null;
@@ -21,6 +23,8 @@ export async function POST(
     };
     const db = createAdminClient();
     const moved = await moveCard(db, gate.auth.groupId, gate.actor, cardId, {
+      boardId: body.boardId,
+      boardName: body.board,
       columnId: body.columnId,
       columnName: body.column,
       swimlaneId: body.swimlaneId,

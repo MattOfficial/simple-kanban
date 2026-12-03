@@ -1,9 +1,17 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Calendar as CalendarIcon, ChevronLeft, ChevronRight, Copy, Plus } from "lucide-react";
+import {
+  Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  GripVertical,
+  Plus,
+} from "lucide-react";
 import { updateCardAction } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { getCardTintStyle } from "@/lib/member-colors";
 import { formatScheduledBadge, toLocalDateKey } from "@/lib/utils";
 import type { CardFull, Column } from "@/types/database";
 
@@ -35,6 +43,18 @@ function dateKey(d: Date): string {
   ).padStart(2, "0")}`;
 }
 
+function buildScheduledIso(card: CardFull, targetDateKey: string): string {
+  if (card.has_specific_time && card.scheduled_at) {
+    const prev = new Date(card.scheduled_at);
+    if (!Number.isNaN(prev.getTime())) {
+      const hh = String(prev.getHours()).padStart(2, "0");
+      const mm = String(prev.getMinutes()).padStart(2, "0");
+      return new Date(`${targetDateKey}T${hh}:${mm}:00`).toISOString();
+    }
+  }
+  return new Date(`${targetDateKey}T12:00:00`).toISOString();
+}
+
 export function CalendarView({
   groupId,
   boardId,
@@ -50,6 +70,8 @@ export function CalendarView({
   const [selectedDayKey, setSelectedDayKey] = useState(() => dateKey(new Date()));
   const [schedulePickerCard, setSchedulePickerCard] = useState<CardFull | null>(null);
   const [dragCardId, setDragCardId] = useState<string | null>(null);
+  const [dragOverDayKey, setDragOverDayKey] = useState<string | null>(null);
+  const [dragOverUnscheduled, setDragOverUnscheduled] = useState(false);
 
   const columnMap = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
 
@@ -84,20 +106,59 @@ export function CalendarView({
   const unscheduledCards = useMemo(() => cards.filter((c) => !c.scheduled_at), [cards]);
 
   async function scheduleCardOnDate(card: CardFull, targetDateKey: string) {
-    const iso = new Date(`${targetDateKey}T12:00:00`).toISOString();
-    if (onCardUpdated) {
-      onCardUpdated({ ...card, scheduled_at: iso });
+    const iso = buildScheduledIso(card, targetDateKey);
+    const optimistic: CardFull = { ...card, scheduled_at: iso };
+    onCardUpdated?.(optimistic);
+
+    try {
+      const updated = await updateCardAction(groupId, boardId || card.board_id, card.id, {
+        scheduledAt: iso,
+        hasSpecificTime: card.has_specific_time,
+      });
+      showToast(`Scheduled "${card.title}" on ${targetDateKey}`);
+      if (onCardUpdated) {
+        onCardUpdated(updated);
+      } else {
+        onRefresh();
+      }
+    } catch (err) {
+      onCardUpdated?.(card);
+      showToast(err instanceof Error ? err.message : "Failed to schedule card", "error");
     }
-    const updated = await updateCardAction(groupId, boardId || card.board_id, card.id, {
-      scheduledAt: iso,
-      hasSpecificTime: card.has_specific_time,
-    });
-    showToast(`Scheduled "${card.title}" on ${targetDateKey}`);
-    if (onCardUpdated) {
-      onCardUpdated(updated);
-    } else {
-      onRefresh();
+  }
+
+  async function unscheduleCard(card: CardFull) {
+    if (!card.scheduled_at) return;
+    const optimistic: CardFull = { ...card, scheduled_at: null, has_specific_time: false };
+    onCardUpdated?.(optimistic);
+
+    try {
+      const updated = await updateCardAction(groupId, boardId || card.board_id, card.id, {
+        scheduledAt: null,
+        hasSpecificTime: false,
+      });
+      showToast(`Moved "${card.title}" to unscheduled backlog`);
+      if (onCardUpdated) {
+        onCardUpdated(updated);
+      } else {
+        onRefresh();
+      }
+    } catch (err) {
+      onCardUpdated?.(card);
+      showToast(err instanceof Error ? err.message : "Failed to unschedule card", "error");
     }
+  }
+
+  function handleCardDragStart(e: React.DragEvent, cardId: string) {
+    e.dataTransfer.setData("text/plain", cardId);
+    e.dataTransfer.effectAllowed = "move";
+    setDragCardId(cardId);
+  }
+
+  function handleCardDragEnd() {
+    setDragCardId(null);
+    setDragOverDayKey(null);
+    setDragOverUnscheduled(false);
   }
 
   async function handleCopyIcs() {
@@ -173,19 +234,39 @@ export function CalendarView({
               const inMonth = day.getMonth() === cursor.getMonth();
               const dayCards = cardsByDay.get(k) ?? [];
               const isToday = k === todayKey;
+              const isDropTarget = dragOverDayKey === k;
 
               return (
                 <div
                   key={k}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={async () => {
-                    if (!dragCardId) return;
-                    const found = cards.find((c) => c.id === dragCardId);
-                    setDragCardId(null);
-                    if (found) await scheduleCardOnDate(found, k);
+                  onDragEnter={(e) => {
+                    e.preventDefault();
+                    setDragOverDayKey(k);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverDayKey !== k) setDragOverDayKey(k);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOverDayKey((prev) => (prev === k ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const droppedId = e.dataTransfer.getData("text/plain") || dragCardId;
+                    handleCardDragEnd();
+                    if (!droppedId) return;
+                    const found = cards.find((c) => c.id === droppedId);
+                    if (found) void scheduleCardOnDate(found, k);
                   }}
                   className={`min-h-[120px] border-b border-r border-[var(--border)] p-1.5 space-y-1 transition ${
-                    inMonth ? "bg-[var(--surface)]" : "bg-[var(--surface-2)]/40 opacity-60"
+                    isDropTarget
+                      ? "bg-[var(--primary-soft)] ring-2 ring-inset ring-[var(--primary)]"
+                      : inMonth
+                      ? "bg-[var(--surface)]"
+                      : "bg-[var(--surface-2)]/40 opacity-60"
                   }`}
                 >
                   <div className="flex items-center justify-between px-1">
@@ -201,20 +282,25 @@ export function CalendarView({
                   <div className="space-y-1">
                     {dayCards.map((c) => {
                       const col = columnMap.get(c.column_id);
+                      const tint = getCardTintStyle(c.assignees, "compact");
                       return (
                         <div
                           key={c.id}
                           draggable
-                          onDragStart={() => setDragCardId(c.id)}
+                          onDragStart={(e) => handleCardDragStart(e, c.id)}
+                          onDragEnd={handleCardDragEnd}
                           onClick={() => onOpenCard(c.id)}
-                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] hover:border-[var(--primary)] space-y-0.5"
+                          style={tint}
+                          className={`cursor-grab active:cursor-grabbing select-none rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] hover:border-[var(--primary)] space-y-0.5 transition ${
+                            dragCardId === c.id ? "opacity-45" : ""
+                          }`}
                         >
                           <div className="font-semibold truncate">{c.title}</div>
                           <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
                             <span className="truncate">{col?.name}</span>
-                            {c.has_specific_time && (
+                            {c.has_specific_time && c.scheduled_at && (
                               <span>
-                                {new Date(c.scheduled_at!).toLocaleTimeString("en-US", {
+                                {new Date(c.scheduled_at).toLocaleTimeString("en-US", {
                                   hour: "numeric",
                                   minute: "2-digit",
                                 })}
@@ -232,16 +318,44 @@ export function CalendarView({
         </div>
 
         {/* Unscheduled Backlog Drawer */}
-        <aside className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-3">
+        <aside
+          onDragEnter={(e) => {
+            e.preventDefault();
+            setDragOverUnscheduled(true);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            if (!dragOverUnscheduled) setDragOverUnscheduled(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setDragOverUnscheduled(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const droppedId = e.dataTransfer.getData("text/plain") || dragCardId;
+            handleCardDragEnd();
+            if (!droppedId) return;
+            const found = cards.find((c) => c.id === droppedId);
+            if (found && found.scheduled_at) void unscheduleCard(found);
+          }}
+          className={`rounded-2xl border p-3 space-y-3 transition ${
+            dragOverUnscheduled
+              ? "border-[var(--primary)] bg-[var(--primary-soft)] ring-2 ring-[var(--primary)]/40"
+              : "border-[var(--border)] bg-[var(--surface)]"
+          }`}
+        >
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
               Unscheduled ({unscheduledCards.length})
             </h3>
             <p className="text-[11px] text-[var(--muted)] mt-0.5">
-              Drag any ticket onto a day cell, or click to schedule.
+              Drag any ticket onto a day cell, or click Schedule.
             </p>
           </div>
-          <div className="space-y-2 max-h-[600px] overflow-y-auto">
+          <div className="space-y-2 max-h-[600px] overflow-y-auto pr-0.5">
             {unscheduledCards.length === 0 ? (
               <div className="text-xs text-[var(--muted)] py-4 text-center">
                 All tickets are scheduled!
@@ -249,25 +363,33 @@ export function CalendarView({
             ) : (
               unscheduledCards.map((c) => {
                 const col = columnMap.get(c.column_id);
+                const tint = getCardTintStyle(c.assignees, "compact");
                 return (
                   <div
                     key={c.id}
                     draggable
-                    onDragStart={() => setDragCardId(c.id)}
-                    className="cursor-grab rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 space-y-1.5 hover:border-[var(--primary)]"
+                    onDragStart={(e) => handleCardDragStart(e, c.id)}
+                    onDragEnd={handleCardDragEnd}
+                    onClick={() => onOpenCard(c.id)}
+                    style={tint}
+                    className={`cursor-grab active:cursor-grabbing select-none rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 space-y-1.5 hover:border-[var(--primary)] transition ${
+                      dragCardId === c.id ? "opacity-45" : ""
+                    }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onOpenCard(c.id)}
-                      className="text-left text-xs font-semibold hover:text-[var(--primary)] block w-full"
-                    >
-                      {c.title}
-                    </button>
-                    <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
+                    <div className="flex items-start gap-1.5">
+                      <GripVertical className="h-3.5 w-3.5 text-[var(--muted)] shrink-0 mt-0.5" />
+                      <span className="text-left text-xs font-semibold hover:text-[var(--primary)] block flex-1">
+                        {c.title}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--muted)] pl-5">
                       <span>{col?.name ?? "Unassigned"}</span>
                       <button
                         type="button"
-                        onClick={() => setSchedulePickerCard(c)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSchedulePickerCard(c);
+                        }}
                         className="text-[var(--primary)] font-medium hover:underline"
                       >
                         Schedule
@@ -325,10 +447,12 @@ export function CalendarView({
           ) : (
             (cardsByDay.get(selectedDayKey) ?? []).map((c) => {
               const col = columnMap.get(c.column_id);
+              const tint = getCardTintStyle(c.assignees, "compact");
               return (
                 <div
                   key={c.id}
                   onClick={() => onOpenCard(c.id)}
+                  style={tint}
                   className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
@@ -367,6 +491,7 @@ export function CalendarView({
             {unscheduledCards.slice(0, 8).map((c) => (
               <div
                 key={c.id}
+                style={getCardTintStyle(c.assignees, "compact")}
                 className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex items-center justify-between gap-2"
               >
                 <button
@@ -407,8 +532,9 @@ export function CalendarView({
               defaultValue={selectedDayKey}
               onChange={async (e) => {
                 if (!e.target.value) return;
-                await scheduleCardOnDate(schedulePickerCard, e.target.value);
+                const targetCard = schedulePickerCard;
                 setSchedulePickerCard(null);
+                await scheduleCardOnDate(targetCard, e.target.value);
               }}
               className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
             />

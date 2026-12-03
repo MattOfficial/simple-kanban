@@ -14,6 +14,7 @@ import {
   KeyRound,
   Loader2,
   MessageSquare,
+  Palette,
   Plus,
   RefreshCw,
   Send,
@@ -41,11 +42,14 @@ import {
   syncTelegramFromBotAction,
   testTelegramAction,
   updateGroupTelegramAction,
+  updateMemberCardColorAction,
   updateMemberTelegramUsernameAction,
 } from "@/app/actions/board-actions";
 import { SignOutButton } from "@/components/auth/sign-out-button";
 import { AppShell } from "@/components/navigation/app-shell";
+import { ThemeGallery } from "@/components/theme/theme-switcher";
 import { useToast } from "@/components/ui/toast";
+import { getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
 import type { DetectedTelegramChat, TelegramDiagnostics } from "@/lib/notifications/dispatch";
 import { formatBytes } from "@/lib/utils";
 import type {
@@ -95,6 +99,35 @@ export function SettingsClient({
   const router = useRouter();
   const { showToast } = useToast();
 
+  // Local synced entity state so Settings mutations update instantaneously without slow full SSR reloads
+  const [membersList, setMembersList] = useState<GroupMember[]>(members);
+  const [agentsList, setAgentsList] = useState<AgentIdentity[]>(agents);
+  const [categoriesList, setCategoriesList] = useState<Category[]>(categories);
+  const [labelsList, setLabelsList] = useState<Label[]>(labels);
+  const [templatesList, setTemplatesList] = useState<CardTemplate[]>(templates);
+
+  const [prevPropsSnapshot, setPrevPropsSnapshot] = useState({
+    members,
+    agents,
+    categories,
+    labels,
+    templates,
+  });
+  if (
+    members !== prevPropsSnapshot.members ||
+    agents !== prevPropsSnapshot.agents ||
+    categories !== prevPropsSnapshot.categories ||
+    labels !== prevPropsSnapshot.labels ||
+    templates !== prevPropsSnapshot.templates
+  ) {
+    setPrevPropsSnapshot({ members, agents, categories, labels, templates });
+    setMembersList(members);
+    setAgentsList(agents);
+    setCategoriesList(categories);
+    setLabelsList(labels);
+    setTemplatesList(templates);
+  }
+
   // Profile & Notification state
   const [displayName, setDisplayName] = useState(profile.display_name);
   const [telegramChatId, setTelegramChatId] = useState(profile.telegram_chat_id ?? "");
@@ -122,12 +155,13 @@ export function SettingsClient({
   const [memberSubmitting, setMemberSubmitting] = useState(false);
   const [memberHandleDrafts, setMemberHandleDrafts] = useState<Record<string, string>>({});
   const [savingMemberHandleId, setSavingMemberHandleId] = useState<string | null>(null);
+  const [savingMemberColorId, setSavingMemberColorId] = useState<string | null>(null);
   const [groupTgChatId, setGroupTgChatId] = useState(activeGroup.telegram_group_chat_id ?? "");
 
   const isGroupAdmin = useMemo(() => {
-    const me = members.find((m) => m.user_id === profile.id);
+    const me = membersList.find((m) => m.user_id === profile.id);
     return me?.role === "owner" || me?.role === "admin";
-  }, [members, profile.id]);
+  }, [membersList, profile.id]);
 
   async function handleCheckBotStatus() {
     setLoadingDiag(true);
@@ -220,14 +254,6 @@ export function SettingsClient({
   const [labelName, setLabelName] = useState("");
   const [labelColor, setLabelColor] = useState("#6366f1");
   const [deletingTagKey, setDeletingTagKey] = useState<string | null>(null);
-  const [removedTagKeys, setRemovedTagKeys] = useState<string[]>([]);
-
-  const visibleCategories = categories.filter(
-    (cat) => !removedTagKeys.includes(`category:${cat.id}`)
-  );
-  const visibleLabels = labels.filter(
-    (lb) => !removedTagKeys.includes(`label:${lb.id}`)
-  );
 
   async function handleDeleteTaxonomy(kind: "category" | "label", id: string, name: string) {
     const key = `${kind}:${id}`;
@@ -236,11 +262,11 @@ export function SettingsClient({
     try {
       if (kind === "category") {
         await deleteCategoryAction(activeGroup.id, id);
+        setCategoriesList((prev) => prev.filter((c) => c.id !== id));
       } else {
         await deleteLabelAction(activeGroup.id, id);
+        setLabelsList((prev) => prev.filter((l) => l.id !== id));
       }
-      setRemovedTagKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
-      router.refresh();
       showToast(`Deleted ${kind} "${name}"`);
     } catch (err) {
       showToast(
@@ -337,7 +363,7 @@ export function SettingsClient({
                 const res = await createAgentTokenAction(activeGroup.id, agentName, agentRole);
                 setRevealedToken(res.rawToken);
                 setAgentName("");
-                router.refresh();
+                setAgentsList((prev) => [...prev, res.agent]);
                 showToast(`Created AI agent "${res.agent.name}"`);
               } catch (err) {
                 showToast(err instanceof Error ? err.message : "Failed to create token", "error");
@@ -396,12 +422,12 @@ export function SettingsClient({
 
           {/* Active Agent Identities */}
           <div className="space-y-2">
-            {agents.length === 0 ? (
+            {agentsList.length === 0 ? (
               <div className="text-xs text-[var(--muted)]">
                 No AI agents configured yet. Create one above to connect GPT 6.2.
               </div>
             ) : (
-              agents.map((ag) => (
+              agentsList.map((ag) => (
                 <div
                   key={ag.id}
                   className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs"
@@ -425,7 +451,7 @@ export function SettingsClient({
                     type="button"
                     onClick={async () => {
                       await revokeAgentTokenAction(activeGroup.id, ag.id);
-                      router.refresh();
+                      setAgentsList((prev) => prev.filter((item) => item.id !== ag.id));
                       showToast(`Revoked ${ag.name}`);
                     }}
                     className="px-2.5 py-1 rounded-lg border border-[var(--danger)]/40 text-[var(--danger)] hover:bg-[var(--danger)]/10 text-xs"
@@ -488,6 +514,20 @@ export function SettingsClient({
               </div>
             </div>
           </div>
+        </section>
+
+        {/* Appearance & Color Themes */}
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Palette className="h-4 w-4 text-[var(--primary)]" />
+              <h2 className="text-sm font-semibold">Appearance &amp; Color Themes</h2>
+            </div>
+            <span className="text-[11px] text-[var(--muted)]">
+              Saved locally in this browser
+            </span>
+          </div>
+          <ThemeGallery />
         </section>
 
         {/* 2. Profile & Notifications (In-App + Telegram + Gmail SMTP) */}
@@ -649,6 +689,59 @@ export function SettingsClient({
                 Personal DMs alert you when a teammate or AI agent (GPT 6.2) assigns, mentions, or moves your ticket. To receive alerts for all activity (including your own moves/assignments), link a Shared Group Chat below.
               </p>
 
+              <div className="space-y-1.5 pt-2 border-t border-[var(--border)]/60">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--muted)]">
+                    Your Card Tint Color
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPrefs((p) => ({ ...p, card_color: null }))}
+                    className={`text-[11px] px-2 py-0.5 rounded-md border ${
+                      !prefs.card_color
+                        ? "border-[var(--primary)] bg-[var(--primary-soft)] font-semibold"
+                        : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    Auto
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {USER_COLOR_PALETTE.map((hex) => {
+                    const effective =
+                      prefs.card_color ??
+                      getUserCardColor({ ...profile, notification_prefs: prefs });
+                    const active = effective.toLowerCase() === hex.toLowerCase();
+                    return (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setPrefs((p) => ({ ...p, card_color: hex }))}
+                        title={hex}
+                        aria-label={`Select card color ${hex}`}
+                        style={{ backgroundColor: hex }}
+                        className={`h-6 w-6 rounded-full border-2 transition ${
+                          active ? "border-[var(--fg)] scale-110" : "border-transparent opacity-80 hover:opacity-100"
+                        }`}
+                      />
+                    );
+                  })}
+                  <input
+                    type="color"
+                    aria-label="Custom card tint color"
+                    value={
+                      prefs.card_color ??
+                      getUserCardColor({ ...profile, notification_prefs: prefs })
+                    }
+                    onChange={(e) => setPrefs((p) => ({ ...p, card_color: e.target.value }))}
+                    className="h-7 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 cursor-pointer"
+                  />
+                </div>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Tickets assigned to you get a subtle tint in this color. Click Save Preferences to persist.
+                </p>
+              </div>
+
               <button
                 type="button"
                 disabled={savingProfile}
@@ -661,8 +754,24 @@ export function SettingsClient({
                       telegramUsername: telegramUsername.trim() || null,
                       notificationPrefs: prefs,
                     });
-                    router.refresh();
-                    showToast("Saved notification settings");
+                    setMembersList((prev) =>
+                      prev.map((m) =>
+                        m.user_id === profile.id && m.profile
+                          ? {
+                              ...m,
+                              profile: {
+                                ...m.profile,
+                                display_name: displayName.trim() || m.profile.display_name,
+                                telegram_chat_id: telegramChatId.trim() || null,
+                                telegram_username:
+                                  telegramUsername.trim().replace(/^@+/, "") || null,
+                                notification_prefs: prefs,
+                              },
+                            }
+                          : m
+                      )
+                    );
+                    showToast("Saved profile & notification settings");
                   } catch (err) {
                     showToast(err instanceof Error ? err.message : "Failed to save", "error");
                   } finally {
@@ -841,12 +950,14 @@ export function SettingsClient({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-            {members.map((m) => {
+            {membersList.map((m) => {
               const savedHandle = m.profile?.telegram_username ?? "";
               const draftHandle =
                 memberHandleDrafts[m.user_id] !== undefined
                   ? memberHandleDrafts[m.user_id]
                   : savedHandle;
+              const memberColor = m.profile ? getUserCardColor(m.profile) : "#6366f1";
+              const isCustomColor = Boolean(m.profile?.notification_prefs?.card_color);
               return (
                 <div
                   key={m.user_id}
@@ -855,6 +966,11 @@ export function SettingsClient({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: memberColor }}
+                          title={isCustomColor ? `Custom tint: ${memberColor}` : `Auto tint: ${memberColor}`}
+                        />
                         <span>{m.profile?.display_name}</span>
                         {savedHandle && (
                           <span className="text-[11px] font-medium text-[var(--primary)]">
@@ -872,54 +988,186 @@ export function SettingsClient({
                   </div>
 
                   {isGroupAdmin && (
-                    <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--border)]/60">
-                      <input
-                        type="text"
-                        value={draftHandle}
-                        onChange={(e) =>
-                          setMemberHandleDrafts((prev) => ({
-                            ...prev,
-                            [m.user_id]: e.target.value,
-                          }))
-                        }
-                        placeholder="Telegram @username (for group pings)"
-                        className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px]"
-                      />
-                      <button
-                        type="button"
-                        disabled={savingMemberHandleId === m.user_id}
-                        onClick={async () => {
-                          setSavingMemberHandleId(m.user_id);
-                          try {
-                            const updated = await updateMemberTelegramUsernameAction(
-                              activeGroup.id,
-                              m.user_id,
-                              draftHandle.trim() || null
-                            );
+                    <>
+                      <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--border)]/60">
+                        <input
+                          type="text"
+                          value={draftHandle}
+                          onChange={(e) =>
                             setMemberHandleDrafts((prev) => ({
                               ...prev,
-                              [m.user_id]: updated.telegram_username ?? "",
-                            }));
-                            router.refresh();
-                            showToast(
-                              updated.telegram_username
-                                ? `Saved @${updated.telegram_username} for ${m.profile?.display_name}`
-                                : `Cleared Telegram username for ${m.profile?.display_name}`
-                            );
-                          } catch (err) {
-                            showToast(
-                              err instanceof Error ? err.message : "Failed to save handle",
-                              "error"
-                            );
-                          } finally {
-                            setSavingMemberHandleId(null);
+                              [m.user_id]: e.target.value,
+                            }))
                           }
-                        }}
-                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)] disabled:opacity-50"
-                      >
-                        {savingMemberHandleId === m.user_id ? "Saving..." : "Save @"}
-                      </button>
-                    </div>
+                          placeholder="Telegram @username (for group pings)"
+                          className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={savingMemberHandleId === m.user_id}
+                          onClick={async () => {
+                            setSavingMemberHandleId(m.user_id);
+                            try {
+                              const updated = await updateMemberTelegramUsernameAction(
+                                activeGroup.id,
+                                m.user_id,
+                                draftHandle.trim() || null
+                              );
+                              setMemberHandleDrafts((prev) => ({
+                                ...prev,
+                                [m.user_id]: updated.telegram_username ?? "",
+                              }));
+                              setMembersList((prev) =>
+                                prev.map((row) =>
+                                  row.user_id === m.user_id && row.profile
+                                    ? {
+                                        ...row,
+                                        profile: {
+                                          ...row.profile,
+                                          telegram_username: updated.telegram_username,
+                                        },
+                                      }
+                                    : row
+                                )
+                              );
+                              showToast(
+                                updated.telegram_username
+                                  ? `Saved @${updated.telegram_username} for ${m.profile?.display_name}`
+                                  : `Cleared Telegram username for ${m.profile?.display_name}`
+                              );
+                            } catch (err) {
+                              showToast(
+                                err instanceof Error ? err.message : "Failed to save handle",
+                                "error"
+                              );
+                            } finally {
+                              setSavingMemberHandleId(null);
+                            }
+                          }}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                        >
+                          {savingMemberHandleId === m.user_id ? "Saving..." : "Save @"}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[10px] text-[var(--muted)] mr-0.5">Card tint:</span>
+                        {USER_COLOR_PALETTE.slice(0, 6).map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            disabled={savingMemberColorId === m.user_id}
+                            title={`Set color ${hex}`}
+                            style={{ backgroundColor: hex }}
+                            onClick={async () => {
+                              setSavingMemberColorId(m.user_id);
+                              try {
+                                const updatedProfile = await updateMemberCardColorAction(
+                                  activeGroup.id,
+                                  m.user_id,
+                                  hex
+                                );
+                                setMembersList((prev) =>
+                                  prev.map((row) =>
+                                    row.user_id === m.user_id
+                                      ? { ...row, profile: updatedProfile }
+                                      : row
+                                  )
+                                );
+                                if (m.user_id === profile.id) {
+                                  setPrefs(updatedProfile.notification_prefs);
+                                }
+                                showToast(`Updated tint color for ${m.profile?.display_name}`);
+                              } catch (err) {
+                                showToast(
+                                  err instanceof Error ? err.message : "Failed to save color",
+                                  "error"
+                                );
+                              } finally {
+                                setSavingMemberColorId(null);
+                              }
+                            }}
+                            className={`h-4 w-4 rounded-full border transition ${
+                              memberColor.toLowerCase() === hex.toLowerCase()
+                                ? "border-[var(--fg)] scale-110"
+                                : "border-transparent opacity-75 hover:opacity-100"
+                            }`}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          aria-label={`Custom card color for ${m.profile?.display_name ?? "member"}`}
+                          disabled={savingMemberColorId === m.user_id}
+                          value={memberColor}
+                          onChange={async (e) => {
+                            const nextHex = e.target.value;
+                            setSavingMemberColorId(m.user_id);
+                            try {
+                              const updatedProfile = await updateMemberCardColorAction(
+                                activeGroup.id,
+                                m.user_id,
+                                nextHex
+                              );
+                              setMembersList((prev) =>
+                                prev.map((row) =>
+                                  row.user_id === m.user_id
+                                    ? { ...row, profile: updatedProfile }
+                                    : row
+                                )
+                              );
+                              if (m.user_id === profile.id) {
+                                setPrefs(updatedProfile.notification_prefs);
+                              }
+                            } catch (err) {
+                              showToast(
+                                err instanceof Error ? err.message : "Failed to save color",
+                                "error"
+                              );
+                            } finally {
+                              setSavingMemberColorId(null);
+                            }
+                          }}
+                          className="h-5 w-6 rounded border border-[var(--border)] bg-[var(--surface)] p-0 cursor-pointer"
+                        />
+                        {isCustomColor && (
+                          <button
+                            type="button"
+                            disabled={savingMemberColorId === m.user_id}
+                            onClick={async () => {
+                              setSavingMemberColorId(m.user_id);
+                              try {
+                                const updatedProfile = await updateMemberCardColorAction(
+                                  activeGroup.id,
+                                  m.user_id,
+                                  null
+                                );
+                                setMembersList((prev) =>
+                                  prev.map((row) =>
+                                    row.user_id === m.user_id
+                                      ? { ...row, profile: updatedProfile }
+                                      : row
+                                  )
+                                );
+                                if (m.user_id === profile.id) {
+                                  setPrefs(updatedProfile.notification_prefs);
+                                }
+                                showToast(`Reset card tint to auto for ${m.profile?.display_name}`);
+                              } catch (err) {
+                                showToast(
+                                  err instanceof Error ? err.message : "Failed to reset color",
+                                  "error"
+                                );
+                              } finally {
+                                setSavingMemberColorId(null);
+                              }
+                            }}
+                            className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            Auto
+                          </button>
+                        )}
+                      </div>
+                    </>
                   )}
                 </div>
               );
@@ -1191,15 +1439,15 @@ export function SettingsClient({
             {/* Categories */}
             <div className="space-y-2">
               <div className="text-xs font-semibold text-[var(--muted)]">
-                Categories ({visibleCategories.length})
+                Categories ({categoriesList.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {visibleCategories.length === 0 && (
+                {categoriesList.length === 0 && (
                   <span className="text-[11px] text-[var(--muted)]">
                     No categories yet (e.g., Sponsorship, Tutorial, Vlog, Ad Read).
                   </span>
                 )}
-                {visibleCategories.map((cat) => (
+                {categoriesList.map((cat) => (
                   <span
                     key={cat.id}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
@@ -1237,9 +1485,11 @@ export function SettingsClient({
                   e.preventDefault();
                   if (!catName.trim()) return;
                   try {
-                    await createCategoryAction(activeGroup.id, catName, catColor);
+                    const created = await createCategoryAction(activeGroup.id, catName, catColor);
                     setCatName("");
-                    router.refresh();
+                    setCategoriesList((prev) =>
+                      [...prev, created].sort((a, b) => a.name.localeCompare(b.name))
+                    );
                     showToast("Created category");
                   } catch (err) {
                     showToast(
@@ -1277,15 +1527,15 @@ export function SettingsClient({
             <div className="space-y-2 pt-3 border-t border-[var(--border)]">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
                 <Tag className="h-3.5 w-3.5" />
-                Labels ({visibleLabels.length})
+                Labels ({labelsList.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {visibleLabels.length === 0 && (
+                {labelsList.length === 0 && (
                   <span className="text-[11px] text-[var(--muted)]">
                     No labels yet (e.g., IG Reel, YT Short).
                   </span>
                 )}
-                {visibleLabels.map((lb) => (
+                {labelsList.map((lb) => (
                   <span
                     key={lb.id}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
@@ -1319,9 +1569,11 @@ export function SettingsClient({
                   e.preventDefault();
                   if (!labelName.trim()) return;
                   try {
-                    await createLabelAction(activeGroup.id, labelName, labelColor);
+                    const created = await createLabelAction(activeGroup.id, labelName, labelColor);
                     setLabelName("");
-                    router.refresh();
+                    setLabelsList((prev) =>
+                      [...prev, created].sort((a, b) => a.name.localeCompare(b.name))
+                    );
                     showToast("Created label");
                   } catch (err) {
                     showToast(
@@ -1358,12 +1610,12 @@ export function SettingsClient({
             {boards.length > 0 && (
               <div className="space-y-3 pt-3 border-t border-[var(--border)] text-xs">
                 <div className="font-semibold text-[var(--muted)]">
-                  Card Templates ({templates.length} saved) — or manage directly inside any Board&apos;s Templates modal
+                  Card Templates ({templatesList.length} saved) — or manage directly inside any Board&apos;s Templates modal
                 </div>
 
-                {templates.length > 0 && (
+                {templatesList.length > 0 && (
                   <div className="space-y-1.5">
-                    {templates.map((tpl) => {
+                    {templatesList.map((tpl) => {
                       const bName = boards.find((b) => b.id === tpl.board_id)?.name ?? "Board";
                       return (
                         <div
@@ -1382,7 +1634,7 @@ export function SettingsClient({
                             onClick={async () => {
                               try {
                                 await deleteTemplateAction(activeGroup.id, tpl.id);
-                                router.refresh();
+                                setTemplatesList((prev) => prev.filter((item) => item.id !== tpl.id));
                                 showToast(`Deleted template "${tpl.name}"`);
                               } catch (err) {
                                 showToast(
@@ -1432,7 +1684,7 @@ export function SettingsClient({
                         .map((l) => l.trim())
                         .filter(Boolean);
 
-                      await createTemplateAction(activeGroup.id, {
+                      const created = await createTemplateAction(activeGroup.id, {
                         boardId: tplBoardId,
                         name: tplName,
                         defaultDescription: tplDesc,
@@ -1444,7 +1696,7 @@ export function SettingsClient({
                       });
                       setTplName("");
                       setTplDesc("");
-                      router.refresh();
+                      setTemplatesList((prev) => [...prev, created]);
                       showToast("Created card template");
                     } catch (err) {
                       showToast(
