@@ -18,12 +18,24 @@ import {
   isValidTelegramButtonUrl,
 } from "@/lib/notifications/dispatch";
 import {
+  archiveFinishedCards,
   createCard,
+  deleteCardPermanently,
   moveCard,
+  restoreCard,
   saveCardAsTemplate,
   searchCards,
   updateCard,
 } from "@/lib/services/card-service";
+import {
+  autoArchiveExpiredCardsForGroup,
+  autoArchiveExpiredCardsGlobal,
+} from "@/lib/services/archive-service";
+import {
+  getAutoArchiveInfo,
+  isCardDueForAutoArchive,
+  isCardFinished,
+} from "@/lib/finished-tickets";
 import { getCardTintStyle, getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
 import {
   assertUniqueBoardName,
@@ -220,7 +232,7 @@ function createMockSupabase() {
         return builder;
       },
       not(col: string, _op: string, val: unknown) {
-        filters.push((r) => r[col] !== val);
+        filters.push((r) => (r[col] ?? null) !== val);
         return builder;
       },
       order() {
@@ -265,6 +277,15 @@ function createMockSupabase() {
             error: null,
           };
         }
+        if (table === "cards") {
+          return {
+            data: matched.map((c) => ({
+              ...c,
+              boards: tables.boards.find((b) => b.id === c.board_id) ?? null,
+            })),
+            error: null,
+          };
+        }
         return { data: matched, error: null };
       }
 
@@ -276,6 +297,7 @@ function createMockSupabase() {
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
             is_archived: false,
+            ...(table === "cards" ? { completed_at: null, archived_at: null } : {}),
             ...item,
           };
           list.push(row);
@@ -307,16 +329,22 @@ function createMockSupabase() {
     return builder;
   }
 
+  const removedStoragePaths: string[] = [];
+
   const client = {
     from: (table: string) => makeBuilder(table),
     storage: {
       from: () => ({
         createSignedUrls: async () => ({ data: [] }),
+        remove: async (paths: string[]) => {
+          removedStoragePaths.push(...paths);
+          return { data: [], error: null };
+        },
       }),
     },
   } as unknown as SupabaseClient;
 
-  return { client, groupId, boardId, tables };
+  return { client, groupId, boardId, tables, removedStoragePaths };
 }
 
 async function callMcpJsonRpc(
@@ -931,5 +959,254 @@ describe("Self-Documenting Remote MCP Server", () => {
     for (const preset of THEME_PRESETS) {
       expect(css).toContain(`[data-theme="${preset.id}"]`);
     }
+  });
+
+  it("computes finished state and 7-day auto-archive countdown boundaries", () => {
+    const now = new Date("2026-12-05T12:00:00Z");
+
+    expect(
+      isCardFinished({ completed_at: null }, { is_done_column: false })
+    ).toBe(false);
+    expect(
+      isCardFinished({ completed_at: null }, { is_done_column: true })
+    ).toBe(true);
+    expect(
+      isCardFinished({ completed_at: "2026-12-05T10:00:00Z" }, { is_done_column: false })
+    ).toBe(true);
+
+    expect(getAutoArchiveInfo(null, now)).toBeNull();
+
+    const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const info5d = getAutoArchiveInfo(twoDaysAgo, now);
+    expect(info5d?.isExpired).toBe(false);
+    expect(info5d?.daysRemaining).toBe(5);
+    expect(info5d?.shortLabel).toBe("5d left");
+
+    const sixDaysTwelveHoursAgo = new Date(
+      now.getTime() - (6 * 24 + 12) * 60 * 60 * 1000
+    ).toISOString();
+    const info12h = getAutoArchiveInfo(sixDaysTwelveHoursAgo, now);
+    expect(info12h?.isExpired).toBe(false);
+    expect(info12h?.shortLabel).toBe("12h left");
+    expect(isCardDueForAutoArchive({ is_archived: false, completed_at: sixDaysTwelveHoursAgo }, now)).toBe(
+      false
+    );
+
+    const exactSevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const infoExpired = getAutoArchiveInfo(exactSevenDaysAgo, now);
+    expect(infoExpired?.isExpired).toBe(true);
+    expect(isCardDueForAutoArchive({ is_archived: false, completed_at: exactSevenDaysAgo }, now)).toBe(
+      true
+    );
+    expect(isCardDueForAutoArchive({ is_archived: true, completed_at: exactSevenDaysAgo }, now)).toBe(
+      false
+    );
+  });
+
+  it("tracks completion timestamps, auto-archives after 7 days, restores without immediate re-archive, and cleans up deleted cards", async () => {
+    const { client, tables, groupId, boardId, removedStoragePaths } = createMockSupabase();
+    const actor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Owner",
+    };
+
+    const editingCol = await createColumn(client, groupId, actor, {
+      boardId,
+      name: "Editing",
+      isDoneColumn: false,
+    });
+    const publishedCol = await createColumn(client, groupId, actor, {
+      boardId,
+      name: "Published",
+      isDoneColumn: true,
+    });
+
+    // 1. Card created in active column has no completed_at; moving to Done sets it; moving back clears it
+    const activeCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: editingCol.id,
+      title: "Reel in Progress",
+    });
+    expect(activeCard.completed_at).toBeNull();
+
+    const movedToDone = await moveCard(client, groupId, actor, activeCard.id, {
+      columnId: publishedCol.id,
+    });
+    expect(movedToDone.completed_at).not.toBeNull();
+
+    const reopenedByMove = await moveCard(client, groupId, actor, activeCard.id, {
+      columnId: editingCol.id,
+    });
+    expect(reopenedByMove.completed_at).toBeNull();
+
+    // 2. Card finished manually in an active column sets completed_at and can be reopened
+    const finishedInEditing = await updateCard(client, groupId, actor, activeCard.id, {
+      isCompleted: true,
+    });
+    expect(finishedInEditing.completed_at).not.toBeNull();
+
+    const reopenedExplicitly = await updateCard(client, groupId, actor, activeCard.id, {
+      isCompleted: false,
+    });
+    expect(reopenedExplicitly.completed_at).toBeNull();
+
+    // 3. Toggling a column's isDoneColumn backfills completed_at on active cards in that column
+    const readyCol = await createColumn(client, groupId, actor, {
+      boardId,
+      name: "Ready",
+      isDoneColumn: false,
+    });
+    const readyCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: readyCol.id,
+      title: "Ready Card",
+    });
+    expect(readyCard.completed_at).toBeNull();
+
+    await updateColumn(client, groupId, readyCol.id, { isDoneColumn: true });
+    expect(tables.cards.find((c) => c.id === readyCard.id)?.completed_at).not.toBeNull();
+
+    await updateColumn(client, groupId, readyCol.id, { isDoneColumn: false });
+    expect(tables.cards.find((c) => c.id === readyCard.id)?.completed_at).toBeNull();
+
+    // 4. 7-day auto-archive sweeps expired finished cards while keeping recent finished cards active
+    const recentDoneCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: publishedCol.id,
+      title: "Published 2 Days Ago",
+    });
+    const twoDaysAgoIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const recentRow = tables.cards.find((c) => c.id === recentDoneCard.id)!;
+    recentRow.completed_at = twoDaysAgoIso;
+
+    const oldDoneCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: publishedCol.id,
+      title: "Published 8 Days Ago",
+    });
+    const eightDaysAgoIso = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const oldRow = tables.cards.find((c) => c.id === oldDoneCard.id)!;
+    oldRow.completed_at = eightDaysAgoIso;
+
+    // searchCards (active view) automatically sweeps expired finished cards
+    const activeSearch = await searchCards(client, groupId, { boardId });
+    expect(activeSearch.map((c) => c.id)).toContain(recentDoneCard.id);
+    expect(activeSearch.map((c) => c.id)).not.toContain(oldDoneCard.id);
+
+    const archivedOldRow = tables.cards.find((c) => c.id === oldDoneCard.id)!;
+    expect(archivedOldRow.is_archived).toBe(true);
+    expect(archivedOldRow.archived_at).not.toBeNull();
+
+    const archiveSearch = await searchCards(client, groupId, { boardId, includeArchived: true });
+    expect(archiveSearch.map((c) => c.id)).toContain(oldDoneCard.id);
+
+    // 5. Restoring an expired card back to a Done column resets its 7-day timer so it does not re-archive immediately
+    const restoredToDone = await restoreCard(client, groupId, actor, oldDoneCard.id, {
+      columnId: publishedCol.id,
+    });
+    expect(restoredToDone.is_archived).toBe(false);
+    expect(restoredToDone.archived_at).toBeNull();
+    expect(restoredToDone.completed_at).not.toBe(eightDaysAgoIso);
+    expect(
+      isCardDueForAutoArchive({
+        is_archived: restoredToDone.is_archived,
+        completed_at: restoredToDone.completed_at,
+      })
+    ).toBe(false);
+
+    // Restoring to an active column clears completed_at
+    const bulkRes = await archiveFinishedCards(client, groupId, actor, {
+      boardId,
+      columnId: publishedCol.id,
+    });
+    expect(bulkRes.archivedCount).toBe(2);
+
+    const restoredToEditing = await restoreCard(client, groupId, actor, oldDoneCard.id, {
+      columnId: editingCol.id,
+    });
+    expect(restoredToEditing.is_archived).toBe(false);
+    expect(restoredToEditing.completed_at).toBeNull();
+
+    // 6. Global cron auto-archive sweep works and permanent delete cleans up attachments
+    const globalCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: publishedCol.id,
+      title: "Global Sweep Card",
+    });
+    tables.cards.find((c) => c.id === globalCard.id)!.completed_at = eightDaysAgoIso;
+    const globalSwept = await autoArchiveExpiredCardsGlobal(client);
+    expect(globalSwept).toBe(1);
+    expect(tables.cards.find((c) => c.id === globalCard.id)?.is_archived).toBe(true);
+
+    // No-op group sweep returns 0 when nothing else is expired
+    const noopSweep = await autoArchiveExpiredCardsForGroup(client, groupId, boardId);
+    expect(noopSweep.archivedCount).toBe(0);
+
+    // Permanent delete removes attachment storage paths and card row
+    tables.card_attachments.push({
+      id: "99999999-9999-4999-8999-999999999991",
+      card_id: globalCard.id,
+      storage_path: `${groupId}/${globalCard.id}/thumb.png`,
+      file_name: "thumb.png",
+      mime_type: "image/png",
+      size_bytes: 1234,
+      uploaded_by: actor.userId,
+      created_at: new Date().toISOString(),
+    });
+    await deleteCardPermanently(client, groupId, actor, globalCard.id);
+    expect(removedStoragePaths).toEqual([`${groupId}/${globalCard.id}/thumb.png`]);
+    expect(tables.cards.find((c) => c.id === globalCard.id)).toBeUndefined();
+
+    // 7. MCP tools support is_completed and include_archived
+    const mcpAuth: AuthenticatedAgent = {
+      groupId,
+      role: "admin",
+      agent: {
+        id: "44444444-4444-4444-8444-444444444444",
+        group_id: groupId,
+        name: "GPT 6.2",
+        token_prefix: "sk_kb_test12",
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    };
+    const mcpCreateRes = await callMcpJsonRpc(client, mcpAuth, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "create_card",
+        arguments: {
+          column: "Editing",
+          title: "MCP Finished Ticket",
+          is_completed: true,
+        },
+      },
+    });
+    const mcpCard = JSON.parse(
+      (mcpCreateRes.body.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { id: string; completed_at: string | null };
+    expect(mcpCard.completed_at).not.toBeNull();
+
+    const mcpUpdateRes = await callMcpJsonRpc(client, mcpAuth, {
+      jsonrpc: "2.0",
+      id: 100,
+      method: "tools/call",
+      params: {
+        name: "update_card",
+        arguments: {
+          card_id: mcpCard.id,
+          is_completed: false,
+        },
+      },
+    });
+    const mcpReopened = JSON.parse(
+      (mcpUpdateRes.body.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { completed_at: string | null };
+    expect(mcpReopened.completed_at).toBeNull();
   });
 });

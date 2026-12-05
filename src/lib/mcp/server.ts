@@ -26,7 +26,8 @@ Follow these rules:
 3. Store user-copyable social content (titles, hooks, captions, hashtags, descriptions, pinned comments) inside copy_fields using clear field_key values (e.g., yt_title, yt_description, hook, caption, hashtags) so teammates can copy them in 1 tap on phone or desktop.
 4. Use categories (via create_category and create_card/update_card categories) and card templates (list_templates, create_template, or create_card template) to organize and standardize recurring content formats.
 5. Set scheduled_at (ISO datetime) whenever a publish date is known so the ticket appears on the Calendar view.
-6. To check tickets assigned to your own AI queue, call search_cards with assignee set to your agent name.`;
+6. To check tickets assigned to your own AI queue, call search_cards with assignee set to your agent name.
+7. Tickets moved to a column with is_done_column=true (or updated with is_completed=true) are marked finished and automatically archive 7 days after completion (searchable with include_archived=true).`;
 
 export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAgent) {
   const server = new McpServer(
@@ -486,6 +487,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         labels: z.array(z.string()).optional().describe("Label names or IDs"),
         categories: z.array(z.string()).optional().describe("Category names or IDs"),
         template: z.string().optional().describe("Optional template name or ID"),
+        is_completed: z.boolean().optional().describe("Mark ticket finished right away (auto-archives after 7 days)"),
         copy_fields: z
           .array(
             z.object({
@@ -591,6 +593,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           labelIds,
           categoryIds,
           templateId,
+          isCompleted: args.is_completed,
           copyFields: args.copy_fields,
           checklists: args.checklists,
           links: args.links,
@@ -615,6 +618,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
         scheduled_at: z.string().nullable().optional(),
         has_specific_time: z.boolean().optional(),
+        is_completed: z.boolean().optional().describe("Mark finished (true) or reopen (false)"),
         is_archived: z.boolean().optional(),
         assignees: z.array(z.string()).optional(),
         labels: z.array(z.string()).optional(),
@@ -667,6 +671,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           priority: args.priority,
           scheduledAt: args.scheduled_at,
           hasSpecificTime: args.has_specific_time,
+          isCompleted: args.is_completed,
           isArchived: args.is_archived,
           assigneeIds,
           labelIds,

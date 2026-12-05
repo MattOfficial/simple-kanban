@@ -3,10 +3,12 @@
 import React, { useRef, useState } from "react";
 import {
   Archive,
+  ArchiveRestore,
   ArrowRightLeft,
   Bot,
   Calendar,
   Check,
+  CheckCircle2,
   CheckSquare,
   Copy,
   Download,
@@ -33,18 +35,21 @@ import {
   createCategoryAction,
   deleteAttachmentAction,
   deleteCardLinkAction,
+  deleteCardPermanentlyAction,
   deleteChecklistAction,
   deleteChecklistItemAction,
   deleteCopyFieldAction,
   getBoardMoveTargetsAction,
   moveCardAction,
   registerAttachmentAction,
+  restoreCardAction,
   saveCardAsTemplateAction,
   toggleChecklistItemAction,
   updateCardAction,
   upsertCopyFieldsAction,
 } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
 import { getUserCardColor } from "@/lib/member-colors";
 import { formatBytes, getInitials } from "@/lib/utils";
 import type {
@@ -76,6 +81,8 @@ interface CardDetailModalProps {
   onRefresh: () => void;
   onCardUpdated?: (updated: CardFull) => void;
   onCardMovedToBoard?: (updated: CardFull, targetBoardName: string) => void;
+  onCardRestored?: (restored: CardFull) => void;
+  onCardDeleted?: (cardId: string) => void;
   onCategoryCreated?: (cat: Category) => void;
   onTemplateCreated?: (tpl: CardTemplate) => void;
 }
@@ -109,6 +116,8 @@ export function CardDetailModal({
   onRefresh,
   onCardUpdated,
   onCardMovedToBoard,
+  onCardRestored,
+  onCardDeleted,
   onCategoryCreated,
   onTemplateCreated,
 }: CardDetailModalProps) {
@@ -130,6 +139,13 @@ export function CardDetailModal({
   const [showSaveTemplateForm, setShowSaveTemplateForm] = useState(false);
   const [saveTemplateName, setSaveTemplateName] = useState(card.title);
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [restoreColumnId, setRestoreColumnId] = useState(card.column_id);
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+
+  const currentColumn = columns.find((c) => c.id === card.column_id);
+  const isFinished = isCardFinished(card, currentColumn);
+  const autoArchiveInfo =
+    isFinished && !card.is_archived ? getAutoArchiveInfo(card.completed_at) : null;
 
   const otherBoards = boards.filter((b) => b.id !== boardId);
   const [showMoveBoardForm, setShowMoveBoardForm] = useState(false);
@@ -501,15 +517,26 @@ export function CardDetailModal({
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={card.column_id}
+                disabled={card.is_archived}
                 onChange={async (e) => {
                   const colId = e.target.value;
-                  applyCardUpdate({ ...card, column_id: colId });
+                  const nextCol = columns.find((c) => c.id === colId);
+                  const nextCompletedAt = nextCol?.is_done_column
+                    ? card.completed_at ?? new Date().toISOString()
+                    : currentColumn?.is_done_column
+                    ? null
+                    : card.completed_at;
+                  applyCardUpdate({
+                    ...card,
+                    column_id: colId,
+                    completed_at: nextCompletedAt,
+                  });
                   const updated = await updateCardAction(groupId, boardId, card.id, {
                     columnId: colId,
                   });
                   applyCardUpdate(updated);
                 }}
-                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-semibold"
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-semibold disabled:opacity-60"
               >
                 {columns.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -517,6 +544,57 @@ export function CardDetailModal({
                   </option>
                 ))}
               </select>
+
+              {card.is_archived ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--warning)]">
+                  <Archive className="h-3 w-3" />
+                  Archived
+                  {card.archived_at &&
+                    ` · ${new Date(card.archived_at).toLocaleDateString()}`}
+                </span>
+              ) : isFinished ? (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--success)]/40 bg-[var(--success)]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]">
+                  <CheckCircle2 className="h-3 w-3" />
+                  <span>Finished</span>
+                  {autoArchiveInfo && (
+                    <span className="font-normal text-[var(--muted)]" title={autoArchiveInfo.fullLabel}>
+                      · {autoArchiveInfo.shortLabel}
+                    </span>
+                  )}
+                  {!currentColumn?.is_done_column && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        applyCardUpdate({ ...card, completed_at: null });
+                        const updated = await updateCardAction(groupId, boardId, card.id, {
+                          isCompleted: false,
+                        });
+                        applyCardUpdate(updated);
+                        showToast("Ticket reopened");
+                      }}
+                      className="ml-1 underline hover:opacity-80"
+                    >
+                      Reopen
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const nowIso = new Date().toISOString();
+                    applyCardUpdate({ ...card, completed_at: nowIso });
+                    const updated = await updateCardAction(groupId, boardId, card.id, {
+                      isCompleted: true,
+                    });
+                    applyCardUpdate(updated);
+                    showToast("Marked finished (collapses on board & auto-archives in 7 days)");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted)] hover:border-[var(--success)] hover:text-[var(--success)] transition"
+                >
+                  <CheckCircle2 className="h-3 w-3" /> Mark Finished
+                </button>
+              )}
 
               {swimlanes.length > 0 && (
                 <select
@@ -1743,29 +1821,131 @@ export function CardDetailModal({
               </form>
             </div>
 
-            {/* Archive Card */}
-            <div className="pt-2 border-t border-[var(--border)]">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  if (submitLockRef.current) return;
-                  submitLockRef.current = true;
-                  setBusy(true);
-                  applyCardUpdate({ ...card, is_archived: true });
-                  onClose();
-                  showToast("Ticket archived");
-                  try {
-                    await updateCardAction(groupId, boardId, card.id, { isArchived: true });
-                  } finally {
-                    submitLockRef.current = false;
-                    setBusy(false);
-                  }
-                }}
-                className="w-full rounded-xl border border-[var(--danger)]/40 py-2 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 flex items-center justify-center gap-1.5 disabled:opacity-50"
-              >
-                <Archive className="h-3.5 w-3.5" /> Archive Ticket
-              </button>
+            {/* Archive / Restore Card */}
+            <div className="pt-2 border-t border-[var(--border)] space-y-2">
+              {card.is_archived ? (
+                <>
+                  {columns.length > 0 && (
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-[var(--muted)] block">
+                        Restore to column
+                      </label>
+                      <select
+                        value={restoreColumnId}
+                        onChange={(e) => setRestoreColumnId(e.target.value)}
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                      >
+                        {columns.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      if (submitLockRef.current) return;
+                      submitLockRef.current = true;
+                      setBusy(true);
+                      try {
+                        const restored = await restoreCardAction(groupId, card.id, {
+                          columnId: restoreColumnId || undefined,
+                        });
+                        showToast("Ticket restored to board");
+                        onCardRestored?.(restored);
+                        onClose();
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error ? err.message : "Failed to restore ticket",
+                          "error"
+                        );
+                      } finally {
+                        submitLockRef.current = false;
+                        setBusy(false);
+                      }
+                    }}
+                    className="w-full rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] py-2 text-xs font-semibold hover:opacity-90 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    <ArchiveRestore className="h-3.5 w-3.5" /> Restore to Board
+                  </button>
+
+                  {confirmPermanentDelete ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          if (submitLockRef.current) return;
+                          submitLockRef.current = true;
+                          setBusy(true);
+                          try {
+                            await deleteCardPermanentlyAction(groupId, card.id);
+                            showToast("Ticket permanently deleted");
+                            onCardDeleted?.(card.id);
+                            onClose();
+                          } catch (err) {
+                            showToast(
+                              err instanceof Error ? err.message : "Failed to delete ticket",
+                              "error"
+                            );
+                          } finally {
+                            submitLockRef.current = false;
+                            setBusy(false);
+                          }
+                        }}
+                        className="flex-1 rounded-xl bg-[var(--danger)] text-white py-2 text-xs font-semibold disabled:opacity-50"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPermanentDelete(false)}
+                        className="px-3 py-2 rounded-xl border border-[var(--border)] text-xs"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmPermanentDelete(true)}
+                      className="w-full rounded-xl border border-[var(--danger)]/40 py-2 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Delete Permanently
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    if (submitLockRef.current) return;
+                    submitLockRef.current = true;
+                    setBusy(true);
+                    applyCardUpdate({
+                      ...card,
+                      is_archived: true,
+                      archived_at: new Date().toISOString(),
+                    });
+                    onClose();
+                    showToast("Ticket archived");
+                    try {
+                      await updateCardAction(groupId, boardId, card.id, { isArchived: true });
+                    } finally {
+                      submitLockRef.current = false;
+                      setBusy(false);
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--danger)]/40 py-2 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  <Archive className="h-3.5 w-3.5" /> Archive Ticket
+                </button>
+              )}
             </div>
           </aside>
         </div>

@@ -98,3 +98,22 @@ export function SettingsPageSkeleton() {
     </ShellSkeleton>
   );
 }
+
+export function ArchivePageSkeleton() {
+  return (
+    <ShellSkeleton>
+      <div className="space-y-4">
+        <div className="h-10 w-64 rounded-xl bg-[var(--surface)] animate-pulse" />
+        <div className="h-20 rounded-2xl bg-[var(--surface)] border border-[var(--border)] animate-pulse" />
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {[0, 1, 2, 3, 4, 5].map((idx) => (
+            <div
+              key={idx}
+              className="h-44 rounded-2xl bg-[var(--surface)] border border-[var(--border)] animate-pulse"
+            />
+          ))}
+        </div>
+      </div>
+    </ShellSkeleton>
+  );
+}

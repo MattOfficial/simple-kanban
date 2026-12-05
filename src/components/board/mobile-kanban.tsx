@@ -1,8 +1,21 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Check, Layers, LayoutTemplate, Loader2, Plus, X } from "lucide-react";
+import Link from "next/link";
+import {
+  Archive,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  LayoutTemplate,
+  Loader2,
+  Plus,
+  X,
+} from "lucide-react";
 import { getBoardMoveTargetsAction } from "@/app/actions/board-actions";
+import { isCardFinished } from "@/lib/finished-tickets";
 import { CardSummary } from "./card-summary";
 import type { Board, CardFull, Column, Swimlane } from "@/types/database";
 
@@ -21,6 +34,9 @@ interface MobileKanbanProps {
   ) => Promise<void>;
   onQuickAddCard: (columnId: string, swimlaneId: string | null, title: string) => Promise<void>;
   onOpenTemplates?: () => void;
+  onToggleColumnDone?: (columnId: string, nextDone: boolean) => Promise<void>;
+  onToggleCardFinished?: (card: CardFull, nextFinished: boolean) => Promise<void>;
+  onArchiveFinishedColumn?: (columnId: string) => Promise<void>;
 }
 
 export function MobileKanban({
@@ -35,9 +51,13 @@ export function MobileKanban({
   onMoveCard,
   onQuickAddCard,
   onOpenTemplates,
+  onToggleColumnDone,
+  onToggleCardFinished,
+  onArchiveFinishedColumn,
 }: MobileKanbanProps) {
   const [selectedColumnId, setSelectedColumnId] = useState<string>(columns[0]?.id ?? "");
   const [stackAll, setStackAll] = useState(false);
+  const [foldedSections, setFoldedSections] = useState<Record<string, boolean>>({});
   const [movingCard, setMovingCard] = useState<CardFull | null>(null);
   const [targetBoardId, setTargetBoardId] = useState<string>(boardId);
   const [targetBoardCols, setTargetBoardCols] = useState<Column[]>(columns);
@@ -77,8 +97,15 @@ export function MobileKanban({
 
   const columnMap = new Map(columns.map((c) => [c.id, c]));
   const swimlaneMap = new Map(swimlanes.map((s) => [s.id, s]));
+  const activeCol = columnMap.get(activeColId);
 
   const visibleCards = cards.filter((c) => c.column_id === activeColId);
+  const activeVisibleCards = visibleCards.filter((c) => !isCardFinished(c, activeCol));
+  const finishedVisibleCards = visibleCards.filter((c) => isCardFinished(c, activeCol));
+
+  function toggleSection(key: string) {
+    setFoldedSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
 
   async function handleQuickCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -130,6 +157,7 @@ export function MobileKanban({
                       : "bg-[var(--surface)] border-[var(--border)] text-[var(--muted)]"
                   }`}
                 >
+                  {col.is_done_column ? "✓ " : ""}
                   {col.name} ({count})
                 </button>
               );
@@ -151,6 +179,46 @@ export function MobileKanban({
         </button>
       </div>
 
+      {/* Active Column Done-Status / Archive Bar */}
+      {!stackAll && activeCol && (onToggleColumnDone || finishedVisibleCards.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px]">
+          {onToggleColumnDone ? (
+            <button
+              type="button"
+              onClick={() => void onToggleColumnDone(activeCol.id, !activeCol.is_done_column)}
+              className={`inline-flex items-center gap-1 font-semibold ${
+                activeCol.is_done_column ? "text-[var(--success)]" : "text-[var(--muted)]"
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {activeCol.is_done_column ? "Done column (auto-archives in 7d)" : "Mark as Done column"}
+            </button>
+          ) : (
+            <span className="text-[var(--muted)]">
+              {activeCol.is_done_column ? "Done column" : activeCol.name}
+            </span>
+          )}
+
+          <div className="flex items-center gap-2">
+            {finishedVisibleCards.length > 0 && onArchiveFinishedColumn && (
+              <button
+                type="button"
+                onClick={() => void onArchiveFinishedColumn(activeCol.id)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] px-2 py-0.5 font-medium text-[var(--fg)]"
+              >
+                <Archive className="h-3 w-3" /> Archive ({finishedVisibleCards.length})
+              </button>
+            )}
+            <Link
+              href={`/archive?group=${groupId}&board=${boardId}`}
+              className="text-[var(--primary)] font-medium hover:underline"
+            >
+              View Archive
+            </Link>
+          </div>
+        </div>
+      )}
+
       {/* Single-Column Focus Feed OR Vertical Stack */}
       {!stackAll ? (
         <div className="space-y-2.5">
@@ -159,17 +227,69 @@ export function MobileKanban({
               No tickets in {columnMap.get(activeColId)?.name ?? "this column"}.
             </div>
           ) : (
-            visibleCards.map((card) => (
-              <CardSummary
-                key={card.id}
-                card={card}
-                column={columnMap.get(card.column_id)}
-                swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                isMobile
-                onOpenCard={onOpenCard}
-                onOpenMobileMove={openMoveSheet}
-              />
-            ))
+            <>
+              {activeVisibleCards.map((card) => (
+                <CardSummary
+                  key={card.id}
+                  card={card}
+                  column={activeCol}
+                  swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                  isMobile
+                  isFinished={false}
+                  onOpenCard={onOpenCard}
+                  onOpenMobileMove={openMoveSheet}
+                  onToggleFinished={
+                    onToggleCardFinished
+                      ? (c, next) => void onToggleCardFinished(c, next)
+                      : undefined
+                  }
+                />
+              ))}
+
+              {finishedVisibleCards.length > 0 && (
+                <div className="space-y-2">
+                  {(!activeCol?.is_done_column || foldedSections[`focus:${activeColId}`]) && (
+                    <button
+                      type="button"
+                      onClick={() => toggleSection(`focus:${activeColId}`)}
+                      className="w-full flex items-center justify-between rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--muted)]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {foldedSections[`focus:${activeColId}`] ? (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
+                        <span>{finishedVisibleCards.length} finished ticket(s)</span>
+                      </span>
+                      <span className="text-[11px]">
+                        {foldedSections[`focus:${activeColId}`] ? "Show" : "Hide"}
+                      </span>
+                    </button>
+                  )}
+
+                  {!foldedSections[`focus:${activeColId}`] &&
+                    finishedVisibleCards.map((card) => (
+                      <CardSummary
+                        key={card.id}
+                        card={card}
+                        column={activeCol}
+                        swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                        isMobile
+                        isFinished
+                        onOpenCard={onOpenCard}
+                        onOpenMobileMove={openMoveSheet}
+                        onToggleFinished={
+                          onToggleCardFinished
+                            ? (c, next) => void onToggleCardFinished(c, next)
+                            : undefined
+                        }
+                      />
+                    ))}
+                </div>
+              )}
+            </>
           )}
 
           {activeColId && (
@@ -234,27 +354,66 @@ export function MobileKanban({
         <div className="space-y-4">
           {columns.map((col) => {
             const colCards = cards.filter((c) => c.column_id === col.id);
+            const activeColCards = colCards.filter((c) => !isCardFinished(c, col));
+            const finishedColCards = colCards.filter((c) => isCardFinished(c, col));
+            const stackFoldKey = `stack:${col.id}`;
+            const isFolded = Boolean(foldedSections[stackFoldKey]);
+
             return (
               <section key={col.id} className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] px-1">
-                  {col.name} ({colCards.length})
+                <div className="flex items-center justify-between px-1">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] flex items-center gap-1.5">
+                    {col.is_done_column && (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
+                    )}
+                    <span>
+                      {col.name} ({colCards.length})
+                    </span>
+                  </div>
+                  {finishedColCards.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => toggleSection(stackFoldKey)}
+                      className="text-[11px] font-medium text-[var(--muted)] hover:text-[var(--fg)]"
+                    >
+                      {isFolded
+                        ? `Show ${finishedColCards.length} finished`
+                        : `Hide ${finishedColCards.length} finished`}
+                    </button>
+                  )}
                 </div>
                 {colCards.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-xs text-[var(--muted)]">
                     Empty
                   </div>
                 ) : (
-                  colCards.map((card) => (
-                    <CardSummary
-                      key={card.id}
-                      card={card}
-                      column={col}
-                      swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                      isMobile
-                      onOpenCard={onOpenCard}
-                      onOpenMobileMove={openMoveSheet}
-                    />
-                  ))
+                  <>
+                    {activeColCards.map((card) => (
+                      <CardSummary
+                        key={card.id}
+                        card={card}
+                        column={col}
+                        swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                        isMobile
+                        isFinished={false}
+                        onOpenCard={onOpenCard}
+                        onOpenMobileMove={openMoveSheet}
+                      />
+                    ))}
+                    {!isFolded &&
+                      finishedColCards.map((card) => (
+                        <CardSummary
+                          key={card.id}
+                          card={card}
+                          column={col}
+                          swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                          isMobile
+                          isFinished
+                          onOpenCard={onOpenCard}
+                          onOpenMobileMove={openMoveSheet}
+                        />
+                      ))}
+                  </>
                 )}
               </section>
             );

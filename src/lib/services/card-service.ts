@@ -8,6 +8,7 @@ import {
   nextFractionalPosition,
   type ActorContext,
 } from "./context";
+import { autoArchiveExpiredCardsForGroup } from "./archive-service";
 import { createCardTemplate, getGroupDirectory, hydrateCardsForBoard } from "./workspace-service";
 import type {
   CardFull,
@@ -76,6 +77,10 @@ export async function searchCards(
     : allowedBoardIds;
 
   if (targetBoardIds.length === 0) return [];
+
+  if (!params.includeArchived) {
+    await autoArchiveExpiredCardsForGroup(db, groupId, params.boardId);
+  }
 
   let queryBuilder = db.from("cards").select("*").in("board_id", targetBoardIds);
 
@@ -193,6 +198,7 @@ export interface CreateCardInput {
   labelIds?: string[];
   categoryIds?: string[];
   templateId?: string | null;
+  isCompleted?: boolean;
   copyFields?: Array<{
     field_key: string;
     label: string;
@@ -212,13 +218,22 @@ export async function createCard(
 ): Promise<CardFull> {
   await assertBoardInGroup(db, input.boardId, groupId);
 
-  const { data: existingInCol } = await db
-    .from("cards")
-    .select("position")
-    .eq("column_id", input.columnId)
-    .eq("is_archived", false);
+  const [{ data: existingInCol }, { data: targetCol }] = await Promise.all([
+    db
+      .from("cards")
+      .select("position")
+      .eq("column_id", input.columnId)
+      .eq("is_archived", false),
+    db
+      .from("columns")
+      .select("id, is_done_column")
+      .eq("id", input.columnId)
+      .maybeSingle(),
+  ]);
 
   const position = nextFractionalPosition((existingInCol ?? []).map((r) => Number(r.position)));
+  const completedAt =
+    input.isCompleted || Boolean(targetCol?.is_done_column) ? new Date().toISOString() : null;
 
   // Optional template merge
   let labelIds = [...(input.labelIds ?? [])];
@@ -273,6 +288,8 @@ export async function createCard(
       priority: input.priority ?? "medium",
       scheduled_at: input.scheduledAt ?? null,
       has_specific_time: input.hasSpecificTime ?? false,
+      completed_at: completedAt,
+      archived_at: null,
       created_by_user_id: actor.kind === "user" ? actor.userId : null,
       created_by_agent_id: actor.kind === "agent" ? actor.agentId : null,
       assigned_agent_id: input.assignedAgentId ?? null,
@@ -462,6 +479,7 @@ export async function updateCard(
     scheduledAt?: string | null;
     hasSpecificTime?: boolean;
     coverAttachmentId?: string | null;
+    isCompleted?: boolean;
     isArchived?: boolean;
     assigneeIds?: string[];
     assignedAgentId?: string | null;
@@ -481,8 +499,55 @@ export async function updateCard(
   if (patch.scheduledAt !== undefined) updateFields.scheduled_at = patch.scheduledAt;
   if (patch.hasSpecificTime !== undefined) updateFields.has_specific_time = patch.hasSpecificTime;
   if (patch.coverAttachmentId !== undefined) updateFields.cover_attachment_id = patch.coverAttachmentId;
-  if (patch.isArchived !== undefined) updateFields.is_archived = patch.isArchived;
   if (patch.assignedAgentId !== undefined) updateFields.assigned_agent_id = patch.assignedAgentId;
+
+  const effectiveColumnId = patch.columnId ?? existing.column_id;
+  let oldColIsDone = false;
+  let newColIsDone = false;
+  if (
+    (patch.columnId !== undefined && patch.columnId !== existing.column_id) ||
+    patch.isArchived !== undefined
+  ) {
+    const colIdsToCheck = [...new Set([existing.column_id, effectiveColumnId])];
+    const { data: colRows } = await db
+      .from("columns")
+      .select("id, is_done_column")
+      .in("id", colIdsToCheck);
+    const colDoneMap = new Map(
+      (colRows ?? []).map((c) => [String(c.id), Boolean(c.is_done_column)])
+    );
+    oldColIsDone = colDoneMap.get(existing.column_id) ?? false;
+    newColIsDone = colDoneMap.get(effectiveColumnId) ?? false;
+  }
+
+  if (patch.columnId !== undefined && patch.columnId !== existing.column_id) {
+    if (newColIsDone) {
+      updateFields.completed_at = existing.completed_at ?? new Date().toISOString();
+    } else if (oldColIsDone) {
+      updateFields.completed_at = null;
+    }
+  }
+
+  if (patch.isCompleted !== undefined) {
+    updateFields.completed_at = patch.isCompleted
+      ? existing.completed_at ?? new Date().toISOString()
+      : null;
+  }
+
+  if (patch.isArchived !== undefined) {
+    if (patch.isArchived) {
+      updateFields.is_archived = true;
+      updateFields.archived_at = new Date().toISOString();
+    } else {
+      updateFields.is_archived = false;
+      updateFields.archived_at = null;
+      if (patch.isCompleted === undefined) {
+        updateFields.completed_at = newColIsDone ? new Date().toISOString() : null;
+      } else if (patch.isCompleted) {
+        updateFields.completed_at = new Date().toISOString();
+      }
+    }
+  }
 
   if (Object.keys(updateFields).length > 0) {
     const { error } = await db.from("cards").update(updateFields).eq("id", cardId);
@@ -613,11 +678,19 @@ export async function moveCard(
   const switchingBoards = destinationBoardId !== existing.board_id;
   let targetColumnId = target.columnId ?? (switchingBoards ? "" : existing.column_id);
   let targetColumnLabel = "";
+  let targetColIsDone = false;
+
+  const { data: sourceColRow } = await db
+    .from("columns")
+    .select("id, is_done_column")
+    .eq("id", existing.column_id)
+    .maybeSingle();
+  const sourceColIsDone = Boolean(sourceColRow?.is_done_column);
 
   if (target.columnName) {
     const { data: cols } = await db
       .from("columns")
-      .select("id, name")
+      .select("id, name, is_done_column")
       .eq("board_id", destinationBoardId);
     const match = (cols ?? []).find(
       (c) => c.name.toLowerCase() === target.columnName!.trim().toLowerCase()
@@ -627,19 +700,21 @@ export async function moveCard(
     }
     targetColumnId = match.id;
     targetColumnLabel = match.name;
+    targetColIsDone = Boolean(match.is_done_column);
   } else if (target.columnId) {
     const { data: col } = await db
       .from("columns")
-      .select("id, name")
+      .select("id, name, is_done_column")
       .eq("id", target.columnId)
       .eq("board_id", destinationBoardId)
       .maybeSingle();
     if (!col) throw new Error("Target column does not belong to the target board");
     targetColumnLabel = col.name;
+    targetColIsDone = Boolean(col.is_done_column);
   } else if (switchingBoards) {
     const { data: firstCols } = await db
       .from("columns")
-      .select("id, name")
+      .select("id, name, is_done_column")
       .eq("board_id", destinationBoardId)
       .order("position", { ascending: true })
       .limit(1);
@@ -649,6 +724,9 @@ export async function moveCard(
     }
     targetColumnId = firstCol.id;
     targetColumnLabel = firstCol.name;
+    targetColIsDone = Boolean(firstCol.is_done_column);
+  } else {
+    targetColIsDone = sourceColIsDone;
   }
 
   let targetSwimlaneId: string | null | undefined = target.swimlaneId;
@@ -700,6 +778,11 @@ export async function moveCard(
   }
   if (targetSwimlaneId !== undefined) {
     updatePayload.swimlane_id = targetSwimlaneId;
+  }
+  if (targetColIsDone) {
+    updatePayload.completed_at = existing.completed_at ?? new Date().toISOString();
+  } else if (sourceColIsDone) {
+    updatePayload.completed_at = null;
   }
 
   const { error } = await db.from("cards").update(updatePayload).eq("id", cardId);
@@ -1105,5 +1188,169 @@ export async function saveCardAsTemplate(
       title: cl.title,
       items: cl.items.map((item) => item.text),
     })),
+  });
+}
+
+export async function archiveFinishedCards(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  params: { boardId: string; columnId?: string }
+): Promise<{ archivedIds: string[]; archivedCount: number }> {
+  await assertBoardInGroup(db, params.boardId, groupId);
+
+  const [{ data: cols }, { data: activeCards }] = await Promise.all([
+    db.from("columns").select("id, is_done_column").eq("board_id", params.boardId),
+    db
+      .from("cards")
+      .select("id, column_id, title, completed_at")
+      .eq("board_id", params.boardId)
+      .eq("is_archived", false),
+  ]);
+
+  const doneColIds = new Set(
+    (cols ?? []).filter((c) => Boolean(c.is_done_column)).map((c) => String(c.id))
+  );
+
+  const matching = (activeCards ?? []).filter((c) => {
+    const colId = String(c.column_id);
+    if (params.columnId && colId !== params.columnId) return false;
+    return Boolean(c.completed_at) || doneColIds.has(colId);
+  });
+
+  if (matching.length === 0) {
+    return { archivedIds: [], archivedCount: 0 };
+  }
+
+  const nowIso = new Date().toISOString();
+  const ids = matching.map((c) => String(c.id));
+
+  const { error } = await db
+    .from("cards")
+    .update({ is_archived: true, archived_at: nowIso })
+    .in("id", ids)
+    .eq("is_archived", false);
+
+  if (error) throw new Error(error.message);
+
+  await Promise.all(
+    matching.map((c) =>
+      logActivity(db, {
+        groupId,
+        boardId: params.boardId,
+        cardId: String(c.id),
+        actor,
+        action: "card.archived",
+        metadata: { reason: "bulk_finished_archive", title: String(c.title) },
+      })
+    )
+  );
+
+  return { archivedIds: ids, archivedCount: ids.length };
+}
+
+export async function restoreCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  target?: { boardId?: string; columnId?: string; swimlaneId?: string | null }
+): Promise<CardFull> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+  let targetBoardId = existing.board_id;
+
+  if (target?.boardId && target.boardId !== existing.board_id) {
+    await assertBoardInGroup(db, target.boardId, groupId);
+    targetBoardId = target.boardId;
+  }
+
+  const { data: boardCols } = await db
+    .from("columns")
+    .select("id, is_done_column, position")
+    .eq("board_id", targetBoardId)
+    .order("position", { ascending: true });
+
+  const cols = (boardCols ?? []) as Array<{ id: string; is_done_column: boolean; position: number }>;
+  if (cols.length === 0) {
+    throw new Error("Target board has no columns yet. Add a column before restoring.");
+  }
+
+  const requestedCol = target?.columnId
+    ? cols.find((c) => c.id === target.columnId)
+    : cols.find((c) => c.id === existing.column_id) ?? cols[0];
+
+  if (!requestedCol) {
+    throw new Error("Target column does not belong to the target board.");
+  }
+
+  const { data: siblings } = await db
+    .from("cards")
+    .select("position")
+    .eq("column_id", requestedCol.id)
+    .eq("is_archived", false)
+    .neq("id", cardId);
+
+  const position = nextFractionalPosition((siblings ?? []).map((s) => Number(s.position)));
+  const completedAt = requestedCol.is_done_column ? new Date().toISOString() : null;
+
+  const updatePayload: Record<string, unknown> = {
+    is_archived: false,
+    archived_at: null,
+    completed_at: completedAt,
+    board_id: targetBoardId,
+    column_id: requestedCol.id,
+    position,
+  };
+  if (target?.swimlaneId !== undefined) {
+    updatePayload.swimlane_id = target.swimlaneId;
+  } else if (targetBoardId !== existing.board_id) {
+    updatePayload.swimlane_id = null;
+  }
+
+  const { error } = await db.from("cards").update(updatePayload).eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  await logActivity(db, {
+    groupId,
+    boardId: targetBoardId,
+    cardId,
+    actor,
+    action: "card.restored",
+    metadata: { column_id: requestedCol.id },
+  });
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function deleteCardPermanently(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string
+): Promise<void> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+
+  const { data: attachments } = await db
+    .from("card_attachments")
+    .select("storage_path")
+    .eq("card_id", cardId);
+
+  const paths = (attachments ?? [])
+    .map((a) => String(a.storage_path))
+    .filter(Boolean);
+  if (paths.length > 0) {
+    await db.storage.from("card-assets").remove(paths);
+  }
+
+  const { error } = await db.from("cards").delete().eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId: null,
+    actor,
+    action: "card.deleted",
+    metadata: { deleted_card_id: cardId, title: existing.title },
   });
 }

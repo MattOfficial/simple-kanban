@@ -27,10 +27,17 @@ export async function assertCardInGroup(
   db: SupabaseClient,
   cardId: string,
   groupId: string
-): Promise<{ id: string; board_id: string; column_id: string; title: string }> {
+): Promise<{
+  id: string;
+  board_id: string;
+  column_id: string;
+  title: string;
+  completed_at: string | null;
+  is_archived: boolean;
+}> {
   const { data, error } = await db
     .from("cards")
-    .select("id, board_id, column_id, title, boards!inner(group_id)")
+    .select("id, board_id, column_id, title, completed_at, is_archived, boards!inner(group_id)")
     .eq("id", cardId)
     .eq("boards.group_id", groupId)
     .maybeSingle();
@@ -43,6 +50,8 @@ export async function assertCardInGroup(
     board_id: data.board_id,
     column_id: data.column_id,
     title: data.title,
+    completed_at: (data.completed_at as string | null | undefined) ?? null,
+    is_archived: Boolean(data.is_archived),
   };
 }
 

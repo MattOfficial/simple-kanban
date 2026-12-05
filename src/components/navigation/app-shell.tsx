@@ -4,6 +4,7 @@ import React, { useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Archive,
   Bell,
   Calendar,
   Check,
@@ -364,6 +365,25 @@ export function AppShell({
               <span>Group Calendar</span>
             </Link>
             <Link
+              href={`/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`}
+              prefetch={
+                hoveredNavHref === `/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
+              className={`flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                pathname.startsWith("/archive")
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)]"
+              }`}
+            >
+              <Archive className="h-3.5 w-3.5 shrink-0" />
+              <span>Archived Tickets</span>
+            </Link>
+            <Link
               href={`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`}
               prefetch={
                 hoveredNavHref === `/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`
@@ -513,10 +533,10 @@ export function AppShell({
 
         {/* Mobile Bottom Navigation */}
         <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur pb-safe">
-          <div className="grid grid-cols-4 h-14">
+          <div className="grid grid-cols-5 h-14">
             <Link
               href={defaultBoardHref}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium ${
                 pathname.startsWith("/boards") || pathname === "/"
                   ? "text-[var(--primary)]"
                   : "text-[var(--muted)]"
@@ -535,7 +555,7 @@ export function AppShell({
               onMouseEnter={() =>
                 setHoveredNavHref(`/calendar${activeGroup ? `?group=${activeGroup.id}` : ""}`)
               }
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium ${
                 pathname.startsWith("/calendar")
                   ? "text-[var(--primary)]"
                   : "text-[var(--muted)]"
@@ -548,22 +568,41 @@ export function AppShell({
               <button
                 type="button"
                 onClick={onQuickCreateCard}
-                className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[var(--primary)]"
+                className="flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium text-[var(--primary)]"
               >
                 <Plus className="h-4 w-4" />
-                <span>New Card</span>
+                <span>New</span>
               </button>
             ) : (
               <Link
                 href={defaultBoardHref}
                 prefetch={hoveredNavHref === defaultBoardHref ? true : undefined}
                 onMouseEnter={() => setHoveredNavHref(defaultBoardHref)}
-                className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[var(--muted)]"
+                className="flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium text-[var(--muted)]"
               >
                 <Plus className="h-4 w-4" />
                 <span>Boards</span>
               </Link>
             )}
+            <Link
+              href={`/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`}
+              prefetch={
+                hoveredNavHref === `/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`
+                  ? true
+                  : undefined
+              }
+              onMouseEnter={() =>
+                setHoveredNavHref(`/archive${activeGroup ? `?group=${activeGroup.id}` : ""}`)
+              }
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium ${
+                pathname.startsWith("/archive")
+                  ? "text-[var(--primary)]"
+                  : "text-[var(--muted)]"
+              }`}
+            >
+              <Archive className="h-4 w-4" />
+              <span>Archive</span>
+            </Link>
             <Link
               href={`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`}
               prefetch={
@@ -574,7 +613,7 @@ export function AppShell({
               onMouseEnter={() =>
                 setHoveredNavHref(`/settings${activeGroup ? `?group=${activeGroup.id}` : ""}`)
               }
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium ${
                 pathname.startsWith("/settings")
                   ? "text-[var(--primary)]"
                   : "text-[var(--muted)]"

@@ -4,8 +4,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  Archive,
   Bot,
   Calendar,
+  CheckCircle2,
+  Eye,
+  EyeOff,
   Kanban,
   LayoutTemplate,
   List as ListIcon,
@@ -17,6 +21,7 @@ import {
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
+  archiveFinishedCardsAction,
   createCardAction,
   createCategoryAction,
   createColumnAction,
@@ -25,6 +30,7 @@ import {
   deleteSwimlaneAction,
   getCardDetailsAction,
   moveCardAction,
+  updateCardAction,
   updateColumnAction,
 } from "@/app/actions/board-actions";
 import { AppShell } from "@/components/navigation/app-shell";
@@ -34,6 +40,7 @@ import { TemplatesModal } from "@/components/board/templates-modal";
 import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { useToast } from "@/components/ui/toast";
+import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
 import { formatScheduledBadge } from "@/lib/utils";
 import type {
   BoardWorkspaceData,
@@ -79,6 +86,10 @@ export function BoardWorkspace({
   const [searchQuery, setSearchQuery] = useState("");
   const [openCardId, setOpenCardId] = useState<string | null>(() => searchParams.get("card"));
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [hideFinished, setHideFinished] = useState(false);
+  const [autoArchiveNoticeCount, setAutoArchiveNoticeCount] = useState(
+    initialData.autoArchivedCount ?? 0
+  );
 
   // Empty board onboarding & New Card modal states
   const [newColName, setNewColName] = useState("");
@@ -120,6 +131,9 @@ export function BoardWorkspace({
   if (initialData !== prevInitialData) {
     setPrevInitialData(initialData);
     setData(initialData);
+    if ((initialData.autoArchivedCount ?? 0) > 0) {
+      setAutoArchiveNoticeCount(initialData.autoArchivedCount ?? 0);
+    }
     if (!newCardColId && initialData.columns[0]) {
       setNewCardColId(initialData.columns[0].id);
     }
@@ -351,6 +365,16 @@ export function BoardWorkspace({
     [data.columns]
   );
 
+  const finishedCardsCount = useMemo(
+    () => data.cards.filter((c) => isCardFinished(c, columnMap.get(c.column_id))).length,
+    [data.cards, columnMap]
+  );
+
+  const visibleCards = useMemo(() => {
+    if (!hideFinished) return filteredAndSortedCards;
+    return filteredAndSortedCards.filter((c) => !isCardFinished(c, columnMap.get(c.column_id)));
+  }, [filteredAndSortedCards, hideFinished, columnMap]);
+
   async function handleMoveCard(
     cardId: string,
     target: { boardId?: string; columnId?: string; swimlaneId?: string | null; position?: number }
@@ -363,16 +387,26 @@ export function BoardWorkspace({
       ...prev,
       cards: movingToOtherBoard
         ? prev.cards.filter((c) => c.id !== cardId)
-        : prev.cards.map((c) =>
-            c.id === cardId
-              ? {
-                  ...c,
-                  ...(target.columnId ? { column_id: target.columnId } : {}),
-                  ...(target.swimlaneId !== undefined ? { swimlane_id: target.swimlaneId } : {}),
-                  ...(target.position !== undefined ? { position: target.position } : {}),
-                }
-              : c
-          ),
+        : prev.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            const oldCol = columnMap.get(c.column_id);
+            const nextCol = target.columnId ? columnMap.get(target.columnId) : oldCol;
+            let nextCompletedAt = c.completed_at;
+            if (target.columnId && target.columnId !== c.column_id) {
+              if (nextCol?.is_done_column) {
+                nextCompletedAt = c.completed_at ?? new Date().toISOString();
+              } else if (oldCol?.is_done_column) {
+                nextCompletedAt = null;
+              }
+            }
+            return {
+              ...c,
+              ...(target.columnId ? { column_id: target.columnId } : {}),
+              ...(target.swimlaneId !== undefined ? { swimlane_id: target.swimlaneId } : {}),
+              ...(target.position !== undefined ? { position: target.position } : {}),
+              completed_at: nextCompletedAt,
+            };
+          }),
     }));
 
     try {
@@ -423,6 +457,8 @@ export function BoardWorkspace({
       has_specific_time: false,
       cover_attachment_id: null,
       is_archived: false,
+      completed_at: columnMap.get(columnId)?.is_done_column ? new Date().toISOString() : null,
+      archived_at: null,
       created_by_user_id: profile.id,
       created_by_agent_id: null,
       assigned_agent_id: null,
@@ -518,6 +554,8 @@ export function BoardWorkspace({
       has_specific_time: false,
       cover_attachment_id: null,
       is_archived: false,
+      completed_at: columnMap.get(targetCol)?.is_done_column ? new Date().toISOString() : null,
+      archived_at: null,
       created_by_user_id: profile.id,
       created_by_agent_id: null,
       assigned_agent_id: null,
@@ -643,7 +681,9 @@ export function BoardWorkspace({
     }
 
     markLocalMutation();
-    const snapshot = data.columns;
+    const snapshotCols = data.columns;
+    const snapshotCards = data.cards;
+    const nowIso = new Date().toISOString();
     setData((prev) => ({
       ...prev,
       columns: prev.columns.map((c) =>
@@ -656,13 +696,79 @@ export function BoardWorkspace({
             }
           : c
       ),
+      cards:
+        patch.isDoneColumn === undefined
+          ? prev.cards
+          : prev.cards.map((card) => {
+              if (card.column_id !== colId) return card;
+              if (patch.isDoneColumn) {
+                return { ...card, completed_at: card.completed_at ?? nowIso };
+              }
+              return { ...card, completed_at: null };
+            }),
     }));
     try {
       await withSync(() => updateColumnAction(data.group.id, data.board.id, colId, patch));
       markLocalMutation();
     } catch (err) {
-      setData((prev) => ({ ...prev, columns: snapshot }));
+      setData((prev) => ({ ...prev, columns: snapshotCols, cards: snapshotCards }));
       showToast(err instanceof Error ? err.message : "Failed to update column", "error");
+    }
+  }
+
+  async function handleToggleCardFinished(card: CardFull, nextFinished: boolean) {
+    markLocalMutation();
+    const snapshot = data.cards;
+    const nextCompletedAt = nextFinished ? card.completed_at ?? new Date().toISOString() : null;
+    setData((prev) => ({
+      ...prev,
+      cards: prev.cards.map((c) =>
+        c.id === card.id ? { ...c, completed_at: nextCompletedAt } : c
+      ),
+    }));
+    try {
+      const updated = await withSync(() =>
+        updateCardAction(data.group.id, data.board.id, card.id, { isCompleted: nextFinished })
+      );
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
+      }));
+      showToast(
+        nextFinished
+          ? "Ticket finished (collapsed & auto-archives in 7 days)"
+          : "Ticket reopened"
+      );
+    } catch (err) {
+      setData((prev) => ({ ...prev, cards: snapshot }));
+      showToast(err instanceof Error ? err.message : "Failed to update ticket", "error");
+    }
+  }
+
+  async function handleArchiveFinishedColumn(columnId: string) {
+    markLocalMutation();
+    const snapshot = data.cards;
+    const col = columnMap.get(columnId);
+    setData((prev) => ({
+      ...prev,
+      cards: prev.cards.filter(
+        (c) => !(c.column_id === columnId && isCardFinished(c, col))
+      ),
+    }));
+    try {
+      const res = await withSync(() =>
+        archiveFinishedCardsAction(data.group.id, data.board.id, columnId)
+      );
+      markLocalMutation();
+      showToast(
+        res.archivedCount > 0
+          ? `Archived ${res.archivedCount} finished ticket${res.archivedCount === 1 ? "" : "s"}`
+          : "No finished tickets to archive"
+      );
+    } catch (err) {
+      setData((prev) => ({ ...prev, cards: snapshot }));
+      showToast(err instanceof Error ? err.message : "Failed to archive tickets", "error");
     }
   }
 
@@ -850,6 +956,14 @@ export function BoardWorkspace({
                 {data.templates.length}
               </span>
             </button>
+            <Link
+              href={`/archive?group=${data.group.id}&board=${data.board.id}`}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)]"
+              title="View archived tickets"
+            >
+              <Archive className="h-3.5 w-3.5 text-[var(--muted)]" />
+              <span className="hidden sm:inline">Archive</span>
+            </Link>
             {data.columns.length > 0 && (
               <button
                 type="button"
@@ -861,6 +975,34 @@ export function BoardWorkspace({
             )}
           </div>
         </div>
+
+        {autoArchiveNoticeCount > 0 && (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <Archive className="h-4 w-4 text-[var(--primary)] shrink-0" />
+              <span>
+                Auto-archived <strong>{autoArchiveNoticeCount}</strong> finished ticket
+                {autoArchiveNoticeCount === 1 ? "" : "s"} completed more than 7 days ago.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Link
+                href={`/archive?group=${data.group.id}&board=${data.board.id}`}
+                className="font-semibold text-[var(--primary)] hover:underline"
+              >
+                View Archive →
+              </Link>
+              <button
+                type="button"
+                onClick={() => setAutoArchiveNoticeCount(0)}
+                className="p-1 rounded-lg text-[var(--muted)] hover:text-[var(--fg)]"
+                aria-label="Dismiss notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Compact Search, Assignee Filter & Sort Bar */}
         {data.columns.length > 0 && (
@@ -1035,6 +1177,27 @@ export function BoardWorkspace({
               >
                 Unassigned
               </button>
+
+              {finishedCardsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setHideFinished((v) => !v)}
+                  className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                    hideFinished
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
+                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {hideFinished ? (
+                    <Eye className="h-3 w-3" />
+                  ) : (
+                    <EyeOff className="h-3 w-3" />
+                  )}
+                  {hideFinished
+                    ? `Show Finished (${finishedCardsCount})`
+                    : `Hide Finished (${finishedCardsCount})`}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1147,7 +1310,7 @@ export function BoardWorkspace({
                 columns={data.columns}
                 swimlanes={data.swimlanes}
                 categories={data.categories}
-                cards={filteredAndSortedCards}
+                cards={visibleCards}
                 members={data.members}
                 agents={data.agents}
                 groupBy={groupBy}
@@ -1163,6 +1326,8 @@ export function BoardWorkspace({
                   await handleAddSwimlane(name, color);
                 }}
                 onDeleteSwimlane={handleDeleteSwimlane}
+                onToggleCardFinished={handleToggleCardFinished}
+                onArchiveFinishedColumn={handleArchiveFinishedColumn}
               />
             </div>
 
@@ -1174,12 +1339,17 @@ export function BoardWorkspace({
                 boards={data.boards}
                 columns={data.columns}
                 swimlanes={data.swimlanes}
-                cards={filteredAndSortedCards}
+                cards={visibleCards}
                 templateCount={data.templates.length}
                 onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
                 onOpenTemplates={() => setTemplatesOpen(true)}
+                onToggleColumnDone={async (colId, nextDone) => {
+                  await handleUpdateColumn(colId, { isDoneColumn: nextDone });
+                }}
+                onToggleCardFinished={handleToggleCardFinished}
+                onArchiveFinishedColumn={handleArchiveFinishedColumn}
               />
             </div>
           </>
@@ -1188,7 +1358,7 @@ export function BoardWorkspace({
             groupId={data.group.id}
             boardId={data.board.id}
             icsToken={data.board.calendar_ics_token}
-            cards={filteredAndSortedCards}
+            cards={visibleCards}
             columns={data.columns}
             onOpenCard={handleOpenCard}
             onRefresh={refreshBoard}
@@ -1202,32 +1372,51 @@ export function BoardWorkspace({
                 <tr>
                   <th className="p-3 font-semibold">Ticket</th>
                   <th className="p-3 font-semibold">Column</th>
+                  <th className="p-3 font-semibold">Status</th>
                   <th className="p-3 font-semibold">Assigned To</th>
                   <th className="p-3 font-semibold">Scheduled</th>
                   <th className="p-3 font-semibold">Copy Blocks</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {filteredAndSortedCards.map((c) => (
-                  <tr
-                    key={c.id}
-                    onClick={() => handleOpenCard(c.id)}
-                    className="hover:bg-[var(--surface-2)]/60 cursor-pointer"
-                  >
-                    <td className="p-3 font-semibold">{c.title}</td>
-                    <td className="p-3">{columnMap.get(c.column_id)?.name}</td>
-                    <td className="p-3">
-                      {c.assignees.map((a) => a.display_name).join(", ") ||
-                        (c.assigned_agent ? `AI: ${c.assigned_agent.name}` : "Unassigned")}
-                    </td>
-                    <td className="p-3">
-                      {c.scheduled_at
-                        ? formatScheduledBadge(c.scheduled_at, c.has_specific_time)
-                        : "—"}
-                    </td>
-                    <td className="p-3">{c.copy_fields.length}</td>
-                  </tr>
-                ))}
+                {visibleCards.map((c) => {
+                  const col = columnMap.get(c.column_id);
+                  const finished = isCardFinished(c, col);
+                  const archiveInfo = finished ? getAutoArchiveInfo(c.completed_at) : null;
+                  return (
+                    <tr
+                      key={c.id}
+                      onClick={() => handleOpenCard(c.id)}
+                      className={`hover:bg-[var(--surface-2)]/60 cursor-pointer ${
+                        finished ? "opacity-75" : ""
+                      }`}
+                    >
+                      <td className="p-3 font-semibold">{c.title}</td>
+                      <td className="p-3">{col?.name}</td>
+                      <td className="p-3">
+                        {finished ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success)]/15 text-[var(--success)] px-2 py-0.5 text-[11px] font-semibold">
+                            <CheckCircle2 className="h-3 w-3" />
+                            Finished
+                            {archiveInfo ? ` · ${archiveInfo.shortLabel}` : ""}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--muted)]">Active</span>
+                        )}
+                      </td>
+                      <td className="p-3">
+                        {c.assignees.map((a) => a.display_name).join(", ") ||
+                          (c.assigned_agent ? `AI: ${c.assigned_agent.name}` : "Unassigned")}
+                      </td>
+                      <td className="p-3">
+                        {c.scheduled_at
+                          ? formatScheduledBadge(c.scheduled_at, c.has_specific_time)
+                          : "—"}
+                      </td>
+                      <td className="p-3">{c.copy_fields.length}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

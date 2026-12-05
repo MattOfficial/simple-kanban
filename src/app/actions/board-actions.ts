@@ -475,6 +475,7 @@ export async function updateCardAction(
     scheduledAt?: string | null;
     hasSpecificTime?: boolean;
     coverAttachmentId?: string | null;
+    isCompleted?: boolean;
     isArchived?: boolean;
     assigneeIds?: string[];
     assignedAgentId?: string | null;
@@ -484,6 +485,39 @@ export async function updateCardAction(
 ) {
   const { supabase, actor } = await requireUserActor();
   return cardService.updateCard(supabase, groupId, actor, cardId, patch);
+}
+
+export async function archiveFinishedCardsAction(
+  groupId: string,
+  boardId: string,
+  columnId?: string
+) {
+  const { supabase, actor } = await requireUserActor();
+  const res = await cardService.archiveFinishedCards(supabase, groupId, actor, {
+    boardId,
+    columnId,
+  });
+  revalidatePath(`/boards/${boardId}`);
+  revalidatePath("/archive");
+  return res;
+}
+
+export async function restoreCardAction(
+  groupId: string,
+  cardId: string,
+  target?: { boardId?: string; columnId?: string; swimlaneId?: string | null }
+) {
+  const { supabase, actor } = await requireUserActor();
+  const card = await cardService.restoreCard(supabase, groupId, actor, cardId, target);
+  revalidatePath(`/boards/${card.board_id}`);
+  revalidatePath("/archive");
+  return card;
+}
+
+export async function deleteCardPermanentlyAction(groupId: string, cardId: string) {
+  const { supabase, actor } = await requireUserActor();
+  await cardService.deleteCardPermanently(supabase, groupId, actor, cardId);
+  revalidatePath("/archive");
 }
 
 export async function getCardDetailsAction(groupId: string, cardId: string) {

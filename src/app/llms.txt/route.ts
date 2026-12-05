@@ -16,6 +16,7 @@ export async function GET() {
 3. Put user-copyable social content (titles, hooks, captions, hashtags, descriptions) inside \`copy_fields\` so team members can copy them with 1 tap on mobile and desktop.
 4. When creating or updating cards, include \`scheduled_at\` (ISO datetime) whenever a publish date is known so it appears on the Calendar view.
 5. Check \`search_cards\` with \`assignee\` set to your agent name to find tickets assigned directly to your AI queue.
+6. Tickets in columns with \`is_done_column=true\` or marked \`is_completed=true\` are finished and automatically archive after 7 days (still searchable via \`include_archived=true\`).
 `;
 
   return new NextResponse(guide, {

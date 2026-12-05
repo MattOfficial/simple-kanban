@@ -39,6 +39,7 @@ export async function PATCH(
       priority?: CardPriority;
       scheduledAt?: string | null;
       hasSpecificTime?: boolean;
+      isCompleted?: boolean;
       isArchived?: boolean;
     };
     const db = createAdminClient();

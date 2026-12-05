@@ -203,6 +203,8 @@ export interface CardFull {
   has_specific_time: boolean;
   cover_attachment_id: string | null;
   is_archived: boolean;
+  completed_at: string | null;
+  archived_at: string | null;
   created_by_user_id: string | null;
   created_by_agent_id: string | null;
   assigned_agent_id: string | null;
@@ -260,4 +262,28 @@ export interface BoardWorkspaceData {
   templates: CardTemplate[];
   cards: CardFull[];
   storageBytesUsed: number;
+  autoArchivedCount?: number;
+}
+
+export interface ArchivedCardEntry {
+  card: CardFull;
+  boardName: string;
+  columnName: string;
+  columnIsDone: boolean;
+  swimlaneName: string | null;
+}
+
+export interface ArchiveWorkspaceData {
+  profile: Profile;
+  notifications: NotificationItem[];
+  groups: Group[];
+  activeGroup: Group;
+  boards: Board[];
+  columns: Column[];
+  swimlanes: Swimlane[];
+  members: GroupMember[];
+  agents: AgentIdentity[];
+  labels: Label[];
+  categories: Category[];
+  archivedCards: CardFull[];
 }

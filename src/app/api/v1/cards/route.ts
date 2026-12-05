@@ -24,6 +24,7 @@ export async function GET(request: NextRequest) {
     category: sp.get("category") || undefined,
     scheduledFrom: sp.get("scheduledFrom") || undefined,
     scheduledTo: sp.get("scheduledTo") || undefined,
+    includeArchived: sp.get("includeArchived") === "true",
     limit: sp.get("limit") ? Number(sp.get("limit")) : undefined,
   });
 
@@ -48,6 +49,7 @@ export async function POST(request: NextRequest) {
       labels?: string[];
       categories?: string[];
       templateId?: string | null;
+      isCompleted?: boolean;
       copyFields?: Array<{
         field_key: string;
         label: string;
@@ -119,6 +121,7 @@ export async function POST(request: NextRequest) {
       labelIds,
       categoryIds,
       templateId: body.templateId ?? null,
+      isCompleted: body.isCompleted,
       copyFields: body.copyFields,
       checklists: body.checklists,
       links: body.links,

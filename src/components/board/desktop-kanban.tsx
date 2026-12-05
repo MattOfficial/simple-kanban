@@ -14,7 +14,19 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Check, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import {
+  Archive,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Loader2,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import { isCardFinished } from "@/lib/finished-tickets";
 import { CardSummary } from "./card-summary";
 import type {
   AgentIdentity,
@@ -49,6 +61,8 @@ interface DesktopKanbanProps {
   onDeleteColumn: (columnId: string) => Promise<void>;
   onAddSwimlane: (name: string, color: string) => Promise<void>;
   onDeleteSwimlane: (swimlaneId: string) => Promise<void>;
+  onToggleCardFinished?: (card: CardFull, nextFinished: boolean) => Promise<void>;
+  onArchiveFinishedColumn?: (columnId: string) => Promise<void>;
 }
 
 const COLUMN_COLORS = ["slate", "indigo", "amber", "emerald", "rose", "cyan"];
@@ -66,12 +80,16 @@ function SortableCardItem({
   card,
   column,
   swimlane,
+  isFinished,
   onOpenCard,
+  onToggleFinished,
 }: {
   card: CardFull;
   column?: Column;
   swimlane?: Swimlane | null;
+  isFinished?: boolean;
   onOpenCard: (id: string) => void;
+  onToggleFinished?: (card: CardFull, nextFinished: boolean) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: card.id,
@@ -90,7 +108,9 @@ function SortableCardItem({
         card={card}
         column={column}
         swimlane={swimlane}
+        isFinished={isFinished}
         onOpenCard={onOpenCard}
+        onToggleFinished={onToggleFinished}
       />
     </div>
   );
@@ -132,6 +152,8 @@ export function DesktopKanban({
   onDeleteColumn,
   onAddSwimlane,
   onDeleteSwimlane,
+  onToggleCardFinished,
+  onArchiveFinishedColumn,
 }: DesktopKanbanProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -146,13 +168,100 @@ export function DesktopKanban({
   const [newColName, setNewColName] = useState("");
   const [newColColor, setNewColColor] = useState("indigo");
   const [newColDone, setNewColDone] = useState(false);
+  const [newColDoneTouched, setNewColDoneTouched] = useState(false);
   const [editingColId, setEditingColId] = useState<string | null>(null);
   const [editColName, setEditColName] = useState("");
   const [addingLane, setAddingLane] = useState(false);
   const [newLaneName, setNewLaneName] = useState("");
   const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({});
+  const [foldedFinishedSections, setFoldedFinishedSections] = useState<Record<string, boolean>>({});
   const [busyAction, setBusyAction] = useState(false);
   const actionLockRef = useRef(false);
+
+  const DONE_NAME_RE = /^(published|done|completed|finished|posted)$/i;
+
+  function toggleFinishedSection(sectionKey: string) {
+    setFoldedFinishedSections((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
+  }
+
+  function renderZoneCardList(
+    sectionKey: string,
+    zoneCards: CardFull[],
+    col: Column,
+    swimlane: Swimlane | null
+  ) {
+    const activeCards = zoneCards.filter((c) => !isCardFinished(c, col));
+    const finishedCards = zoneCards.filter((c) => isCardFinished(c, col));
+    const isFolded = Boolean(foldedFinishedSections[sectionKey]);
+    const visibleSortableItems = isFolded
+      ? activeCards.map((c) => c.id)
+      : [...activeCards, ...finishedCards].map((c) => c.id);
+
+    return (
+      <SortableContext items={visibleSortableItems} strategy={verticalListSortingStrategy}>
+        <div className="space-y-2 min-h-[24px]">
+          {activeCards.map((card) => (
+            <SortableCardItem
+              key={card.id}
+              card={card}
+              column={col}
+              swimlane={swimlane}
+              isFinished={false}
+              onOpenCard={onOpenCard}
+              onToggleFinished={
+                onToggleCardFinished
+                  ? (c, next) => void onToggleCardFinished(c, next)
+                  : undefined
+              }
+            />
+          ))}
+
+          {finishedCards.length > 0 && (
+            <div className={activeCards.length > 0 ? "pt-1.5 space-y-1.5" : "space-y-1.5"}>
+              {(!col.is_done_column || isFolded) && (
+                <button
+                  type="button"
+                  onClick={() => toggleFinishedSection(sectionKey)}
+                  className="w-full flex items-center justify-between gap-1.5 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface)]/60 px-2.5 py-1.5 text-[11px] font-medium text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]/60 transition"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {isFolded ? (
+                      <ChevronRight className="h-3 w-3" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3" />
+                    )}
+                    <CheckCircle2 className="h-3 w-3 text-[var(--success)]" />
+                    <span>
+                      {finishedCards.length} finished ticket
+                      {finishedCards.length === 1 ? "" : "s"}
+                    </span>
+                  </span>
+                  <span className="text-[10px]">{isFolded ? "Show" : "Hide"}</span>
+                </button>
+              )}
+
+              {!isFolded &&
+                finishedCards.map((card) => (
+                  <SortableCardItem
+                    key={card.id}
+                    card={card}
+                    column={col}
+                    swimlane={swimlane}
+                    isFinished
+                    onOpenCard={onOpenCard}
+                    onToggleFinished={
+                      onToggleCardFinished
+                        ? (c, next) => void onToggleCardFinished(c, next)
+                        : undefined
+                    }
+                  />
+                ))}
+            </div>
+          )}
+        </div>
+      </SortableContext>
+    );
+  }
 
   const swimlaneMap = new Map(swimlanes.map((s) => [s.id, s]));
   const columnMap = new Map(columns.map((c) => [c.id, c]));
@@ -235,6 +344,7 @@ export function DesktopKanban({
     setBusyAction(true);
     setNewColName("");
     setNewColDone(false);
+    setNewColDoneTouched(false);
     setAddingCol(false);
     try {
       await onAddColumn(name, newColColor, newColDone);
@@ -344,24 +454,37 @@ export function DesktopKanban({
               <div className="text-xs text-[var(--muted)] py-2">{emptyText}</div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3">
-                {lane.cards.map((card) => {
-                  const col = columnMap.get(card.column_id);
-                  return (
-                    <div key={card.id} className="space-y-1">
-                      {col && (
-                        <div className="text-[11px] font-medium text-[var(--muted)] px-1">
-                          {col.name}
-                        </div>
-                      )}
-                      <CardSummary
-                        card={card}
-                        column={col}
-                        swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                        onOpenCard={onOpenCard}
-                      />
-                    </div>
-                  );
-                })}
+                {[...lane.cards]
+                  .sort((a, b) => {
+                    const aFin = isCardFinished(a, columnMap.get(a.column_id)) ? 1 : 0;
+                    const bFin = isCardFinished(b, columnMap.get(b.column_id)) ? 1 : 0;
+                    return aFin - bFin;
+                  })
+                  .map((card) => {
+                    const col = columnMap.get(card.column_id);
+                    const finished = isCardFinished(card, col);
+                    return (
+                      <div key={card.id} className="space-y-1">
+                        {col && (
+                          <div className="text-[11px] font-medium text-[var(--muted)] px-1">
+                            {col.name}
+                          </div>
+                        )}
+                        <CardSummary
+                          card={card}
+                          column={col}
+                          swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                          isFinished={finished}
+                          onOpenCard={onOpenCard}
+                          onToggleFinished={
+                            onToggleCardFinished
+                              ? (c, next) => void onToggleCardFinished(c, next)
+                              : undefined
+                          }
+                        />
+                      </div>
+                    );
+                  })}
               </div>
             )}
           </section>
@@ -520,25 +643,23 @@ export function DesktopKanban({
                           className="w-72 shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-2.5 space-y-2"
                         >
                           <div className="flex items-center justify-between text-xs font-semibold px-1">
-                            <span>{col.name}</span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{col.name}</span>
+                              {col.is_done_column && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--success)]/15 text-[var(--success)] px-1.5 py-0.5 text-[10px] font-semibold">
+                                  <CheckCircle2 className="h-2.5 w-2.5" />
+                                  Done
+                                </span>
+                              )}
+                            </span>
                             <span className="text-[var(--muted)]">{cellCards.length}</span>
                           </div>
-                          <SortableContext
-                            items={cellCards.map((c) => c.id)}
-                            strategy={verticalListSortingStrategy}
-                          >
-                            <div className="space-y-2 min-h-[24px]">
-                              {cellCards.map((card) => (
-                                <SortableCardItem
-                                  key={card.id}
-                                  card={card}
-                                  column={col}
-                                  swimlane={lane.id ? swimlaneMap.get(lane.id) : null}
-                                  onOpenCard={onOpenCard}
-                                />
-                              ))}
-                            </div>
-                          </SortableContext>
+                          {renderZoneCardList(
+                            zoneId,
+                            cellCards,
+                            col,
+                            lane.id ? swimlaneMap.get(lane.id) ?? null : null
+                          )}
                           {renderInlineAdder(zoneId, col.id, lane.id)}
                         </DroppableZone>
                       );
@@ -642,18 +763,55 @@ export function DesktopKanban({
                   </button>
                 )}
 
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1 shrink-0">
+                  {col.is_done_column && colCards.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => toggleFinishedSection(zoneId)}
+                        title={
+                          foldedFinishedSections[zoneId]
+                            ? "Show finished tickets"
+                            : "Collapse all finished tickets in this column"
+                        }
+                        className="p-1 rounded hover:bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--fg)]"
+                      >
+                        {foldedFinishedSections[zoneId] ? (
+                          <ChevronsUpDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronsDownUp className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      {onArchiveFinishedColumn && (
+                        <button
+                          type="button"
+                          onClick={() => void onArchiveFinishedColumn(col.id)}
+                          title="Archive all finished tickets in this column now"
+                          className="p-1 rounded hover:bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--primary)]"
+                        >
+                          <Archive className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
                       void onUpdateColumn(col.id, { isDoneColumn: !col.is_done_column })
                     }
-                    title={col.is_done_column ? "Done column (click to unmark)" : "Mark as Done column"}
-                    className={`p-1 rounded hover:bg-[var(--surface)] ${
-                      col.is_done_column ? "text-[var(--success)]" : "text-[var(--muted)]"
+                    title={
+                      col.is_done_column
+                        ? "Finished/Done column (auto-collapses cards & archives in 7d) — click to unmark"
+                        : "Mark as Finished/Done column (collapses cards & auto-archives in 7 days)"
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10px] font-semibold transition ${
+                      col.is_done_column
+                        ? "bg-[var(--success)]/15 text-[var(--success)] hover:bg-[var(--success)]/25"
+                        : "text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)]"
                     }`}
                   >
-                    <MoreHorizontal className="h-3.5 w-3.5" />
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {col.is_done_column && <span>Done</span>}
                   </button>
                   <button
                     type="button"
@@ -676,22 +834,7 @@ export function DesktopKanban({
                 </div>
               ) : (
                 <>
-                  <SortableContext
-                    items={colCards.map((c) => c.id)}
-                    strategy={verticalListSortingStrategy}
-                  >
-                    <div className="space-y-2.5 min-h-[30px]">
-                      {colCards.map((card) => (
-                        <SortableCardItem
-                          key={card.id}
-                          card={card}
-                          column={col}
-                          swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                          onOpenCard={onOpenCard}
-                        />
-                      ))}
-                    </div>
-                  </SortableContext>
+                  {renderZoneCardList(zoneId, colCards, col, null)}
 
                   {renderInlineAdder(zoneId, col.id, null)}
                 </>
@@ -712,7 +855,13 @@ export function DesktopKanban({
                 autoFocus
                 required
                 value={newColName}
-                onChange={(e) => setNewColName(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNewColName(val);
+                  if (!newColDoneTouched) {
+                    setNewColDone(DONE_NAME_RE.test(val.trim()));
+                  }
+                }}
                 placeholder="Column name (e.g., Insta Reels)"
                 className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
               />
@@ -732,7 +881,10 @@ export function DesktopKanban({
                 <input
                   type="checkbox"
                   checked={newColDone}
-                  onChange={(e) => setNewColDone(e.target.checked)}
+                  onChange={(e) => {
+                    setNewColDoneTouched(true);
+                    setNewColDone(e.target.checked);
+                  }}
                 />
                 Mark as completed/published column
               </label>

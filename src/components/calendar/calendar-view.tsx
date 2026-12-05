@@ -3,6 +3,7 @@
 import React, { useMemo, useState } from "react";
 import {
   Calendar as CalendarIcon,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { updateCardAction } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { isCardFinished } from "@/lib/finished-tickets";
 import { getCardTintStyle } from "@/lib/member-colors";
 import { formatScheduledBadge, toLocalDateKey } from "@/lib/utils";
 import type { CardFull, Column } from "@/types/database";
@@ -103,7 +105,10 @@ export function CalendarView({
     return map;
   }, [cards]);
 
-  const unscheduledCards = useMemo(() => cards.filter((c) => !c.scheduled_at), [cards]);
+  const unscheduledCards = useMemo(
+    () => cards.filter((c) => !c.scheduled_at && !isCardFinished(c, columnMap.get(c.column_id))),
+    [cards, columnMap]
+  );
 
   async function scheduleCardOnDate(card: CardFull, targetDateKey: string) {
     const iso = buildScheduledIso(card, targetDateKey);
@@ -283,6 +288,7 @@ export function CalendarView({
                     {dayCards.map((c) => {
                       const col = columnMap.get(c.column_id);
                       const tint = getCardTintStyle(c.assignees, "compact");
+                      const finished = isCardFinished(c, col);
                       return (
                         <div
                           key={c.id}
@@ -292,10 +298,15 @@ export function CalendarView({
                           onClick={() => onOpenCard(c.id)}
                           style={tint}
                           className={`cursor-grab active:cursor-grabbing select-none rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] hover:border-[var(--primary)] space-y-0.5 transition ${
-                            dragCardId === c.id ? "opacity-45" : ""
+                            dragCardId === c.id ? "opacity-45" : finished ? "opacity-75" : ""
                           }`}
                         >
-                          <div className="font-semibold truncate">{c.title}</div>
+                          <div className="font-semibold truncate flex items-center gap-1">
+                            {finished && (
+                              <CheckCircle2 className="h-3 w-3 text-[var(--success)] shrink-0" />
+                            )}
+                            <span className="truncate">{c.title}</span>
+                          </div>
                           <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
                             <span className="truncate">{col?.name}</span>
                             {c.has_specific_time && c.scheduled_at && (
@@ -448,12 +459,15 @@ export function CalendarView({
             (cardsByDay.get(selectedDayKey) ?? []).map((c) => {
               const col = columnMap.get(c.column_id);
               const tint = getCardTintStyle(c.assignees, "compact");
+              const finished = isCardFinished(c, col);
               return (
                 <div
                   key={c.id}
                   onClick={() => onOpenCard(c.id)}
                   style={tint}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
+                  className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5 ${
+                    finished ? "opacity-75" : ""
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
                     <span className="font-semibold text-[var(--primary)]">
@@ -461,7 +475,12 @@ export function CalendarView({
                     </span>
                     <span>{col?.name}</span>
                   </div>
-                  <div className="text-sm font-semibold">{c.title}</div>
+                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                    {finished && (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                    )}
+                    <span className="truncate">{c.title}</span>
+                  </div>
                   <div className="flex items-center justify-between text-xs text-[var(--muted)]">
                     <span>
                       {c.assignees.map((a) => a.display_name).join(", ") || "Unassigned"}

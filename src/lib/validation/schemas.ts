@@ -60,6 +60,7 @@ export const createCardSchema = z.object({
   labelIds: z.array(z.string().uuid()).optional().default([]),
   categoryIds: z.array(z.string().uuid()).optional().default([]),
   templateId: z.string().uuid().nullable().optional(),
+  isCompleted: z.boolean().optional(),
   copyFields: z.array(copyFieldInputSchema).optional().default([]),
   checklists: z
     .array(
@@ -91,6 +92,7 @@ export const updateCardSchema = z.object({
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
   hasSpecificTime: z.boolean().optional(),
   coverAttachmentId: z.string().uuid().nullable().optional(),
+  isCompleted: z.boolean().optional(),
   isArchived: z.boolean().optional(),
   assigneeIds: z.array(z.string().uuid()).optional(),
   assignedAgentId: z.string().uuid().nullable().optional(),

@@ -89,6 +89,7 @@ export async function GET() {
             { name: "label", in: "query", schema: { type: "string" } },
             { name: "scheduledFrom", in: "query", schema: { type: "string" } },
             { name: "scheduledTo", in: "query", schema: { type: "string" } },
+            { name: "includeArchived", in: "query", schema: { type: "boolean" } },
           ],
           responses: { "200": { description: "Matching cards" } },
         },
@@ -112,6 +113,7 @@ export async function GET() {
                     labels: { type: "array", items: { type: "string" } },
                     scheduledAt: { type: "string" },
                     hasSpecificTime: { type: "boolean" },
+                    isCompleted: { type: "boolean" },
                     copyFields: {
                       type: "array",
                       items: {

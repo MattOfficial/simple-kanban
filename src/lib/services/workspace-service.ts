@@ -3,6 +3,11 @@ import type { VerifiedAuthUser } from "@/lib/auth/fast-auth";
 import { buildFallbackProfile } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeTelegramUsername, slugify } from "@/lib/utils";
+import { isCardDueForAutoArchive } from "@/lib/finished-tickets";
+import {
+  autoArchiveExpiredCardRows,
+  autoArchiveExpiredCardsForGroup,
+} from "./archive-service";
 import {
   assertBoardInGroup,
   logActivity,
@@ -11,6 +16,7 @@ import {
 } from "./context";
 import type {
   AgentIdentity,
+  ArchiveWorkspaceData,
   Board,
   BoardWorkspaceData,
   CardAttachment,
@@ -268,7 +274,7 @@ const EMBEDDED_BOARD_CARDS_SELECT =
   "*, card_assignees(user_id), card_labels(label_id), card_categories(category_id), card_copy_fields(*), checklists(*, checklist_items(*)), card_links(*), card_attachments!card_attachments_card_id_fkey(*), card_comments(*)";
 
 const EMBEDDED_CALENDAR_CARDS_SELECT =
-  "id, board_id, column_id, swimlane_id, position, title, description, priority, scheduled_at, has_specific_time, cover_attachment_id, is_archived, created_by_user_id, created_by_agent_id, assigned_agent_id, created_at, updated_at, card_assignees(user_id), card_labels(label_id), card_categories(category_id), boards!inner(group_id)";
+  "id, board_id, column_id, swimlane_id, position, title, description, priority, scheduled_at, has_specific_time, cover_attachment_id, is_archived, completed_at, archived_at, created_by_user_id, created_by_agent_id, assigned_agent_id, created_at, updated_at, card_assignees(user_id), card_labels(label_id), card_categories(category_id), boards!inner(group_id)";
 
 function buildDirectoryMaps(
   members: GroupMember[],
@@ -538,9 +544,33 @@ export async function loadBoardPageBundle(
     getGroupDirectory(db, activeGroup.id),
   ]);
 
+  const rawCardRows = (cardsRes.data ?? []) as Record<string, unknown>[];
+  const expiredRows = rawCardRows.filter((row) =>
+    isCardDueForAutoArchive({
+      is_archived: Boolean(row.is_archived),
+      completed_at: (row.completed_at as string | null | undefined) ?? null,
+    })
+  );
+  if (expiredRows.length > 0) {
+    await autoArchiveExpiredCardRows(
+      db,
+      expiredRows.map((row) => ({
+        id: String(row.id),
+        board_id: String(row.board_id),
+        title: typeof row.title === "string" ? row.title : undefined,
+      })),
+      activeGroup.id
+    );
+  }
+  const expiredIdSet = new Set(expiredRows.map((row) => String(row.id)));
+  const activeCardRows =
+    expiredIdSet.size > 0
+      ? rawCardRows.filter((row) => !expiredIdSet.has(String(row.id)))
+      : rawCardRows;
+
   const cards = await hydrateEmbeddedCardRows(
     db,
-    (cardsRes.data ?? []) as Record<string, unknown>[],
+    activeCardRows,
     directory.members,
     directory.agents,
     directory.labels,
@@ -565,6 +595,7 @@ export async function loadBoardPageBundle(
       templates: (tplRes.data ?? []) as CardTemplate[],
       cards,
       storageBytesUsed: 0,
+      autoArchivedCount: expiredRows.length,
     },
   };
 }
@@ -653,9 +684,33 @@ export async function loadCalendarPageBundle(
     }
   );
 
+  const rawCalRows = (cardsRes.data ?? []) as Record<string, unknown>[];
+  const expiredCalRows = rawCalRows.filter((row) =>
+    isCardDueForAutoArchive({
+      is_archived: Boolean(row.is_archived),
+      completed_at: (row.completed_at as string | null | undefined) ?? null,
+    })
+  );
+  if (expiredCalRows.length > 0) {
+    await autoArchiveExpiredCardRows(
+      db,
+      expiredCalRows.map((row) => ({
+        id: String(row.id),
+        board_id: String(row.board_id),
+        title: typeof row.title === "string" ? row.title : undefined,
+      })),
+      activeGroup.id
+    );
+  }
+  const expiredCalIdSet = new Set(expiredCalRows.map((row) => String(row.id)));
+  const activeCalRows =
+    expiredCalIdSet.size > 0
+      ? rawCalRows.filter((row) => !expiredCalIdSet.has(String(row.id)))
+      : rawCalRows;
+
   const cards = await hydrateEmbeddedCardRows(
     db,
-    (cardsRes.data ?? []) as Record<string, unknown>[],
+    activeCalRows,
     directory.members,
     directory.agents,
     directory.labels,
@@ -748,6 +803,86 @@ export async function loadSettingsPageBundle(
   };
 }
 
+export async function loadArchivePageBundle(
+  db: SupabaseClient,
+  user: VerifiedAuthUser,
+  groupId?: string
+): Promise<ArchiveWorkspaceData | null> {
+  const { profile, notifications, groups } = await loadUserBootstrap(db, user);
+  if (groups.length === 0) return null;
+
+  const activeGroup = (groupId ? groups.find((g) => g.id === groupId) : null) ?? groups[0];
+
+  await autoArchiveExpiredCardsForGroup(db, activeGroup.id);
+
+  const [boardsRes, directory, colsRes, lanesRes, archivedRes] = await Promise.all([
+    db
+      .from("boards")
+      .select("*")
+      .eq("group_id", activeGroup.id)
+      .eq("is_archived", false)
+      .order("position", { ascending: true }),
+    getGroupDirectory(db, activeGroup.id),
+    db
+      .from("columns")
+      .select("*, boards!inner(group_id)")
+      .eq("boards.group_id", activeGroup.id)
+      .order("position", { ascending: true }),
+    db
+      .from("swimlanes")
+      .select("*, boards!inner(group_id)")
+      .eq("boards.group_id", activeGroup.id)
+      .order("position", { ascending: true }),
+    db
+      .from("cards")
+      .select(`${EMBEDDED_BOARD_CARDS_SELECT}, boards!inner(group_id, is_archived)`)
+      .eq("boards.group_id", activeGroup.id)
+      .eq("boards.is_archived", false)
+      .eq("is_archived", true)
+      .order("archived_at", { ascending: false })
+      .order("updated_at", { ascending: false })
+      .limit(250),
+  ]);
+
+  const columns = ((colsRes.data ?? []) as Array<Column & { boards?: unknown }>).map(
+    ({ boards: _b, ...col }) => {
+      void _b;
+      return col as Column;
+    }
+  );
+  const swimlanes = ((lanesRes.data ?? []) as Array<Swimlane & { boards?: unknown }>).map(
+    ({ boards: _b, ...lane }) => {
+      void _b;
+      return lane as Swimlane;
+    }
+  );
+
+  const archivedCards = await hydrateEmbeddedCardRows(
+    db,
+    (archivedRes.data ?? []) as Record<string, unknown>[],
+    directory.members,
+    directory.agents,
+    directory.labels,
+    directory.categories,
+    { signCoverUrlsOnly: true }
+  );
+
+  return {
+    profile,
+    notifications,
+    groups,
+    activeGroup,
+    boards: (boardsRes.data ?? []) as Board[],
+    columns,
+    swimlanes,
+    members: directory.members,
+    agents: directory.agents,
+    labels: directory.labels,
+    categories: directory.categories,
+    archivedCards,
+  };
+}
+
 export async function getBoardWorkspaceData(
   db: SupabaseClient,
   userId: string,
@@ -837,9 +972,33 @@ export async function getBoardWorkspaceData(
         .eq("cards.boards.group_id", activeGroup.id),
     ]);
 
+  const rawBoardRows = (cardsRes.data ?? []) as Record<string, unknown>[];
+  const expiredBoardRows = rawBoardRows.filter((row) =>
+    isCardDueForAutoArchive({
+      is_archived: Boolean(row.is_archived),
+      completed_at: (row.completed_at as string | null | undefined) ?? null,
+    })
+  );
+  if (expiredBoardRows.length > 0) {
+    await autoArchiveExpiredCardRows(
+      db,
+      expiredBoardRows.map((row) => ({
+        id: String(row.id),
+        board_id: String(row.board_id),
+        title: typeof row.title === "string" ? row.title : undefined,
+      })),
+      activeGroup.id
+    );
+  }
+  const expiredBoardIdSet = new Set(expiredBoardRows.map((row) => String(row.id)));
+  const activeBoardRows =
+    expiredBoardIdSet.size > 0
+      ? rawBoardRows.filter((row) => !expiredBoardIdSet.has(String(row.id)))
+      : rawBoardRows;
+
   const cards = await hydrateCardsForBoard(
     db,
-    (cardsRes.data ?? []) as Record<string, unknown>[],
+    activeBoardRows,
     members,
     agents,
     labels,
@@ -865,6 +1024,7 @@ export async function getBoardWorkspaceData(
     templates: (tplRes.data ?? []) as CardTemplate[],
     cards,
     storageBytesUsed,
+    autoArchivedCount: expiredBoardRows.length,
   };
 }
 
@@ -1291,12 +1451,13 @@ export async function updateColumn(
 ): Promise<Column> {
   const { data: existing } = await db
     .from("columns")
-    .select("id, board_id, boards!inner(group_id)")
+    .select("id, board_id, is_done_column, boards!inner(group_id)")
     .eq("id", columnId)
     .eq("boards.group_id", groupId)
     .maybeSingle();
 
   if (!existing) throw new Error("Column not found in this group");
+  const wasDoneColumn = Boolean(existing.is_done_column);
 
   const updatePayload: Record<string, unknown> = {};
   if (patch.name !== undefined) {
@@ -1329,6 +1490,27 @@ export async function updateColumn(
     }
     throw new Error(error?.message ?? "Failed to update column");
   }
+
+  if (
+    patch.isDoneColumn !== undefined &&
+    patch.isDoneColumn !== wasDoneColumn
+  ) {
+    if (patch.isDoneColumn) {
+      await db
+        .from("cards")
+        .update({ completed_at: new Date().toISOString() })
+        .eq("column_id", columnId)
+        .eq("is_archived", false)
+        .is("completed_at", null);
+    } else {
+      await db
+        .from("cards")
+        .update({ completed_at: null })
+        .eq("column_id", columnId)
+        .eq("is_archived", false);
+    }
+  }
+
   return data as Column;
 }
 
