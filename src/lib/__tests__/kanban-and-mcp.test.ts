@@ -18,15 +18,27 @@ import {
   isValidTelegramButtonUrl,
 } from "@/lib/notifications/dispatch";
 import {
+  addCardComment,
+  addChecklist,
+  addChecklistItem,
   archiveFinishedCards,
   createCard,
   deleteCardPermanently,
+  dispatchCardBatchNotification,
   moveCard,
   restoreCard,
   saveCardAsTemplate,
   searchCards,
+  toggleChecklistItem,
   updateCard,
 } from "@/lib/services/card-service";
+import { enqueueCardMutation, waitForCardQueueIdle } from "@/lib/card-mutation-queue";
+import {
+  computeCardSessionChanges,
+  createCardSessionSnapshot,
+  hasCardSessionChanges,
+  rebaseHydratedCollectionsInSnapshot,
+} from "@/lib/card-session-batch";
 import {
   autoArchiveExpiredCardsForGroup,
   autoArchiveExpiredCardsGlobal,
@@ -273,6 +285,15 @@ function createMockSupabase() {
             data: matched.map((cl) => ({
               ...cl,
               checklist_items: tables.checklist_items.filter((i) => i.checklist_id === cl.id),
+            })),
+            error: null,
+          };
+        }
+        if (table === "checklist_items") {
+          return {
+            data: matched.map((item) => ({
+              ...item,
+              checklists: tables.checklists.find((cl) => cl.id === item.checklist_id) ?? null,
             })),
             error: null,
           };
@@ -1208,5 +1229,285 @@ describe("Self-Documenting Remote MCP Server", () => {
       (mcpUpdateRes.body.result as { content: Array<{ text: string }> }).content[0].text
     ) as { completed_at: string | null };
     expect(mcpReopened.completed_at).toBeNull();
+  });
+
+  it("serializes concurrent per-card mutations without dropping or reordering writes", async () => {
+    const cardId = "card-queue-test-1";
+    const events: string[] = [];
+    const pendingCounts: number[] = [];
+
+    const p1 = enqueueCardMutation(
+      cardId,
+      async () => {
+        events.push("t1:start");
+        await new Promise((r) => setTimeout(r, 25));
+        events.push("t1:end");
+        return "one";
+      },
+      (n) => pendingCounts.push(n)
+    );
+
+    const p2 = enqueueCardMutation(
+      cardId,
+      async () => {
+        events.push("t2:start");
+        await new Promise((r) => setTimeout(r, 5));
+        events.push("t2:end");
+        throw new Error("simulated failure");
+      },
+      (n) => pendingCounts.push(n)
+    );
+
+    const p3 = enqueueCardMutation(
+      cardId,
+      async () => {
+        events.push("t3:start");
+        events.push("t3:end");
+        return "three";
+      },
+      (n) => pendingCounts.push(n)
+    );
+
+    const [r1, r2, r3] = await Promise.allSettled([p1, p2, p3]);
+    await waitForCardQueueIdle(cardId);
+
+    expect(r1).toEqual({ status: "fulfilled", value: "one" });
+    expect(r2.status).toBe("rejected");
+    expect(r3).toEqual({ status: "fulfilled", value: "three" });
+    expect(events).toEqual([
+      "t1:start",
+      "t1:end",
+      "t2:start",
+      "t2:end",
+      "t3:start",
+      "t3:end",
+    ]);
+    expect(pendingCounts[0]).toBe(1);
+    expect(pendingCounts[1]).toBe(2);
+    expect(pendingCounts[2]).toBe(3);
+    expect(pendingCounts[pendingCounts.length - 1]).toBe(0);
+  });
+
+  it("computes net card session changes, cancels net-zero toggles, and supports lazy hydration", async () => {
+    const { client, tables, groupId, boardId } = createMockSupabase();
+    const actor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Studio Owner",
+    };
+
+    const colScripting = await createColumn(client, groupId, actor, { boardId, name: "Scripting" });
+    const colReady = await createColumn(client, groupId, actor, { boardId, name: "Ready to Post" });
+    const baseCard = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: colScripting.id,
+      title: "Workflow Video",
+      checklists: [{ title: "QA", items: ["Check audio", "Verify caption"] }],
+    });
+
+    const cols = tables.columns as unknown as Parameters<typeof createCardSessionSnapshot>[1];
+    const snapshot = createCardSessionSnapshot(baseCard, cols, []);
+
+    // Net-zero changes produce empty diff
+    const noNetChanges = computeCardSessionChanges(snapshot, baseCard, {
+      columns: cols,
+      swimlanes: [],
+    });
+    expect(hasCardSessionChanges(noNetChanges)).toBe(false);
+
+    // Multi-action changes produce consolidated diff
+    const priyanshiProfile = tables.profiles[1] as unknown as typeof baseCard.assignees[number];
+    const editedCard = {
+      ...baseCard,
+      column_id: colReady.id,
+      priority: "urgent" as const,
+      assignees: [priyanshiProfile],
+      checklists: baseCard.checklists.map((cl) => ({
+        ...cl,
+        items: cl.items.map((it, idx) => (idx === 0 ? { ...it, is_completed: true } : it)),
+      })),
+      comments: [
+        {
+          id: "comment-new-1",
+          card_id: baseCard.id,
+          author_user_id: actor.userId,
+          author_agent_id: null,
+          body: "Ready for @Priyanshi!",
+          created_at: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const changes = computeCardSessionChanges(snapshot, editedCard, {
+      columns: cols,
+      swimlanes: [],
+    });
+    expect(hasCardSessionChanges(changes)).toBe(true);
+    expect(changes.addedAssigneeIds).toEqual(["66666666-6666-4666-8666-666666666666"]);
+    expect(changes.columnChange).toEqual({
+      fromName: "Scripting",
+      toName: "Ready to Post",
+      toIsDone: false,
+    });
+    expect(changes.priorityChange).toEqual({ from: "medium", to: "urgent" });
+    expect(changes.completedChecklistItems).toEqual(["Check audio"]);
+    expect(changes.addedComments).toEqual(["Ready for @Priyanshi!"]);
+
+    // Lazy hydration rebase (e.g. Group Calendar) keeps top-level edits while seeding hydrated checklists
+    const calendarSkeleton = { ...baseCard, checklists: [], comments: [] };
+    const calSnapshot = createCardSessionSnapshot(calendarSkeleton, cols, []);
+    rebaseHydratedCollectionsInSnapshot(calSnapshot, baseCard);
+    const calAfterAssignOnly = computeCardSessionChanges(
+      calSnapshot,
+      { ...baseCard, assignees: [priyanshiProfile] },
+      { columns: cols, swimlanes: [] }
+    );
+    expect(calAfterAssignOnly.addedAssigneeIds).toEqual(["66666666-6666-4666-8666-666666666666"]);
+    expect(calAfterAssignOnly.addedChecklistTitles).toBeUndefined();
+    expect(calAfterAssignOnly.addedChecklistItems).toBeUndefined();
+  });
+
+  it("suppresses per-action notifications while ticket is open and sends one batched notification on close", async () => {
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+    const prevFetch = globalThis.fetch;
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_TOKEN";
+    process.env.NEXT_PUBLIC_APP_URL = "http://localhost:3000";
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const { client, tables, groupId, boardId } = createMockSupabase();
+      const priyanshiId = "66666666-6666-4666-8666-666666666666";
+      const priyanshiProfile = tables.profiles.find((p) => p.id === priyanshiId)!;
+      tables.group_members.push({
+        group_id: groupId,
+        user_id: priyanshiId,
+        role: "member",
+        joined_at: "2026-12-01T00:00:00Z",
+        profile: priyanshiProfile,
+      });
+      await client
+        .from("groups")
+        .update({ telegram_group_chat_id: "-100123456789" })
+        .eq("id", groupId);
+
+      const actor = {
+        kind: "user" as const,
+        userId: "33333333-3333-4333-8333-333333333333",
+        displayName: "Matt",
+      };
+
+      const colScripting = await createColumn(client, groupId, actor, { boardId, name: "Scripting" });
+      const colReady = await createColumn(client, groupId, actor, { boardId, name: "Ready to Post" });
+
+      const initialCard = await createCard(client, groupId, actor, {
+        boardId,
+        columnId: colScripting.id,
+        title: "Batch Test Reel",
+      });
+      const cl = await addChecklist(client, groupId, initialCard.id, "Publish QA");
+      const item1 = await addChecklistItem(client, groupId, cl.id, "Export 9:16");
+      const openedCard = await (
+        await import("@/lib/services/card-service")
+      ).getCardFull(client, groupId, initialCard.id);
+
+      const cols = tables.columns as unknown as Parameters<typeof createCardSessionSnapshot>[1];
+      const snapshot = createCardSessionSnapshot(openedCard, cols, []);
+
+      tables.notifications.length = 0;
+      sentPayloads.length = 0;
+
+      // Perform multiple actions inside the open ticket with notify=false
+      await updateCard(
+        client,
+        groupId,
+        actor,
+        openedCard.id,
+        { assigneeIds: [priyanshiId] },
+        { notify: false }
+      );
+      await toggleChecklistItem(client, groupId, actor, item1.id, true);
+      await updateCard(
+        client,
+        groupId,
+        actor,
+        openedCard.id,
+        { columnId: colReady.id, priority: "urgent" },
+        { notify: false }
+      );
+      await addCardComment(client, groupId, actor, openedCard.id, "Ready to upload!", {
+        notify: false,
+      });
+
+      // Zero notifications while the ticket remains open
+      expect(tables.notifications).toHaveLength(0);
+      expect(sentPayloads).toHaveLength(0);
+
+      // Simulate closing the ticket -> compute diff and flush 1 batched notification
+      const finalCard = await (
+        await import("@/lib/services/card-service")
+      ).getCardFull(client, groupId, initialCard.id);
+      const changes = computeCardSessionChanges(snapshot, finalCard, {
+        columns: cols,
+        swimlanes: [],
+      });
+
+      const flushRes = await dispatchCardBatchNotification(
+        client,
+        groupId,
+        actor,
+        openedCard.id,
+        changes
+      );
+      expect(flushRes.sent).toBe(true);
+
+      // Exactly 1 in-app notification for Priyanshi (and 0 for Matt)
+      expect(tables.notifications).toHaveLength(1);
+      expect(tables.notifications[0].user_id).toBe(priyanshiId);
+      expect(tables.notifications[0].title).toBe("Updated: Batch Test Reel");
+      expect(String(tables.notifications[0].body)).toContain("Assigned to you");
+      expect(String(tables.notifications[0].body)).toContain("Moved to Ready to Post");
+      expect(String(tables.notifications[0].body)).toContain("Priority set to Urgent");
+      expect(String(tables.notifications[0].body)).toContain("Checked 1 item: Export 9:16");
+      expect(String(tables.notifications[0].body)).toContain('Commented: "Ready to upload!"');
+
+      // Exactly 1 DM + 1 shared Telegram group message
+      expect(sentPayloads).toHaveLength(2);
+      const dm = sentPayloads.find((p) => p.chat_id === "987654321");
+      const groupMsg = sentPayloads.find((p) => p.chat_id === "-100123456789");
+      expect(String(dm?.text)).toContain("Updated: Batch Test Reel");
+      expect(String(dm?.text)).toContain("Assigned to you");
+      expect(String(groupMsg?.text)).toContain("Assigned to @priyanshi_ig");
+      expect(String(groupMsg?.text)).toContain("Moved to Ready to Post");
+
+      // Empty/net-zero changes on close send nothing
+      tables.notifications.length = 0;
+      sentPayloads.length = 0;
+      const noopFlush = await dispatchCardBatchNotification(client, groupId, actor, openedCard.id, {});
+      expect(noopFlush.sent).toBe(false);
+      expect(tables.notifications).toHaveLength(0);
+      expect(sentPayloads).toHaveLength(0);
+
+      // Single-action session on close uses crisp single-event format
+      const singleRes = await dispatchCardBatchNotification(client, groupId, actor, openedCard.id, {
+        addedAssigneeIds: [priyanshiId],
+      });
+      expect(singleRes.sent).toBe(true);
+      expect(tables.notifications).toHaveLength(1);
+      expect(tables.notifications[0].title).toBe("Assigned: Batch Test Reel");
+      expect(tables.notifications[0].body).toBe('Matt assigned you to "Batch Test Reel".');
+    } finally {
+      process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+      globalThis.fetch = prevFetch;
+    }
   });
 });

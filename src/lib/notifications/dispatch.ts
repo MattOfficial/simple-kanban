@@ -11,6 +11,18 @@ export interface NotifyPayload {
   type: "assigned" | "moved" | "mentioned" | "agent_update" | "scheduled";
   title: string;
   body: string;
+  perRecipient?: Record<
+    string,
+    {
+      type?: "assigned" | "moved" | "mentioned" | "agent_update" | "scheduled";
+      title?: string;
+      body: string;
+    }
+  >;
+  emailTriggers?: {
+    assignedUserIds?: string[];
+    mentionedUserIds?: string[];
+  };
   groupTitle?: string;
   /** Optional text template containing {{mentions}} for shared group Telegram alerts */
   groupBodyTemplate?: string;
@@ -265,17 +277,28 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
 
   for (const profile of profiles) {
     const prefs = (profile.notification_prefs || {}) as Partial<NotificationPrefs>;
+    const custom = payload.perRecipient?.[profile.id];
+    const effectiveType = custom?.type ?? payload.type;
+    const effectiveTitle = custom?.title ?? payload.title;
+    const effectiveBody = custom?.body ?? payload.body;
+
     const inAppEnabled = prefs.in_app !== false;
     const telegramEnabled = prefs.telegram !== false;
+    const wasAssigned = payload.emailTriggers
+      ? payload.emailTriggers.assignedUserIds?.includes(profile.id) ?? false
+      : effectiveType === "assigned";
+    const wasMentioned = payload.emailTriggers
+      ? payload.emailTriggers.mentionedUserIds?.includes(profile.id) ?? false
+      : effectiveType === "mentioned";
     const emailWanted =
-      (payload.type === "assigned" && prefs.email_on_assign !== false) ||
-      (payload.type === "mentioned" && prefs.email_on_mention !== false);
+      (wasAssigned && prefs.email_on_assign !== false) ||
+      (wasMentioned && prefs.email_on_mention !== false);
 
     let emailedAt: string | null = null;
     let telegramSentAt: string | null = null;
 
     if (telegramEnabled && profile.telegram_chat_id) {
-      const msg = `<b>${escapeHtml(payload.title)}</b>\n${escapeHtml(payload.body)}${group ? `\n<i>${escapeHtml(group.name)}</i>` : ""}`;
+      const msg = `<b>${escapeHtml(effectiveTitle)}</b>\n${escapeHtml(effectiveBody)}${group ? `\n<i>${escapeHtml(group.name)}</i>` : ""}`;
       const ok = await sendTelegramMessage(profile.telegram_chat_id, msg, actionUrl);
       if (ok) telegramSentAt = new Date().toISOString();
     }
@@ -283,12 +306,12 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
     if (emailWanted && profile.email) {
       const html = `
         <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:16px">
-          <h2 style="margin:0 0 8px 0">${escapeHtml(payload.title)}</h2>
-          <p style="color:#444;margin:0 0 16px 0">${escapeHtml(payload.body)}</p>
+          <h2 style="margin:0 0 8px 0">${escapeHtml(effectiveTitle)}</h2>
+          <p style="color:#444;margin:0 0 16px 0">${escapeHtml(effectiveBody).replace(/\n/g, "<br/>")}</p>
           <a href="${actionUrl}" style="display:inline-block;padding:10px 16px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:8px">Open in Kanban</a>
         </div>
       `;
-      const ok = await sendGmailEmail(profile.email, payload.title, html);
+      const ok = await sendGmailEmail(profile.email, effectiveTitle, html);
       if (ok) emailedAt = new Date().toISOString();
     }
 
@@ -297,9 +320,9 @@ export async function dispatchNotifications(payload: NotifyPayload): Promise<voi
         user_id: profile.id,
         group_id: payload.groupId,
         card_id: payload.cardId ?? null,
-        type: payload.type,
-        title: payload.title,
-        body: payload.body,
+        type: effectiveType,
+        title: effectiveTitle,
+        body: effectiveBody,
         emailed_at: emailedAt,
         telegram_sent_at: telegramSentAt,
       });

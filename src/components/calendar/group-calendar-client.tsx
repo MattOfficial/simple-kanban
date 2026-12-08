@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getCardDetailsAction } from "@/app/actions/board-actions";
 import { AppShell } from "@/components/navigation/app-shell";
@@ -55,11 +55,24 @@ export function GroupCalendarClient({
   const [hydratedCardIds, setHydratedCardIds] = useState<Record<string, boolean>>({});
   const [assigneeFilter, setAssigneeFilter] = useState("all");
   const [openCardId, setOpenCardId] = useState<string | null>(null);
+  const [pendingCardOps, setPendingCardOps] = useState<Record<string, number>>({});
 
   if (initialCards !== prevInitialCards) {
     setPrevInitialCards(initialCards);
-    setCards(initialCards);
-    setHydratedCardIds({});
+    setCards((prev) => {
+      const preservedById = new Map<string, CardFull>();
+      for (const c of prev) {
+        if (c.id === openCardId || (pendingCardOps[c.id] ?? 0) > 0) {
+          preservedById.set(c.id, c);
+        }
+      }
+      return initialCards.map((c) => preservedById.get(c.id) ?? c);
+    });
+    setHydratedCardIds((prev) => {
+      const next: Record<string, boolean> = {};
+      if (openCardId && prev[openCardId]) next[openCardId] = true;
+      return next;
+    });
   }
 
   function handleCardUpdated(updated: CardFull) {
@@ -71,12 +84,52 @@ export function GroupCalendarClient({
     );
   }
 
+  const handlePatchCard = useCallback(
+    (cardId: string, updater: (current: CardFull) => CardFull) => {
+      setCards((prev) =>
+        prev.flatMap((c) => {
+          if (c.id !== cardId) return [c];
+          const next = updater(c);
+          return next.is_archived ? [] : [next];
+        })
+      );
+    },
+    []
+  );
+
+  const handleCardPendingChange = useCallback((cardId: string, count: number) => {
+    setPendingCardOps((prev) => {
+      if (count <= 0) {
+        if (!(cardId in prev)) return prev;
+        const next = { ...prev };
+        delete next[cardId];
+        return next;
+      }
+      if (prev[cardId] === count) return prev;
+      return { ...prev, [cardId]: count };
+    });
+  }, []);
+
   function handleOpenCard(cardId: string) {
     setOpenCardId(cardId);
     if (!hydratedCardIds[cardId]) {
       void getCardDetailsAction(activeGroup.id, cardId)
         .then((fullCard) => {
-          handleCardUpdated(fullCard);
+          setHydratedCardIds((prev) => ({ ...prev, [cardId]: true }));
+          setCards((prev) =>
+            prev.map((c) => {
+              if (c.id !== cardId) return c;
+              return {
+                ...c,
+                copy_fields: c.copy_fields.length > 0 ? c.copy_fields : fullCard.copy_fields,
+                checklists: c.checklists.length > 0 ? c.checklists : fullCard.checklists,
+                links: c.links.length > 0 ? c.links : fullCard.links,
+                attachments: c.attachments.length > 0 ? c.attachments : fullCard.attachments,
+                comments: c.comments.length > 0 ? c.comments : fullCard.comments,
+                cover_url: c.cover_url ?? fullCard.cover_url ?? null,
+              };
+            })
+          );
         })
         .catch(() => {
           // Modal still renders core metadata if background fetch fails.
@@ -169,6 +222,7 @@ export function GroupCalendarClient({
 
       {activeCard && (
         <CardDetailModal
+          key={activeCard.id}
           groupId={activeGroup.id}
           boardId={activeCard.board_id}
           boards={boards}
@@ -179,9 +233,12 @@ export function GroupCalendarClient({
           agents={agents}
           labels={labels}
           categories={categories}
+          detailsLoaded={Boolean(hydratedCardIds[activeCard.id])}
           onClose={() => setOpenCardId(null)}
           onRefresh={() => router.refresh()}
           onCardUpdated={handleCardUpdated}
+          onPatchCard={handlePatchCard}
+          onPendingChange={handleCardPendingChange}
           onCardMovedToBoard={(updated) => handleCardUpdated(updated)}
         />
       )}

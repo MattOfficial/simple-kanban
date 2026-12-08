@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { dispatchNotifications } from "@/lib/notifications/dispatch";
-import { detectLinkProvider } from "@/lib/utils";
+import { hasCardSessionChanges, type CardSessionChanges } from "@/lib/card-session-batch";
+import { dispatchNotifications, type NotifyPayload } from "@/lib/notifications/dispatch";
+import { detectLinkProvider, formatScheduledBadge } from "@/lib/utils";
 import {
   assertBoardInGroup,
   assertCardInGroup,
@@ -15,6 +16,7 @@ import type {
   CardPriority,
   CopyField,
   CopyFieldType,
+  GroupMember,
   TemplateChecklistDef,
   TemplateCopyFieldDef,
 } from "@/types/database";
@@ -485,8 +487,10 @@ export async function updateCard(
     assignedAgentId?: string | null;
     labelIds?: string[];
     categoryIds?: string[];
-  }
+  },
+  options?: { notify?: boolean }
 ): Promise<CardFull> {
+  const shouldNotify = options?.notify !== false;
   const existing = await assertCardInGroup(db, cardId, groupId);
 
   const updateFields: Record<string, unknown> = {};
@@ -572,7 +576,7 @@ export async function updateCard(
     const newlyAddedOther = newlyAddedAll.filter(
       (uid) => actor.kind !== "user" || uid !== actor.userId
     );
-    if (newlyAddedAll.length > 0) {
+    if (shouldNotify && newlyAddedAll.length > 0) {
       const cardTitle = patch.title ?? existing.title;
       const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
       await dispatchNotifications({
@@ -608,7 +612,7 @@ export async function updateCard(
     }
   }
 
-  if (patch.columnId && patch.columnId !== existing.column_id) {
+  if (shouldNotify && patch.columnId && patch.columnId !== existing.column_id) {
     await notifyCardMoved(
       db,
       groupId,
@@ -645,8 +649,10 @@ export async function moveCard(
     swimlaneId?: string | null;
     swimlaneName?: string | null;
     position?: number | "top" | "bottom";
-  }
+  },
+  options?: { notify?: boolean }
 ): Promise<CardFull> {
+  const shouldNotify = options?.notify !== false;
   const existing = await assertCardInGroup(db, cardId, groupId);
 
   let destinationBoardId = existing.board_id;
@@ -803,7 +809,7 @@ export async function moveCard(
     },
   });
 
-  if (targetColumnId !== existing.column_id || switchingBoards) {
+  if (shouldNotify && (targetColumnId !== existing.column_id || switchingBoards)) {
     await notifyCardMoved(
       db,
       groupId,
@@ -1059,13 +1065,30 @@ export async function deleteCardLink(db: SupabaseClient, groupId: string, linkId
   if (error) throw new Error(error.message);
 }
 
+function extractMentionedUserIds(bodies: string[], members: GroupMember[]): string[] {
+  if (bodies.length === 0) return [];
+  const lowerCombined = bodies.map((b) => b.toLowerCase()).join("\n");
+  return members
+    .filter((m) => {
+      if (!m.profile) return false;
+      const byDisplay = lowerCombined.includes(`@${m.profile.display_name.toLowerCase()}`);
+      const byTgHandle = m.profile.telegram_username
+        ? lowerCombined.includes(`@${m.profile.telegram_username.toLowerCase()}`)
+        : false;
+      return byDisplay || byTgHandle;
+    })
+    .map((m) => m.user_id);
+}
+
 export async function addCardComment(
   db: SupabaseClient,
   groupId: string,
   actor: ActorContext,
   cardId: string,
-  body: string
+  body: string,
+  options?: { notify?: boolean }
 ) {
+  const shouldNotify = options?.notify !== false;
   const card = await assertCardInGroup(db, cardId, groupId);
   const { data, error } = await db
     .from("card_comments")
@@ -1087,49 +1110,403 @@ export async function addCardComment(
     action: "card.commented",
   });
 
-  // Notify card assignees (and any @mentioned display name)
+  if (shouldNotify) {
+    // Notify card assignees (and any @mentioned display name)
+    const [{ data: assignees }, directory] = await Promise.all([
+      db.from("card_assignees").select("user_id").eq("card_id", cardId),
+      getGroupDirectory(db, groupId),
+    ]);
+
+    const mentionedIds = extractMentionedUserIds([body], directory.members);
+
+    const targetIds = [
+      ...new Set([
+        ...(assignees ?? []).map((a) => String(a.user_id)),
+        ...mentionedIds,
+      ]),
+    ];
+    const recipients = targetIds.filter((uid) => actor.kind !== "user" || uid !== actor.userId);
+
+    const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
+    const commentSnippet = body.trim().slice(0, 140);
+    await dispatchNotifications({
+      groupId,
+      cardId,
+      recipientUserIds: recipients,
+      type: "mentioned",
+      title: `Comment on ${card.title}`,
+      body: `${actorName}: ${commentSnippet}`,
+      groupBodyTemplate:
+        targetIds.length > 0 ? `${actorName}: ${commentSnippet} (cc: {{mentions}})` : undefined,
+      mentionUserIds: targetIds,
+      actionPath: `/boards/${card.board_id}?card=${cardId}`,
+      db,
+    });
+  }
+
+  return data;
+}
+
+function summarizeList(items: string[], max = 3): string {
+  const clean = items.map((s) => s.trim()).filter(Boolean);
+  if (clean.length <= max) return clean.join(", ");
+  return `${clean.slice(0, max).join(", ")} (+${clean.length - max} more)`;
+}
+
+function buildBatchChangeLines(
+  changes: CardSessionChanges,
+  resolveName: (uid: string) => string,
+  options?: { recipientUserId?: string; useGroupMentionsPlaceholder?: boolean }
+): string[] {
+  const lines: string[] = [];
+  const addedIds = changes.addedAssigneeIds ?? [];
+  const removedIds = changes.removedAssigneeIds ?? [];
+
+  if (addedIds.length > 0) {
+    if (options?.useGroupMentionsPlaceholder) {
+      lines.push("• Assigned to {{mentions}}");
+    } else if (options?.recipientUserId && addedIds.includes(options.recipientUserId)) {
+      const others = addedIds.filter((id) => id !== options.recipientUserId);
+      lines.push(
+        others.length > 0
+          ? `• Assigned to you and ${others.map(resolveName).join(", ")}`
+          : "• Assigned to you"
+      );
+    } else {
+      lines.push(`• Assigned to ${addedIds.map(resolveName).join(", ")}`);
+    }
+  }
+
+  if (removedIds.length > 0) {
+    lines.push(`• Unassigned ${removedIds.map(resolveName).join(", ")}`);
+  }
+
+  if (changes.assignedAgentName !== undefined) {
+    lines.push(`• AI Agent: ${changes.assignedAgentName || "None (Human Queue)"}`);
+  }
+
+  if (changes.movedBoard) {
+    const colSuffix = changes.movedBoard.toColumnName ? ` (${changes.movedBoard.toColumnName})` : "";
+    lines.push(`• Moved to board ${changes.movedBoard.toBoardName}${colSuffix}`);
+  } else if (changes.columnChange) {
+    const doneSuffix =
+      changes.completedChange === true && changes.columnChange.toIsDone ? " (Finished)" : "";
+    lines.push(`• Moved to ${changes.columnChange.toName}${doneSuffix}`);
+  }
+
+  if (changes.swimlaneChange) {
+    lines.push(`• Swimlane: ${changes.swimlaneChange.toName || "None"}`);
+  }
+
+  if (changes.completedChange !== undefined && !(changes.completedChange === true && changes.columnChange?.toIsDone)) {
+    lines.push(changes.completedChange ? "• Marked finished" : "• Reopened ticket");
+  }
+
+  if (changes.archivedChange !== undefined) {
+    lines.push(changes.archivedChange ? "• Archived ticket" : "• Restored ticket to board");
+  }
+
+  if (changes.titleChange) {
+    lines.push(`• Renamed to "${changes.titleChange.to}"`);
+  }
+
+  if (changes.descriptionChanged) {
+    lines.push("• Updated production notes");
+  }
+
+  if (changes.priorityChange) {
+    const p = changes.priorityChange.to;
+    lines.push(`• Priority set to ${p.charAt(0).toUpperCase()}${p.slice(1)}`);
+  }
+
+  if (changes.scheduleChange) {
+    if (changes.scheduleChange.scheduledAt) {
+      const formatted = formatScheduledBadge(
+        changes.scheduleChange.scheduledAt,
+        changes.scheduleChange.hasSpecificTime
+      );
+      lines.push(`• Scheduled for ${formatted || changes.scheduleChange.scheduledAt}`);
+    } else {
+      lines.push("• Cleared scheduled date");
+    }
+  }
+
+  if (changes.addedCategoryNames?.length) {
+    lines.push(`• Added categories: ${summarizeList(changes.addedCategoryNames)}`);
+  }
+  if (changes.removedCategoryNames?.length) {
+    lines.push(`• Removed categories: ${summarizeList(changes.removedCategoryNames)}`);
+  }
+  if (changes.addedLabelNames?.length) {
+    lines.push(`• Added labels: ${summarizeList(changes.addedLabelNames)}`);
+  }
+  if (changes.removedLabelNames?.length) {
+    lines.push(`• Removed labels: ${summarizeList(changes.removedLabelNames)}`);
+  }
+  if (changes.updatedCopyFieldLabels?.length) {
+    lines.push(`• Updated copy: ${summarizeList(changes.updatedCopyFieldLabels)}`);
+  }
+  if (changes.removedCopyFieldLabels?.length) {
+    lines.push(`• Removed copy: ${summarizeList(changes.removedCopyFieldLabels)}`);
+  }
+  if (changes.addedChecklistTitles?.length) {
+    const n = changes.addedChecklistTitles.length;
+    lines.push(`• Added checklist${n > 1 ? "s" : ""}: ${summarizeList(changes.addedChecklistTitles)}`);
+  }
+  if (changes.removedChecklistTitles?.length) {
+    const n = changes.removedChecklistTitles.length;
+    lines.push(`• Removed checklist${n > 1 ? "s" : ""}: ${summarizeList(changes.removedChecklistTitles)}`);
+  }
+  if (changes.completedChecklistItems?.length) {
+    const n = changes.completedChecklistItems.length;
+    lines.push(`• Checked ${n} item${n > 1 ? "s" : ""}: ${summarizeList(changes.completedChecklistItems)}`);
+  }
+  if (changes.uncheckedChecklistItems?.length) {
+    const n = changes.uncheckedChecklistItems.length;
+    lines.push(`• Unchecked ${n} item${n > 1 ? "s" : ""}: ${summarizeList(changes.uncheckedChecklistItems)}`);
+  }
+  if (changes.addedChecklistItems?.length) {
+    const n = changes.addedChecklistItems.length;
+    lines.push(`• Added ${n} checklist item${n > 1 ? "s" : ""}: ${summarizeList(changes.addedChecklistItems)}`);
+  }
+  if (changes.removedChecklistItems?.length) {
+    const n = changes.removedChecklistItems.length;
+    lines.push(`• Removed ${n} checklist item${n > 1 ? "s" : ""}`);
+  }
+  if (changes.addedLinkLabels?.length) {
+    const n = changes.addedLinkLabels.length;
+    lines.push(`• Added link${n > 1 ? "s" : ""}: ${summarizeList(changes.addedLinkLabels)}`);
+  }
+  if (changes.removedLinkLabels?.length) {
+    const n = changes.removedLinkLabels.length;
+    lines.push(`• Removed ${n} link${n > 1 ? "s" : ""}`);
+  }
+  if (changes.addedAttachmentNames?.length) {
+    const n = changes.addedAttachmentNames.length;
+    lines.push(`• Uploaded ${n} file${n > 1 ? "s" : ""}: ${summarizeList(changes.addedAttachmentNames)}`);
+  }
+  if (changes.removedAttachmentNames?.length) {
+    const n = changes.removedAttachmentNames.length;
+    lines.push(`• Removed ${n} file${n > 1 ? "s" : ""}`);
+  }
+  if (changes.coverChanged) {
+    lines.push("• Updated cover image");
+  }
+  if (changes.addedComments?.length) {
+    const n = changes.addedComments.length;
+    const latestSnippet = changes.addedComments[n - 1].trim().slice(0, 120);
+    lines.push(
+      n === 1
+        ? `• Commented: "${latestSnippet}"`
+        : `• Added ${n} comments (latest: "${latestSnippet}")`
+    );
+  }
+
+  return lines;
+}
+
+/**
+ * Dispatches one consolidated notification for all updates performed during a single
+ * open-ticket modal session.
+ */
+export async function dispatchCardBatchNotification(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  changes: CardSessionChanges
+): Promise<{ sent: boolean }> {
+  if (!hasCardSessionChanges(changes)) {
+    return { sent: false };
+  }
+
+  const card = await assertCardInGroup(db, cardId, groupId);
   const [{ data: assignees }, directory] = await Promise.all([
     db.from("card_assignees").select("user_id").eq("card_id", cardId),
     getGroupDirectory(db, groupId),
   ]);
 
-  const lowerBody = body.toLowerCase();
-  const mentionedIds = directory.members
-    .filter((m) => {
-      if (!m.profile) return false;
-      const byDisplay = lowerBody.includes(`@${m.profile.display_name.toLowerCase()}`);
-      const byTgHandle = m.profile.telegram_username
-        ? lowerBody.includes(`@${m.profile.telegram_username.toLowerCase()}`)
-        : false;
-      return byDisplay || byTgHandle;
-    })
-    .map((m) => m.user_id);
+  const memberNameById = new Map<string, string>();
+  for (const m of directory.members) {
+    const label = m.profile?.display_name || m.profile?.email || "Teammate";
+    memberNameById.set(m.user_id, label);
+  }
+  const resolveName = (uid: string) => memberNameById.get(uid) ?? "Teammate";
 
-  const targetIds = [
-    ...new Set([
-      ...(assignees ?? []).map((a) => String(a.user_id)),
-      ...mentionedIds,
-    ]),
+  const currentAssigneeIds = [...new Set((assignees ?? []).map((a) => String(a.user_id)))];
+  const addedAssigneeIds = [...new Set(changes.addedAssigneeIds ?? [])];
+  const addedComments = (changes.addedComments ?? []).map((c) => c.trim()).filter(Boolean);
+  const mentionedIds = extractMentionedUserIds(addedComments, directory.members);
+
+  const allRelevantUserIds = [
+    ...new Set([...currentAssigneeIds, ...addedAssigneeIds, ...mentionedIds]),
   ];
-  const recipients = targetIds.filter((uid) => actor.kind !== "user" || uid !== actor.userId);
+  const recipientIds = allRelevantUserIds.filter(
+    (uid) => actor.kind !== "user" || uid !== actor.userId
+  );
 
   const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
-  const commentSnippet = body.trim().slice(0, 140);
+  const cardTitle = changes.titleChange?.to ?? card.title;
+  const actionPath = `/boards/${card.board_id}?card=${cardId}`;
+
+  const summaryLines = buildBatchChangeLines(changes, resolveName);
+  if (summaryLines.length === 0) {
+    return { sent: false };
+  }
+
+  const hasOnlyAddedAssignees =
+    summaryLines.length === 1 &&
+    addedAssigneeIds.length > 0 &&
+    !(changes.removedAssigneeIds?.length);
+
+  const hasOnlyMove =
+    summaryLines.length === 1 &&
+    (Boolean(changes.columnChange) || Boolean(changes.movedBoard)) &&
+    changes.completedChange === undefined;
+
+  const hasOnlySingleComment =
+    summaryLines.length === 1 && addedComments.length === 1;
+
+  if (hasOnlyAddedAssignees) {
+    const addedNames = addedAssigneeIds.map(resolveName).join(", ");
+    const perRecipient: NotifyPayload["perRecipient"] = {};
+    for (const uid of recipientIds) {
+      if (addedAssigneeIds.includes(uid)) {
+        perRecipient[uid] = {
+          type: "assigned",
+          title: `Assigned: ${cardTitle}`,
+          body: `${actorName} assigned you to "${cardTitle}".`,
+        };
+      } else {
+        perRecipient[uid] = {
+          type: "assigned",
+          title: `Assigned: ${cardTitle}`,
+          body: `${actorName} assigned ${addedNames} to "${cardTitle}".`,
+        };
+      }
+    }
+
+    await dispatchNotifications({
+      groupId,
+      cardId,
+      recipientUserIds: recipientIds,
+      type: "assigned",
+      title: `Assigned: ${cardTitle}`,
+      body: `${actorName} assigned ${addedNames} to "${cardTitle}".`,
+      perRecipient,
+      emailTriggers: { assignedUserIds: addedAssigneeIds },
+      groupBodyTemplate: `${actorName} assigned {{mentions}} to "${cardTitle}".`,
+      mentionUserIds: addedAssigneeIds,
+      actionPath,
+      db,
+    });
+    return { sent: true };
+  }
+
+  if (hasOnlyMove) {
+    const destName = changes.movedBoard
+      ? `${changes.movedBoard.toBoardName}${
+          changes.movedBoard.toColumnName ? ` · ${changes.movedBoard.toColumnName}` : ""
+        }`
+      : changes.columnChange!.toName;
+
+    await dispatchNotifications({
+      groupId,
+      cardId,
+      recipientUserIds: recipientIds,
+      type: "moved",
+      title: `Moved to ${destName}: ${cardTitle}`,
+      body: `${actorName} moved "${cardTitle}" to ${destName}.`,
+      groupBodyTemplate:
+        currentAssigneeIds.length > 0
+          ? `${actorName} moved "${cardTitle}" to ${destName} (Assigned: {{mentions}}).`
+          : undefined,
+      mentionUserIds: currentAssigneeIds,
+      actionPath,
+      db,
+    });
+    return { sent: true };
+  }
+
+  if (hasOnlySingleComment) {
+    const snippet = addedComments[0].slice(0, 140);
+    await dispatchNotifications({
+      groupId,
+      cardId,
+      recipientUserIds: recipientIds,
+      type: "mentioned",
+      title: `Comment on ${cardTitle}`,
+      body: `${actorName}: ${snippet}`,
+      groupBodyTemplate:
+        allRelevantUserIds.length > 0 ? `${actorName}: ${snippet} (cc: {{mentions}})` : undefined,
+      mentionUserIds: allRelevantUserIds,
+      actionPath,
+      db,
+    });
+    return { sent: true };
+  }
+
+  // Multi-action or general batched summary
+  const defaultType: NotifyPayload["type"] =
+    addedAssigneeIds.length > 0
+      ? "assigned"
+      : addedComments.length > 0
+      ? "mentioned"
+      : "moved";
+
+  const batchTitle = `Updated: ${cardTitle}`;
+  const defaultBody = `${actorName} updated "${cardTitle}":\n${summaryLines.join("\n")}`;
+
+  const perRecipient: NotifyPayload["perRecipient"] = {};
+  for (const uid of recipientIds) {
+    const recipientLines = buildBatchChangeLines(changes, resolveName, { recipientUserId: uid });
+    const recipientType: NotifyPayload["type"] = addedAssigneeIds.includes(uid)
+      ? "assigned"
+      : addedComments.length > 0
+      ? "mentioned"
+      : "moved";
+    perRecipient[uid] = {
+      type: recipientType,
+      title: batchTitle,
+      body: `${actorName} updated "${cardTitle}":\n${recipientLines.join("\n")}`,
+    };
+  }
+
+  const groupLines = buildBatchChangeLines(changes, resolveName, {
+    useGroupMentionsPlaceholder: addedAssigneeIds.length > 0,
+  });
+
+  let groupBodyTemplate: string | undefined;
+  let mentionUserIds: string[] = [];
+  if (addedAssigneeIds.length > 0) {
+    mentionUserIds = addedAssigneeIds;
+    groupBodyTemplate = `${actorName} updated "${cardTitle}":\n${groupLines.join("\n")}`;
+  } else if (allRelevantUserIds.length > 0) {
+    mentionUserIds = allRelevantUserIds;
+    const tagPrefix = addedComments.length > 0 ? "cc" : "Assigned";
+    groupBodyTemplate = `${actorName} updated "${cardTitle}" (${tagPrefix}: {{mentions}}):\n${groupLines.join("\n")}`;
+  }
+
   await dispatchNotifications({
     groupId,
     cardId,
-    recipientUserIds: recipients,
-    type: "mentioned",
-    title: `Comment on ${card.title}`,
-    body: `${actorName}: ${commentSnippet}`,
-    groupBodyTemplate:
-      targetIds.length > 0 ? `${actorName}: ${commentSnippet} (cc: {{mentions}})` : undefined,
-    mentionUserIds: targetIds,
-    actionPath: `/boards/${card.board_id}?card=${cardId}`,
+    recipientUserIds: recipientIds,
+    type: defaultType,
+    title: batchTitle,
+    body: defaultBody,
+    perRecipient,
+    emailTriggers: {
+      assignedUserIds: addedAssigneeIds,
+      mentionedUserIds: addedComments.length > 0 ? allRelevantUserIds : [],
+    },
+    groupTitle: batchTitle,
+    groupBodyTemplate,
+    mentionUserIds,
+    actionPath,
     db,
   });
 
-  return data;
+  return { sent: true };
 }
 
 export async function getCalendarSchedule(

@@ -518,7 +518,7 @@ export function AppShell({
                         }`}
                       >
                         <div className="font-semibold text-[var(--fg)]">{n.title}</div>
-                        <div className="mt-0.5 line-clamp-2">{n.body}</div>
+                        <div className="mt-0.5 whitespace-pre-line line-clamp-3">{n.body}</div>
                       </button>
                     ))
                   )}

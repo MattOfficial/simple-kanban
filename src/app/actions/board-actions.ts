@@ -1,7 +1,9 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { buildUserActor } from "@/lib/auth/session";
 import { getVerifiedAuthUser } from "@/lib/auth/fast-auth";
+import type { CardSessionChanges } from "@/lib/card-session-batch";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { generateAgentToken } from "@/lib/auth/agent-auth";
@@ -14,7 +16,6 @@ import {
   type DetectedTelegramChat,
 } from "@/lib/notifications/dispatch";
 import { normalizeTelegramUsername } from "@/lib/utils";
-import type { ActorContext } from "@/lib/services/context";
 import * as workspaceService from "@/lib/services/workspace-service";
 import * as cardService from "@/lib/services/card-service";
 import type { AgentRole, CardPriority, CopyFieldType } from "@/types/database";
@@ -24,16 +25,7 @@ async function requireUserActor() {
   const user = await getVerifiedAuthUser(supabase);
   if (!user) throw new Error("Not authenticated");
 
-  const metaName =
-    typeof user.user_metadata?.display_name === "string"
-      ? user.user_metadata.display_name.trim()
-      : "";
-
-  const actor: ActorContext = {
-    kind: "user",
-    userId: user.id,
-    displayName: metaName || user.email?.split("@")[0] || "User",
-  };
+  const actor = buildUserActor(user);
   return { supabase, user, actor };
 }
 
@@ -481,10 +473,11 @@ export async function updateCardAction(
     assignedAgentId?: string | null;
     labelIds?: string[];
     categoryIds?: string[];
-  }
+  },
+  options?: { notify?: boolean }
 ) {
   const { supabase, actor } = await requireUserActor();
-  return cardService.updateCard(supabase, groupId, actor, cardId, patch);
+  return cardService.updateCard(supabase, groupId, actor, cardId, patch, options);
 }
 
 export async function archiveFinishedCardsAction(
@@ -565,10 +558,11 @@ export async function moveCardAction(
     columnId?: string;
     swimlaneId?: string | null;
     position?: number | "top" | "bottom";
-  }
+  },
+  options?: { notify?: boolean }
 ) {
   const { supabase, actor } = await requireUserActor();
-  return cardService.moveCard(supabase, groupId, actor, cardId, target);
+  return cardService.moveCard(supabase, groupId, actor, cardId, target, options);
 }
 
 export async function upsertCopyFieldsAction(
@@ -703,15 +697,32 @@ export async function addCommentAction(
   groupId: string,
   _boardId: string,
   cardId: string,
-  body: string
+  body: string,
+  options?: { notify?: boolean }
 ) {
   const { supabase, actor } = await requireUserActor();
-  const comment = await cardService.addCardComment(supabase, groupId, actor, cardId, body);
+  const comment = await cardService.addCardComment(
+    supabase,
+    groupId,
+    actor,
+    cardId,
+    body,
+    options
+  );
   return {
     ...comment,
     author_name: actor.displayName,
     is_agent: false,
   };
+}
+
+export async function flushCardBatchNotificationsAction(
+  groupId: string,
+  cardId: string,
+  changes: CardSessionChanges
+) {
+  const { supabase, actor } = await requireUserActor();
+  return cardService.dispatchCardBatchNotification(supabase, groupId, actor, cardId, changes);
 }
 
 export async function createAgentTokenAction(groupId: string, name: string, role: AgentRole) {

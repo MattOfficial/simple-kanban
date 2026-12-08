@@ -110,9 +110,27 @@ export function BoardWorkspace({
   const [creatingQuickCat, setCreatingQuickCat] = useState(false);
 
   const [pendingOps, setPendingOps] = useState(0);
+  const [pendingCardOps, setPendingCardOps] = useState<Record<string, number>>({});
   const lastLocalMutationRef = useRef<number>(0);
   const createCardLockRef = useRef(false);
   const onboardingLockRef = useRef(false);
+  const openCardIdRef = useRef<string | null>(openCardId);
+  const totalPendingOpsRef = useRef(0);
+  const deferredRefreshRef = useRef(false);
+
+  const totalCardPendingOps = useMemo(
+    () => Object.values(pendingCardOps).reduce((sum, n) => sum + n, 0),
+    [pendingCardOps]
+  );
+  const totalPendingOps = pendingOps + totalCardPendingOps;
+
+  useEffect(() => {
+    openCardIdRef.current = openCardId;
+  }, [openCardId]);
+
+  useEffect(() => {
+    totalPendingOpsRef.current = totalPendingOps;
+  }, [totalPendingOps]);
 
   const markLocalMutation = useCallback(() => {
     lastLocalMutationRef.current = Date.now();
@@ -130,7 +148,38 @@ export function BoardWorkspace({
   const [prevInitialData, setPrevInitialData] = useState(initialData);
   if (initialData !== prevInitialData) {
     setPrevInitialData(initialData);
-    setData(initialData);
+    setData((prev) => {
+      const preservedById = new Map<string, CardFull>();
+      for (const c of prev.cards) {
+        if (
+          c.id.startsWith("temp-") ||
+          c.id === openCardId ||
+          (pendingCardOps[c.id] ?? 0) > 0
+        ) {
+          preservedById.set(c.id, c);
+        }
+      }
+      const mergedCards = initialData.cards.map(
+        (serverCard) => preservedById.get(serverCard.id) ?? serverCard
+      );
+      for (const tempCard of prev.cards) {
+        if (tempCard.id.startsWith("temp-") && !mergedCards.some((c) => c.id === tempCard.id)) {
+          mergedCards.push(tempCard);
+        }
+      }
+      const mergedCategories = [...initialData.categories];
+      for (const cat of prev.categories) {
+        if (!mergedCategories.some((c) => c.id === cat.id)) {
+          mergedCategories.push(cat);
+        }
+      }
+      mergedCategories.sort((a, b) => a.name.localeCompare(b.name));
+      return {
+        ...initialData,
+        cards: mergedCards,
+        categories: mergedCategories,
+      };
+    });
     if ((initialData.autoArchivedCount ?? 0) > 0) {
       setAutoArchiveNoticeCount(initialData.autoArchivedCount ?? 0);
     }
@@ -143,17 +192,36 @@ export function BoardWorkspace({
     router.refresh();
   }, [router]);
 
+  // Flush any deferred Realtime refresh once the ticket modal is closed and all mutations settle
+  useEffect(() => {
+    if (openCardId === null && totalPendingOps === 0 && deferredRefreshRef.current) {
+      deferredRefreshRef.current = false;
+      const t = setTimeout(() => {
+        router.refresh();
+      }, 300);
+      return () => clearTimeout(t);
+    }
+  }, [openCardId, totalPendingOps, router]);
+
   // Supabase Realtime sync (debounced & skips echoing our own recent local mutations)
   useEffect(() => {
     const supabase = createClient();
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleRefresh = () => {
-      if (Date.now() - lastLocalMutationRef.current < 2500) {
+      if (Date.now() - lastLocalMutationRef.current < 3500) {
+        return;
+      }
+      if (openCardIdRef.current !== null || totalPendingOpsRef.current > 0) {
+        deferredRefreshRef.current = true;
         return;
       }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        if (openCardIdRef.current !== null || totalPendingOpsRef.current > 0) {
+          deferredRefreshRef.current = true;
+          return;
+        }
         router.refresh();
       }, 600);
     };
@@ -866,6 +934,41 @@ export function BoardWorkspace({
     }));
   }
 
+  const handlePatchCard = useCallback(
+    (cardId: string, updater: (current: CardFull) => CardFull) => {
+      markLocalMutation();
+      setData((prev) => ({
+        ...prev,
+        cards: prev.cards.flatMap((c) => {
+          if (c.id !== cardId) return [c];
+          const next = updater(c);
+          if (next.is_archived || next.board_id !== prev.board.id) {
+            return [];
+          }
+          return [next];
+        }),
+      }));
+    },
+    [markLocalMutation]
+  );
+
+  const handleCardPendingChange = useCallback(
+    (cardId: string, count: number) => {
+      markLocalMutation();
+      setPendingCardOps((prev) => {
+        if (count <= 0) {
+          if (!(cardId in prev)) return prev;
+          const next = { ...prev };
+          delete next[cardId];
+          return next;
+        }
+        if (prev[cardId] === count) return prev;
+        return { ...prev, [cardId]: count };
+      });
+    },
+    [markLocalMutation]
+  );
+
   function handleOpenCard(id: string) {
     if (id.startsWith("temp-")) {
       showToast("Still saving this ticket — open in a second.", "info");
@@ -876,9 +979,26 @@ export function BoardWorkspace({
     if (target && target.attachments.some((a) => !a.signed_url)) {
       void getCardDetailsAction(data.group.id, id)
         .then((fullCard) => {
+          const signedById = new Map(
+            fullCard.attachments.map((a) => [a.id, a.signed_url ?? null])
+          );
           setData((prev) => ({
             ...prev,
-            cards: prev.cards.map((c) => (c.id === id ? fullCard : c)),
+            cards: prev.cards.map((c) => {
+              if (c.id !== id) return c;
+              const nextAttachments = c.attachments.map((att) => ({
+                ...att,
+                signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
+              }));
+              const coverAtt = c.cover_attachment_id
+                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
+                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              return {
+                ...c,
+                attachments: nextAttachments,
+                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+              };
+            }),
           }));
         })
         .catch(() => {
@@ -939,7 +1059,7 @@ export function BoardWorkspace({
           </div>
 
           <div className="flex items-center gap-2">
-            {pendingOps > 0 && (
+            {totalPendingOps > 0 && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)]">
                 <Loader2 className="h-3 w-3 animate-spin text-[var(--primary)]" />
                 Syncing...
@@ -1426,6 +1546,7 @@ export function BoardWorkspace({
       {/* Card Detail Modal / Sheet */}
       {activeCard && (
         <CardDetailModal
+          key={activeCard.id}
           groupId={data.group.id}
           boardId={data.board.id}
           boards={data.boards}
@@ -1436,9 +1557,12 @@ export function BoardWorkspace({
           agents={data.agents}
           labels={data.labels}
           categories={data.categories}
+          detailsLoaded={true}
           onClose={() => setOpenCardId(null)}
           onRefresh={refreshBoard}
           onCardUpdated={handleCardUpdated}
+          onPatchCard={handlePatchCard}
+          onPendingChange={handleCardPendingChange}
           onCardMovedToBoard={(moved) => {
             handleCardUpdated(moved);
             setOpenCardId(null);

@@ -1,8 +1,23 @@
 import { cache } from "react";
 import { redirect } from "next/navigation";
 import { getVerifiedAuthUser, type VerifiedAuthUser } from "@/lib/auth/fast-auth";
+import type { ActorContext } from "@/lib/services/context";
 import { createClient } from "@/lib/supabase/server";
 import type { NotificationItem, Profile } from "@/types/database";
+
+export function buildUserActor(
+  user: VerifiedAuthUser
+): Extract<ActorContext, { kind: "user" }> {
+  const metaName =
+    typeof user.user_metadata?.display_name === "string"
+      ? user.user_metadata.display_name.trim()
+      : "";
+  return {
+    kind: "user",
+    userId: user.id,
+    displayName: metaName || user.email?.split("@")[0] || "User",
+  };
+}
 
 export function buildFallbackProfile(user: Pick<VerifiedAuthUser, "id" | "email">): Profile {
   return {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -49,6 +49,15 @@ import {
   upsertCopyFieldsAction,
 } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { enqueueCardMutation, waitForCardQueueIdle } from "@/lib/card-mutation-queue";
+import {
+  computeCardSessionChanges,
+  createCardSessionSnapshot,
+  hasCardSessionChanges,
+  rebaseHydratedCollectionsInSnapshot,
+  type CardSessionChanges,
+  type CardSessionSnapshot,
+} from "@/lib/card-session-batch";
 import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
 import { getUserCardColor } from "@/lib/member-colors";
 import { formatBytes, getInitials } from "@/lib/utils";
@@ -77,14 +86,46 @@ interface CardDetailModalProps {
   agents: AgentIdentity[];
   labels: Label[];
   categories?: Category[];
+  detailsLoaded?: boolean;
   onClose: () => void;
   onRefresh: () => void;
   onCardUpdated?: (updated: CardFull) => void;
+  onPatchCard?: (cardId: string, updater: (current: CardFull) => CardFull) => void;
+  onPendingChange?: (cardId: string, pendingCount: number) => void;
   onCardMovedToBoard?: (updated: CardFull, targetBoardName: string) => void;
   onCardRestored?: (restored: CardFull) => void;
   onCardDeleted?: (cardId: string) => void;
   onCategoryCreated?: (cat: Category) => void;
   onTemplateCreated?: (tpl: CardTemplate) => void;
+}
+
+function toLocalDateTimeInputs(iso: string | null, hasSpecificTime: boolean) {
+  if (!iso) return { date: "", time: "" };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { date: "", time: "" };
+  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate()
+  ).padStart(2, "0")}`;
+  const time = hasSpecificTime
+    ? `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
+    : "";
+  return { date, time };
+}
+
+async function dispatchBatchedSessionNotification(
+  groupId: string,
+  cardId: string,
+  changes: CardSessionChanges
+): Promise<void> {
+  if (!hasCardSessionChanges(changes)) return;
+  await fetch(`/api/cards/${encodeURIComponent(cardId)}/flush-notifications`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ groupId, changes }),
+    keepalive: true,
+  }).catch(() => {
+    // Non-fatal if browser aborts during hard navigation
+  });
 }
 
 const QUICK_COPY_PRESETS: Array<{
@@ -105,16 +146,19 @@ export function CardDetailModal({
   groupId,
   boardId,
   boards = [],
-  card,
+  card: cardProp,
   columns,
   swimlanes,
   members,
   agents,
   labels,
   categories = [],
+  detailsLoaded = true,
   onClose,
   onRefresh,
   onCardUpdated,
+  onPatchCard,
+  onPendingChange,
   onCardMovedToBoard,
   onCardRestored,
   onCardDeleted,
@@ -123,16 +167,213 @@ export function CardDetailModal({
 }: CardDetailModalProps) {
   const { showToast } = useToast();
 
-  function applyCardUpdate(nextCard: CardFull) {
-    if (onCardUpdated) {
-      onCardUpdated(nextCard);
+  const [card, setCard] = useState<CardFull>(cardProp);
+  const [inFlightCount, setInFlightCount] = useState(0);
+  const [uploading, setUploading] = useState(false);
+
+  const latestCardRef = useRef<CardFull>(cardProp);
+  const snapshotRef = useRef<CardSessionSnapshot>(
+    createCardSessionSnapshot(cardProp, columns, swimlanes)
+  );
+  const prevDetailsLoadedRef = useRef(detailsLoaded);
+  const localAddedIdsRef = useRef({
+    copyFieldKeys: new Set<string>(),
+    checklistIds: new Set<string>(),
+    checklistItemIds: new Set<string>(),
+    linkIds: new Set<string>(),
+    attachmentIds: new Set<string>(),
+    commentIds: new Set<string>(),
+  });
+  const localTouchedCollectionsRef = useRef({
+    copyFields: false,
+    checklists: false,
+    links: false,
+    attachments: false,
+    comments: false,
+    cover: false,
+  });
+  const movedBoardInfoRef = useRef<{ toBoardName: string; toColumnName?: string } | null>(null);
+  const flushedRef = useRef(false);
+  const skipFlushRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const columnsRef = useRef(columns);
+  const swimlanesRef = useRef(swimlanes);
+  const fieldSeqRef = useRef({
+    column: 0,
+    completed: 0,
+    swimlane: 0,
+    title: 0,
+    description: 0,
+    assignees: 0,
+    assignedAgent: 0,
+    categories: 0,
+    labels: 0,
+    schedule: 0,
+    priority: 0,
+    cover: 0,
+  });
+  const itemSeqRef = useRef<Record<string, number>>({});
+  const formLockRef = useRef<Record<string, boolean>>({});
+
+  useEffect(() => {
+    columnsRef.current = columns;
+    swimlanesRef.current = swimlanes;
+  }, [columns, swimlanes]);
+
+  // Merge newly hydrated attachment signed URLs or lazy calendar details without overwriting local edits
+  useEffect(() => {
+    if (cardProp.id !== latestCardRef.current.id) {
+      latestCardRef.current = cardProp;
+      snapshotRef.current = createCardSessionSnapshot(cardProp, columnsRef.current, swimlanesRef.current);
+      prevDetailsLoadedRef.current = detailsLoaded;
+      movedBoardInfoRef.current = null;
+      flushedRef.current = false;
+      skipFlushRef.current = false;
+      setCard(cardProp);
+      return;
+    }
+
+    const justLoadedDetails = !prevDetailsLoadedRef.current && detailsLoaded;
+    prevDetailsLoadedRef.current = detailsLoaded;
+
+    const signedById = new Map(
+      cardProp.attachments.map((a) => [a.id, a.signed_url ?? null])
+    );
+
+    let changed = false;
+    const curr = latestCardRef.current;
+    let next = curr;
+
+    // 1. Merge signed_url onto matching attachments
+    const nextAttachments = curr.attachments.map((att) => {
+      const signed = signedById.get(att.id);
+      if (signed && att.signed_url !== signed) {
+        changed = true;
+        return { ...att, signed_url: signed };
+      }
+      return att;
+    });
+    if (changed) {
+      const coverAtt = curr.cover_attachment_id
+        ? nextAttachments.find((a) => a.id === curr.cover_attachment_id)
+        : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+      next = {
+        ...next,
+        attachments: nextAttachments,
+        cover_url: next.cover_url ?? coverAtt?.signed_url ?? null,
+      };
+    }
+
+    // 2. If Group Calendar just finished hydrating sub-collections, seed them without clobbering local edits
+    if (justLoadedDetails) {
+      rebaseHydratedCollectionsInSnapshot(snapshotRef.current, cardProp, localAddedIdsRef.current);
+      const touched = localTouchedCollectionsRef.current;
+      next = {
+        ...next,
+        copy_fields: touched.copyFields ? next.copy_fields : cardProp.copy_fields,
+        checklists: touched.checklists ? next.checklists : cardProp.checklists,
+        links: touched.links ? next.links : cardProp.links,
+        attachments: touched.attachments ? next.attachments : cardProp.attachments,
+        comments: touched.comments ? next.comments : cardProp.comments,
+        cover_url: touched.cover ? next.cover_url : next.cover_url ?? cardProp.cover_url ?? null,
+      };
+      changed = true;
+    }
+
+    if (changed) {
+      latestCardRef.current = next;
+      setCard(next);
+    }
+  }, [cardProp, detailsLoaded]);
+
+  function patchCard(updater: (curr: CardFull) => CardFull): CardFull {
+    const next = updater(latestCardRef.current);
+    latestCardRef.current = next;
+    if (!unmountedRef.current) {
+      setCard(next);
+    }
+    if (onPatchCard) {
+      onPatchCard(next.id, updater);
+    } else if (onCardUpdated) {
+      onCardUpdated(next);
     } else {
       onRefresh();
     }
+    return next;
   }
 
-  const [busy, setBusy] = useState(false);
-  const submitLockRef = useRef(false);
+  function runQueuedMutation<T>(task: () => Promise<T>): Promise<T> {
+    const targetId = latestCardRef.current.id;
+    return enqueueCardMutation(targetId, task, (count) => {
+      onPendingChange?.(targetId, count);
+      if (!unmountedRef.current) {
+        setInFlightCount(count);
+      }
+    });
+  }
+
+  function finalizeAndClose(
+    afterClose?: () => void,
+    overrides?: {
+      movedBoard?: { toBoardName: string; toColumnName?: string };
+    }
+  ) {
+    if (flushedRef.current || skipFlushRef.current) {
+      if (afterClose) afterClose();
+      else onClose();
+      return;
+    }
+    flushedRef.current = true;
+
+    const capturedCardId = latestCardRef.current.id;
+    const capturedSnapshot = snapshotRef.current;
+    const capturedCols = columnsRef.current;
+    const capturedLanes = swimlanesRef.current;
+    const capturedMovedBoard = overrides?.movedBoard ?? movedBoardInfoRef.current;
+
+    if (afterClose) {
+      afterClose();
+    } else {
+      onClose();
+    }
+
+    void (async () => {
+      await waitForCardQueueIdle(capturedCardId);
+      const finalCard = latestCardRef.current;
+      const changes = computeCardSessionChanges(capturedSnapshot, finalCard, {
+        columns: capturedCols,
+        swimlanes: capturedLanes,
+        movedBoard: capturedMovedBoard,
+      });
+      if (hasCardSessionChanges(changes)) {
+        await dispatchBatchedSessionNotification(groupId, capturedCardId, changes);
+      }
+    })();
+  }
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    const flushOnExit = () => {
+      if (flushedRef.current || skipFlushRef.current) return;
+      const changes = computeCardSessionChanges(snapshotRef.current, latestCardRef.current, {
+        columns: columnsRef.current,
+        swimlanes: swimlanesRef.current,
+        movedBoard: movedBoardInfoRef.current,
+      });
+      if (!hasCardSessionChanges(changes)) return;
+      flushedRef.current = true;
+      void dispatchBatchedSessionNotification(groupId, latestCardRef.current.id, changes);
+    };
+
+    window.addEventListener("pagehide", flushOnExit);
+    return () => {
+      unmountedRef.current = true;
+      window.removeEventListener("pagehide", flushOnExit);
+      flushOnExit();
+    };
+  }, [groupId]);
+
+  const busy = inFlightCount > 0;
   const [newCategoryName, setNewCategoryName] = useState("");
   const [newCategoryColor, setNewCategoryColor] = useState("#10b981");
   const [creatingCategory, setCreatingCategory] = useState(false);
@@ -180,21 +421,44 @@ export function CardDetailModal({
     e.preventDefault();
     if (!targetBoardId || !targetColId || movingBoard) return;
     const destBoardName = boards.find((b) => b.id === targetBoardId)?.name ?? "board";
+    const destColName = targetColumns.find((c) => c.id === targetColId)?.name;
     setMovingBoard(true);
     try {
-      const moved = await moveCardAction(groupId, boardId, card.id, {
-        boardId: targetBoardId,
-        columnId: targetColId,
-        swimlaneId: targetLaneId || null,
-      });
+      const moved = await runQueuedMutation(() =>
+        moveCardAction(
+          groupId,
+          boardId,
+          card.id,
+          {
+            boardId: targetBoardId,
+            columnId: targetColId,
+            swimlaneId: targetLaneId || null,
+          },
+          { notify: false }
+        )
+      );
+      movedBoardInfoRef.current = { toBoardName: destBoardName, toColumnName: destColName };
+      const finalCard = patchCard((curr) => ({
+        ...curr,
+        board_id: moved.board_id,
+        column_id: moved.column_id,
+        swimlane_id: moved.swimlane_id,
+        position: moved.position,
+        completed_at: moved.completed_at,
+        updated_at: moved.updated_at,
+      }));
       setShowMoveBoardForm(false);
-      showToast(`Moved "${card.title}" to ${destBoardName}`);
-      if (onCardMovedToBoard) {
-        onCardMovedToBoard(moved, destBoardName);
-      } else {
-        applyCardUpdate(moved);
-        onClose();
-      }
+      showToast(`Moved "${finalCard.title}" to ${destBoardName}`);
+      finalizeAndClose(
+        () => {
+          if (onCardMovedToBoard) {
+            onCardMovedToBoard(finalCard, destBoardName);
+          } else {
+            onClose();
+          }
+        },
+        { movedBoard: movedBoardInfoRef.current }
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to move ticket", "error");
     } finally {
@@ -225,21 +489,58 @@ export function CardDetailModal({
   const [linkLabel, setLinkLabel] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
 
-  const [uploading, setUploading] = useState(false);
   const [commentBody, setCommentBody] = useState("");
 
-  const [scheduledDate, setScheduledDate] = useState(() => {
-    if (!card.scheduled_at) return "";
-    const d = new Date(card.scheduled_at);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-      d.getDate()
-    ).padStart(2, "0")}`;
+  const [scheduledDate, setScheduledDate] = useState(
+    () => toLocalDateTimeInputs(card.scheduled_at, card.has_specific_time).date
+  );
+  const [scheduledTime, setScheduledTime] = useState(
+    () => toLocalDateTimeInputs(card.scheduled_at, card.has_specific_time).time
+  );
+
+  const escapeStateRef = useRef({
+    hasInlineOpen: false,
+    closeInline: () => {},
+    finalizeAndClose: () => {},
   });
-  const [scheduledTime, setScheduledTime] = useState(() => {
-    if (!card.scheduled_at || !card.has_specific_time) return "";
-    const d = new Date(card.scheduled_at);
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  useEffect(() => {
+    escapeStateRef.current = {
+      hasInlineOpen: Boolean(
+        editingTitle ||
+          editingDesc ||
+          editingFieldKey ||
+          showAddCopyField ||
+          addingChecklist ||
+          addingLink ||
+          showMoveBoardForm ||
+          showSaveTemplateForm
+      ),
+      closeInline: () => {
+        setEditingTitle(false);
+        setEditingDesc(false);
+        setEditingFieldKey(null);
+        setShowAddCopyField(false);
+        setAddingChecklist(false);
+        setAddingLink(false);
+        setShowMoveBoardForm(false);
+        setShowSaveTemplateForm(false);
+      },
+      finalizeAndClose: () => finalizeAndClose(),
+    };
   });
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (escapeStateRef.current.hasInlineOpen) {
+        escapeStateRef.current.closeInline();
+        return;
+      }
+      escapeStateRef.current.finalizeAndClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   async function copyText(key: string, label: string, text: string) {
     try {
@@ -259,42 +560,88 @@ export function CardDetailModal({
   async function handleSaveTitle() {
     setEditingTitle(false);
     const trimmed = titleDraft.trim();
-    if (!trimmed || trimmed === card.title) return;
-    applyCardUpdate({ ...card, title: trimmed });
-    const updated = await updateCardAction(groupId, boardId, card.id, { title: trimmed });
-    applyCardUpdate(updated);
+    const prevTitle = latestCardRef.current.title;
+    if (!trimmed || trimmed === prevTitle) return;
+    const seq = ++fieldSeqRef.current.title;
+    patchCard((curr) => ({ ...curr, title: trimmed }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(groupId, boardId, card.id, { title: trimmed }, { notify: false })
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.title === seq) {
+        patchCard((curr) => ({ ...curr, title: prevTitle }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to save title", "error");
+    }
   }
 
   async function handleSaveDesc() {
     setEditingDesc(false);
-    if (descDraft === card.description) return;
-    applyCardUpdate({ ...card, description: descDraft });
-    const updated = await updateCardAction(groupId, boardId, card.id, { description: descDraft });
-    applyCardUpdate(updated);
+    const nextDesc = descDraft;
+    const prevDesc = latestCardRef.current.description;
+    if (nextDesc === prevDesc) return;
+    const seq = ++fieldSeqRef.current.description;
+    patchCard((curr) => ({ ...curr, description: nextDesc }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          { description: nextDesc },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.description === seq) {
+        patchCard((curr) => ({ ...curr, description: prevDesc }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to save notes", "error");
+    }
   }
 
   async function handleSaveCopyField(fieldKey: string) {
-    if (submitLockRef.current) return;
-    submitLockRef.current = true;
-    setBusy(true);
+    const lockKey = `saveCopy:${fieldKey}`;
+    if (formLockRef.current[lockKey]) return;
+    formLockRef.current[lockKey] = true;
     const label = fieldLabelDraft.trim() || fieldKey;
     const content = fieldContentDraft;
+    const prevField = latestCardRef.current.copy_fields.find((f) => f.field_key === fieldKey);
+    const seqKey = `copy:${fieldKey}`;
+    const seq = (itemSeqRef.current[seqKey] = (itemSeqRef.current[seqKey] ?? 0) + 1);
+    localTouchedCollectionsRef.current.copyFields = true;
     setEditingFieldKey(null);
-    applyCardUpdate({
-      ...card,
-      copy_fields: card.copy_fields.map((f) =>
+    patchCard((curr) => ({
+      ...curr,
+      copy_fields: curr.copy_fields.map((f) =>
         f.field_key === fieldKey ? { ...f, label, content } : f
       ),
-    });
+    }));
     try {
-      const updatedFields = await upsertCopyFieldsAction(groupId, boardId, card.id, [
-        { field_key: fieldKey, label, content },
-      ]);
-      applyCardUpdate({ ...card, copy_fields: updatedFields });
+      const updatedFields = await runQueuedMutation(() =>
+        upsertCopyFieldsAction(groupId, boardId, card.id, [{ field_key: fieldKey, label, content }])
+      );
+      const saved = updatedFields.find((f) => f.field_key === fieldKey);
+      if (saved && itemSeqRef.current[seqKey] === seq) {
+        patchCard((curr) => ({
+          ...curr,
+          copy_fields: curr.copy_fields.map((f) => (f.field_key === fieldKey ? saved : f)),
+        }));
+      }
       showToast("Saved copy field");
+    } catch (err) {
+      if (prevField && itemSeqRef.current[seqKey] === seq) {
+        patchCard((curr) => ({
+          ...curr,
+          copy_fields: curr.copy_fields.map((f) => (f.field_key === fieldKey ? prevField : f)),
+        }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to save copy field", "error");
     } finally {
-      submitLockRef.current = false;
-      setBusy(false);
+      formLockRef.current[lockKey] = false;
     }
   }
 
@@ -304,86 +651,169 @@ export function CardDetailModal({
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_]+/g, "_");
-    if (!cleanKey || !newFieldLabel.trim() || submitLockRef.current) return;
-    submitLockRef.current = true;
-    setBusy(true);
+    if (!cleanKey || !newFieldLabel.trim() || formLockRef.current.addCopyField) return;
+    formLockRef.current.addCopyField = true;
     const label = newFieldLabel.trim();
     const content = newFieldContent;
     const ftype = newFieldType;
+    const seqKey = `copy:${cleanKey}`;
+    const seq = (itemSeqRef.current[seqKey] = (itemSeqRef.current[seqKey] ?? 0) + 1);
+    localTouchedCollectionsRef.current.copyFields = true;
+    localAddedIdsRef.current.copyFieldKeys.add(cleanKey);
     setNewFieldKey("");
     setNewFieldLabel("");
     setNewFieldContent("");
     setShowAddCopyField(false);
     try {
-      const updatedFields = await upsertCopyFieldsAction(groupId, boardId, card.id, [
-        { field_key: cleanKey, label, content, field_type: ftype },
-      ]);
-      applyCardUpdate({ ...card, copy_fields: updatedFields });
+      const updatedFields = await runQueuedMutation(() =>
+        upsertCopyFieldsAction(groupId, boardId, card.id, [
+          { field_key: cleanKey, label, content, field_type: ftype },
+        ])
+      );
+      const saved = updatedFields.find((f) => f.field_key === cleanKey);
+      if (saved && itemSeqRef.current[seqKey] === seq) {
+        patchCard((curr) => {
+          const exists = curr.copy_fields.some((f) => f.field_key === cleanKey);
+          return {
+            ...curr,
+            copy_fields: exists
+              ? curr.copy_fields.map((f) => (f.field_key === cleanKey ? saved : f))
+              : [...curr.copy_fields, saved],
+          };
+        });
+      }
       showToast("Added copy field");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to add copy field", "error");
     } finally {
-      submitLockRef.current = false;
-      setBusy(false);
+      formLockRef.current.addCopyField = false;
     }
   }
 
   async function handleQuickPreset(preset: (typeof QUICK_COPY_PRESETS)[number]) {
-    if (submitLockRef.current) return;
-    submitLockRef.current = true;
-    setBusy(true);
+    if (formLockRef.current.quickPreset) return;
+    formLockRef.current.quickPreset = true;
+    const seqKey = `copy:${preset.field_key}`;
+    const seq = (itemSeqRef.current[seqKey] = (itemSeqRef.current[seqKey] ?? 0) + 1);
+    localTouchedCollectionsRef.current.copyFields = true;
+    localAddedIdsRef.current.copyFieldKeys.add(preset.field_key);
     setShowAddCopyField(false);
     setEditingFieldKey(preset.field_key);
     setFieldLabelDraft(preset.label);
     setFieldContentDraft("");
     try {
-      const updatedFields = await upsertCopyFieldsAction(groupId, boardId, card.id, [
-        {
-          field_key: preset.field_key,
-          label: preset.label,
-          content: "",
-          field_type: preset.field_type,
-          char_limit: preset.char_limit,
-        },
-      ]);
-      applyCardUpdate({ ...card, copy_fields: updatedFields });
+      const updatedFields = await runQueuedMutation(() =>
+        upsertCopyFieldsAction(groupId, boardId, card.id, [
+          {
+            field_key: preset.field_key,
+            label: preset.label,
+            content: "",
+            field_type: preset.field_type,
+            char_limit: preset.char_limit,
+          },
+        ])
+      );
+      const saved = updatedFields.find((f) => f.field_key === preset.field_key);
+      if (saved && itemSeqRef.current[seqKey] === seq) {
+        patchCard((curr) => {
+          const exists = curr.copy_fields.some((f) => f.field_key === preset.field_key);
+          return {
+            ...curr,
+            copy_fields: exists
+              ? curr.copy_fields.map((f) => (f.field_key === preset.field_key ? saved : f))
+              : [...curr.copy_fields, saved],
+          };
+        });
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to add preset", "error");
     } finally {
-      submitLockRef.current = false;
-      setBusy(false);
+      formLockRef.current.quickPreset = false;
     }
   }
 
   async function handleToggleAssignee(userId: string) {
-    const exists = card.assignees.some((a) => a.id === userId);
+    const seq = ++fieldSeqRef.current.assignees;
+    const prevAssignees = latestCardRef.current.assignees;
+    const exists = prevAssignees.some((a) => a.id === userId);
     const nextIds = exists
-      ? card.assignees.filter((a) => a.id !== userId).map((a) => a.id)
-      : [...card.assignees.map((a) => a.id), userId];
+      ? prevAssignees.filter((a) => a.id !== userId).map((a) => a.id)
+      : [...prevAssignees.map((a) => a.id), userId];
     const nextAssignees = members
       .filter((m) => nextIds.includes(m.user_id) && m.profile)
       .map((m) => m.profile!);
-    applyCardUpdate({ ...card, assignees: nextAssignees });
-    const updated = await updateCardAction(groupId, boardId, card.id, { assigneeIds: nextIds });
-    applyCardUpdate(updated);
+    patchCard((curr) => ({ ...curr, assignees: nextAssignees }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          { assigneeIds: nextIds },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.assignees === seq) {
+        patchCard((curr) => ({ ...curr, assignees: prevAssignees }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to update assignees", "error");
+    }
   }
 
   async function handleToggleLabel(labelId: string) {
-    const exists = card.labels.some((l) => l.id === labelId);
+    const seq = ++fieldSeqRef.current.labels;
+    const prevLabels = latestCardRef.current.labels;
+    const exists = prevLabels.some((l) => l.id === labelId);
     const nextIds = exists
-      ? card.labels.filter((l) => l.id !== labelId).map((l) => l.id)
-      : [...card.labels.map((l) => l.id), labelId];
+      ? prevLabels.filter((l) => l.id !== labelId).map((l) => l.id)
+      : [...prevLabels.map((l) => l.id), labelId];
     const nextLabels = labels.filter((l) => nextIds.includes(l.id));
-    applyCardUpdate({ ...card, labels: nextLabels });
-    const updated = await updateCardAction(groupId, boardId, card.id, { labelIds: nextIds });
-    applyCardUpdate(updated);
+    patchCard((curr) => ({ ...curr, labels: nextLabels }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(groupId, boardId, card.id, { labelIds: nextIds }, { notify: false })
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.labels === seq) {
+        patchCard((curr) => ({ ...curr, labels: prevLabels }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to update labels", "error");
+    }
   }
 
   async function handleToggleCategory(categoryId: string) {
-    const exists = card.categories.some((c) => c.id === categoryId);
+    const seq = ++fieldSeqRef.current.categories;
+    const prevCategories = latestCardRef.current.categories;
+    const exists = prevCategories.some((c) => c.id === categoryId);
     const nextIds = exists
-      ? card.categories.filter((c) => c.id !== categoryId).map((c) => c.id)
-      : [...card.categories.map((c) => c.id), categoryId];
-    const nextCategories = categories.filter((c) => nextIds.includes(c.id));
-    applyCardUpdate({ ...card, categories: nextCategories });
-    const updated = await updateCardAction(groupId, boardId, card.id, { categoryIds: nextIds });
-    applyCardUpdate(updated);
+      ? prevCategories.filter((c) => c.id !== categoryId).map((c) => c.id)
+      : [...prevCategories.map((c) => c.id), categoryId];
+    const allKnown = [...categories];
+    for (const c of prevCategories) {
+      if (!allKnown.some((x) => x.id === c.id)) allKnown.push(c);
+    }
+    const nextCategories = allKnown.filter((c) => nextIds.includes(c.id));
+    patchCard((curr) => ({ ...curr, categories: nextCategories }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          { categoryIds: nextIds },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.categories === seq) {
+        patchCard((curr) => ({ ...curr, categories: prevCategories }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to update categories", "error");
+    }
   }
 
   async function handleCreateInlineCategory(e: React.FormEvent) {
@@ -395,10 +825,35 @@ export function CardDetailModal({
       const created = await createCategoryAction(groupId, trimmed, newCategoryColor);
       onCategoryCreated?.(created);
       setNewCategoryName("");
-      const nextIds = [...card.categories.map((c) => c.id), created.id];
-      applyCardUpdate({ ...card, categories: [...card.categories, created] });
-      const updated = await updateCardAction(groupId, boardId, card.id, { categoryIds: nextIds });
-      applyCardUpdate(updated);
+      const seq = ++fieldSeqRef.current.categories;
+      const prevCategories = latestCardRef.current.categories;
+      const nextCategories = prevCategories.some((c) => c.id === created.id)
+        ? prevCategories
+        : [...prevCategories, created];
+      const nextIds = nextCategories.map((c) => c.id);
+      patchCard((curr) => ({
+        ...curr,
+        categories: curr.categories.some((c) => c.id === created.id)
+          ? curr.categories
+          : [...curr.categories, created],
+      }));
+      try {
+        const updated = await runQueuedMutation(() =>
+          updateCardAction(
+            groupId,
+            boardId,
+            card.id,
+            { categoryIds: nextIds },
+            { notify: false }
+          )
+        );
+        patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+      } catch (err) {
+        if (fieldSeqRef.current.categories === seq) {
+          patchCard((curr) => ({ ...curr, categories: prevCategories }));
+        }
+        throw err;
+      }
       showToast(`Created category "${created.name}"`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to create category", "error");
@@ -413,6 +868,7 @@ export function CardDetailModal({
     if (!trimmed || savingTemplate) return;
     setSavingTemplate(true);
     try {
+      await waitForCardQueueIdle(card.id);
       const tpl = await saveCardAsTemplateAction(groupId, card.id, trimmed);
       onTemplateCreated?.(tpl);
       setShowSaveTemplateForm(false);
@@ -425,16 +881,38 @@ export function CardDetailModal({
   }
 
   async function handleSaveSchedule(dateVal: string, timeVal: string) {
+    const seq = ++fieldSeqRef.current.schedule;
+    const prevScheduledAt = latestCardRef.current.scheduled_at;
+    const prevHasSpecificTime = latestCardRef.current.has_specific_time;
     setScheduledDate(dateVal);
     setScheduledTime(timeVal);
     if (!dateVal) {
-      applyCardUpdate({ ...card, scheduled_at: null, has_specific_time: false });
-      const updated = await updateCardAction(groupId, boardId, card.id, {
-        scheduledAt: null,
-        hasSpecificTime: false,
-      });
-      applyCardUpdate(updated);
-      showToast("Removed scheduled date");
+      patchCard((curr) => ({ ...curr, scheduled_at: null, has_specific_time: false }));
+      try {
+        const updated = await runQueuedMutation(() =>
+          updateCardAction(
+            groupId,
+            boardId,
+            card.id,
+            { scheduledAt: null, hasSpecificTime: false },
+            { notify: false }
+          )
+        );
+        patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+        showToast("Removed scheduled date");
+      } catch (err) {
+        if (fieldSeqRef.current.schedule === seq) {
+          patchCard((curr) => ({
+            ...curr,
+            scheduled_at: prevScheduledAt,
+            has_specific_time: prevHasSpecificTime,
+          }));
+          const prevInputs = toLocalDateTimeInputs(prevScheduledAt, prevHasSpecificTime);
+          setScheduledDate(prevInputs.date);
+          setScheduledTime(prevInputs.time);
+        }
+        showToast(err instanceof Error ? err.message : "Failed to update schedule", "error");
+      }
       return;
     }
 
@@ -443,13 +921,32 @@ export function CardDetailModal({
       ? new Date(`${dateVal}T${timeVal}:00`).toISOString()
       : new Date(`${dateVal}T12:00:00`).toISOString();
 
-    applyCardUpdate({ ...card, scheduled_at: iso, has_specific_time: hasTime });
-    const updated = await updateCardAction(groupId, boardId, card.id, {
-      scheduledAt: iso,
-      hasSpecificTime: hasTime,
-    });
-    applyCardUpdate(updated);
-    showToast("Updated schedule");
+    patchCard((curr) => ({ ...curr, scheduled_at: iso, has_specific_time: hasTime }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          { scheduledAt: iso, hasSpecificTime: hasTime },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+      showToast("Updated schedule");
+    } catch (err) {
+      if (fieldSeqRef.current.schedule === seq) {
+        patchCard((curr) => ({
+          ...curr,
+          scheduled_at: prevScheduledAt,
+          has_specific_time: prevHasSpecificTime,
+        }));
+        const prevInputs = toLocalDateTimeInputs(prevScheduledAt, prevHasSpecificTime);
+        setScheduledDate(prevInputs.date);
+        setScheduledTime(prevInputs.time);
+      }
+      showToast(err instanceof Error ? err.message : "Failed to update schedule", "error");
+    }
   }
 
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -470,13 +967,23 @@ export function CardDetailModal({
       });
       if (error) throw new Error(error.message);
 
-      const att = await registerAttachmentAction(groupId, boardId, card.id, {
-        storagePath,
-        fileName: file.name,
-        mimeType: file.type || "application/octet-stream",
-        sizeBytes: file.size,
-      });
-      applyCardUpdate({ ...card, attachments: [...card.attachments, att] });
+      localTouchedCollectionsRef.current.attachments = true;
+      const att = await runQueuedMutation(() =>
+        registerAttachmentAction(groupId, boardId, card.id, {
+          storagePath,
+          fileName: file.name,
+          mimeType: file.type || "application/octet-stream",
+          sizeBytes: file.size,
+        })
+      );
+      localAddedIdsRef.current.attachmentIds.add(att.id);
+      patchCard((curr) => ({
+        ...curr,
+        attachments: [...curr.attachments, att],
+        cover_url:
+          curr.cover_url ??
+          (att.mime_type.startsWith("image/") ? att.signed_url ?? null : null),
+      }));
       showToast(`Uploaded ${file.name}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Upload failed", "error");
@@ -489,23 +996,28 @@ export function CardDetailModal({
   async function handleAddComment(e: React.FormEvent) {
     e.preventDefault();
     const text = commentBody.trim();
-    if (!text || submitLockRef.current) return;
-    submitLockRef.current = true;
-    setBusy(true);
+    if (!text || formLockRef.current.addComment) return;
+    formLockRef.current.addComment = true;
+    localTouchedCollectionsRef.current.comments = true;
     setCommentBody("");
     try {
-      const cm = await addCommentAction(groupId, boardId, card.id, text);
-      applyCardUpdate({ ...card, comments: [...card.comments, cm] });
+      const cm = await runQueuedMutation(() =>
+        addCommentAction(groupId, boardId, card.id, text, { notify: false })
+      );
+      localAddedIdsRef.current.commentIds.add(cm.id);
+      patchCard((curr) => ({ ...curr, comments: [...curr.comments, cm] }));
+    } catch (err) {
+      setCommentBody(text);
+      showToast(err instanceof Error ? err.message : "Failed to post comment", "error");
     } finally {
-      submitLockRef.current = false;
-      setBusy(false);
+      formLockRef.current.addComment = false;
     }
   }
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 flex items-end md:items-center justify-center md:p-4"
-      onClick={onClose}
+      onClick={() => finalizeAndClose()}
     >
       <div
         className="w-full h-[94vh] md:h-auto md:max-h-[90vh] md:max-w-5xl rounded-t-3xl md:rounded-2xl border border-[var(--border)] bg-[var(--surface)] flex flex-col overflow-hidden shadow-2xl"
@@ -520,21 +1032,51 @@ export function CardDetailModal({
                 disabled={card.is_archived}
                 onChange={async (e) => {
                   const colId = e.target.value;
+                  const seq = ++fieldSeqRef.current.column;
+                  const prevColId = latestCardRef.current.column_id;
+                  const prevCompletedAt = latestCardRef.current.completed_at;
+                  const prevCol = columns.find((c) => c.id === prevColId);
                   const nextCol = columns.find((c) => c.id === colId);
                   const nextCompletedAt = nextCol?.is_done_column
-                    ? card.completed_at ?? new Date().toISOString()
-                    : currentColumn?.is_done_column
+                    ? prevCompletedAt ?? new Date().toISOString()
+                    : prevCol?.is_done_column
                     ? null
-                    : card.completed_at;
-                  applyCardUpdate({
-                    ...card,
+                    : prevCompletedAt;
+                  patchCard((curr) => ({
+                    ...curr,
                     column_id: colId,
                     completed_at: nextCompletedAt,
-                  });
-                  const updated = await updateCardAction(groupId, boardId, card.id, {
-                    columnId: colId,
-                  });
-                  applyCardUpdate(updated);
+                  }));
+                  try {
+                    const updated = await runQueuedMutation(() =>
+                      updateCardAction(
+                        groupId,
+                        boardId,
+                        card.id,
+                        { columnId: colId },
+                        { notify: false }
+                      )
+                    );
+                    if (fieldSeqRef.current.column === seq) {
+                      patchCard((curr) => ({
+                        ...curr,
+                        completed_at: updated.completed_at,
+                        updated_at: updated.updated_at,
+                      }));
+                    }
+                  } catch (err) {
+                    if (fieldSeqRef.current.column === seq) {
+                      patchCard((curr) => ({
+                        ...curr,
+                        column_id: prevColId,
+                        completed_at: prevCompletedAt,
+                      }));
+                    }
+                    showToast(
+                      err instanceof Error ? err.message : "Failed to move column",
+                      "error"
+                    );
+                  }
                 }}
                 className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-semibold disabled:opacity-60"
               >
@@ -565,12 +1107,36 @@ export function CardDetailModal({
                     <button
                       type="button"
                       onClick={async () => {
-                        applyCardUpdate({ ...card, completed_at: null });
-                        const updated = await updateCardAction(groupId, boardId, card.id, {
-                          isCompleted: false,
-                        });
-                        applyCardUpdate(updated);
-                        showToast("Ticket reopened");
+                        const seq = ++fieldSeqRef.current.completed;
+                        const prevCompletedAt = latestCardRef.current.completed_at;
+                        patchCard((curr) => ({ ...curr, completed_at: null }));
+                        try {
+                          const updated = await runQueuedMutation(() =>
+                            updateCardAction(
+                              groupId,
+                              boardId,
+                              card.id,
+                              { isCompleted: false },
+                              { notify: false }
+                            )
+                          );
+                          if (fieldSeqRef.current.completed === seq) {
+                            patchCard((curr) => ({
+                              ...curr,
+                              completed_at: updated.completed_at,
+                              updated_at: updated.updated_at,
+                            }));
+                          }
+                          showToast("Ticket reopened");
+                        } catch (err) {
+                          if (fieldSeqRef.current.completed === seq) {
+                            patchCard((curr) => ({ ...curr, completed_at: prevCompletedAt }));
+                          }
+                          showToast(
+                            err instanceof Error ? err.message : "Failed to reopen ticket",
+                            "error"
+                          );
+                        }
                       }}
                       className="ml-1 underline hover:opacity-80"
                     >
@@ -582,13 +1148,37 @@ export function CardDetailModal({
                 <button
                   type="button"
                   onClick={async () => {
+                    const seq = ++fieldSeqRef.current.completed;
+                    const prevCompletedAt = latestCardRef.current.completed_at;
                     const nowIso = new Date().toISOString();
-                    applyCardUpdate({ ...card, completed_at: nowIso });
-                    const updated = await updateCardAction(groupId, boardId, card.id, {
-                      isCompleted: true,
-                    });
-                    applyCardUpdate(updated);
-                    showToast("Marked finished (collapses on board & auto-archives in 7 days)");
+                    patchCard((curr) => ({ ...curr, completed_at: nowIso }));
+                    try {
+                      const updated = await runQueuedMutation(() =>
+                        updateCardAction(
+                          groupId,
+                          boardId,
+                          card.id,
+                          { isCompleted: true },
+                          { notify: false }
+                        )
+                      );
+                      if (fieldSeqRef.current.completed === seq) {
+                        patchCard((curr) => ({
+                          ...curr,
+                          completed_at: updated.completed_at,
+                          updated_at: updated.updated_at,
+                        }));
+                      }
+                      showToast("Marked finished (collapses on board & auto-archives in 7 days)");
+                    } catch (err) {
+                      if (fieldSeqRef.current.completed === seq) {
+                        patchCard((curr) => ({ ...curr, completed_at: prevCompletedAt }));
+                      }
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to finish ticket",
+                        "error"
+                      );
+                    }
                   }}
                   className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted)] hover:border-[var(--success)] hover:text-[var(--success)] transition"
                 >
@@ -601,11 +1191,29 @@ export function CardDetailModal({
                   value={card.swimlane_id ?? ""}
                   onChange={async (e) => {
                     const laneId = e.target.value || null;
-                    applyCardUpdate({ ...card, swimlane_id: laneId });
-                    const updated = await updateCardAction(groupId, boardId, card.id, {
-                      swimlaneId: laneId,
-                    });
-                    applyCardUpdate(updated);
+                    const seq = ++fieldSeqRef.current.swimlane;
+                    const prevLaneId = latestCardRef.current.swimlane_id;
+                    patchCard((curr) => ({ ...curr, swimlane_id: laneId }));
+                    try {
+                      const updated = await runQueuedMutation(() =>
+                        updateCardAction(
+                          groupId,
+                          boardId,
+                          card.id,
+                          { swimlaneId: laneId },
+                          { notify: false }
+                        )
+                      );
+                      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+                    } catch (err) {
+                      if (fieldSeqRef.current.swimlane === seq) {
+                        patchCard((curr) => ({ ...curr, swimlane_id: prevLaneId }));
+                      }
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to change swimlane",
+                        "error"
+                      );
+                    }
                   }}
                   className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs"
                 >
@@ -725,7 +1333,7 @@ export function CardDetailModal({
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => finalizeAndClose()}
               className="p-2 rounded-xl bg-[var(--surface-2)] hover:border-[var(--primary)] border border-[var(--border)]"
             >
               <X className="h-4 w-4" />
@@ -1017,13 +1625,35 @@ export function CardDetailModal({
                             <button
                               type="button"
                               onClick={async () => {
-                                applyCardUpdate({
-                                  ...card,
-                                  copy_fields: card.copy_fields.filter(
+                                const prevCopyFields = latestCardRef.current.copy_fields;
+                                const seqKey = `copy:${cf.field_key}`;
+                                const seq = (itemSeqRef.current[seqKey] =
+                                  (itemSeqRef.current[seqKey] ?? 0) + 1);
+                                localTouchedCollectionsRef.current.copyFields = true;
+                                patchCard((curr) => ({
+                                  ...curr,
+                                  copy_fields: curr.copy_fields.filter(
                                     (x) => x.field_key !== cf.field_key
                                   ),
-                                });
-                                await deleteCopyFieldAction(groupId, boardId, card.id, cf.field_key);
+                                }));
+                                try {
+                                  await runQueuedMutation(() =>
+                                    deleteCopyFieldAction(groupId, boardId, card.id, cf.field_key)
+                                  );
+                                } catch (err) {
+                                  if (itemSeqRef.current[seqKey] === seq) {
+                                    patchCard((curr) => ({
+                                      ...curr,
+                                      copy_fields: prevCopyFields,
+                                    }));
+                                  }
+                                  showToast(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Failed to delete copy field",
+                                    "error"
+                                  );
+                                }
                               }}
                               className="p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                               title="Remove field"
@@ -1121,20 +1751,27 @@ export function CardDetailModal({
                   onSubmit={async (e) => {
                     e.preventDefault();
                     const title = newChecklistTitle.trim();
-                    if (!title || submitLockRef.current) return;
-                    submitLockRef.current = true;
-                    setBusy(true);
+                    if (!title || formLockRef.current.addChecklist) return;
+                    formLockRef.current.addChecklist = true;
+                    localTouchedCollectionsRef.current.checklists = true;
                     setNewChecklistTitle("");
                     setAddingChecklist(false);
                     try {
-                      const cl = await addChecklistAction(groupId, boardId, card.id, title);
-                      applyCardUpdate({
-                        ...card,
-                        checklists: [...card.checklists, { ...cl, items: [] }],
-                      });
+                      const cl = await runQueuedMutation(() =>
+                        addChecklistAction(groupId, boardId, card.id, title)
+                      );
+                      localAddedIdsRef.current.checklistIds.add(cl.id);
+                      patchCard((curr) => ({
+                        ...curr,
+                        checklists: [...curr.checklists, { ...cl, items: [] }],
+                      }));
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to add checklist",
+                        "error"
+                      );
                     } finally {
-                      submitLockRef.current = false;
-                      setBusy(false);
+                      formLockRef.current.addChecklist = false;
                     }
                   }}
                   className="flex gap-2"
@@ -1149,8 +1786,7 @@ export function CardDetailModal({
                   />
                   <button
                     type="submit"
-                    disabled={busy}
-                    className="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-50"
+                    className="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold"
                   >
                     Add
                   </button>
@@ -1177,11 +1813,30 @@ export function CardDetailModal({
                       <button
                         type="button"
                         onClick={async () => {
-                          applyCardUpdate({
-                            ...card,
-                            checklists: card.checklists.filter((x) => x.id !== cl.id),
-                          });
-                          await deleteChecklistAction(groupId, boardId, cl.id);
+                          const removedChecklist = cl;
+                          localTouchedCollectionsRef.current.checklists = true;
+                          patchCard((curr) => ({
+                            ...curr,
+                            checklists: curr.checklists.filter((x) => x.id !== cl.id),
+                          }));
+                          try {
+                            await runQueuedMutation(() =>
+                              deleteChecklistAction(groupId, boardId, cl.id)
+                            );
+                          } catch (err) {
+                            patchCard((curr) => ({
+                              ...curr,
+                              checklists: curr.checklists.some((x) => x.id === removedChecklist.id)
+                                ? curr.checklists
+                                : [...curr.checklists, removedChecklist].sort(
+                                    (a, b) => a.position - b.position
+                                  ),
+                            }));
+                            showToast(
+                              err instanceof Error ? err.message : "Failed to delete checklist",
+                              "error"
+                            );
+                          }
                         }}
                         className="text-[var(--muted)] hover:text-[var(--danger)]"
                       >
@@ -1205,9 +1860,14 @@ export function CardDetailModal({
                               checked={item.is_completed}
                               onChange={async (e) => {
                                 const checked = e.target.checked;
-                                applyCardUpdate({
-                                  ...card,
-                                  checklists: card.checklists.map((c) =>
+                                const prevCompleted = item.is_completed;
+                                const seqKey = `item:${item.id}`;
+                                const seq = (itemSeqRef.current[seqKey] =
+                                  (itemSeqRef.current[seqKey] ?? 0) + 1);
+                                localTouchedCollectionsRef.current.checklists = true;
+                                patchCard((curr) => ({
+                                  ...curr,
+                                  checklists: curr.checklists.map((c) =>
                                     c.id === cl.id
                                       ? {
                                           ...c,
@@ -1219,13 +1879,63 @@ export function CardDetailModal({
                                         }
                                       : c
                                   ),
-                                });
-                                await toggleChecklistItemAction(
-                                  groupId,
-                                  boardId,
-                                  item.id,
-                                  checked
-                                );
+                                }));
+                                try {
+                                  const savedItem = await runQueuedMutation(() =>
+                                    toggleChecklistItemAction(
+                                      groupId,
+                                      boardId,
+                                      item.id,
+                                      checked
+                                    )
+                                  );
+                                  if (itemSeqRef.current[seqKey] === seq) {
+                                    patchCard((curr) => ({
+                                      ...curr,
+                                      checklists: curr.checklists.map((c) =>
+                                        c.id === cl.id
+                                          ? {
+                                              ...c,
+                                              items: c.items.map((it) =>
+                                                it.id === item.id
+                                                  ? {
+                                                      ...it,
+                                                      is_completed: savedItem.is_completed,
+                                                      completed_by: savedItem.completed_by,
+                                                      completed_at: savedItem.completed_at,
+                                                    }
+                                                  : it
+                                              ),
+                                            }
+                                          : c
+                                      ),
+                                    }));
+                                  }
+                                } catch (err) {
+                                  if (itemSeqRef.current[seqKey] === seq) {
+                                    patchCard((curr) => ({
+                                      ...curr,
+                                      checklists: curr.checklists.map((c) =>
+                                        c.id === cl.id
+                                          ? {
+                                              ...c,
+                                              items: c.items.map((it) =>
+                                                it.id === item.id
+                                                  ? { ...it, is_completed: prevCompleted }
+                                                  : it
+                                              ),
+                                            }
+                                          : c
+                                      ),
+                                    }));
+                                  }
+                                  showToast(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Failed to update checklist item",
+                                    "error"
+                                  );
+                                }
                               }}
                               className="h-4 w-4 accent-[var(--primary)]"
                             />
@@ -1240,15 +1950,43 @@ export function CardDetailModal({
                           <button
                             type="button"
                             onClick={async () => {
-                              applyCardUpdate({
-                                ...card,
-                                checklists: card.checklists.map((c) =>
+                              const removedItem = item;
+                              localTouchedCollectionsRef.current.checklists = true;
+                              patchCard((curr) => ({
+                                ...curr,
+                                checklists: curr.checklists.map((c) =>
                                   c.id === cl.id
                                     ? { ...c, items: c.items.filter((it) => it.id !== item.id) }
                                     : c
                                 ),
-                              });
-                              await deleteChecklistItemAction(groupId, boardId, item.id);
+                              }));
+                              try {
+                                await runQueuedMutation(() =>
+                                  deleteChecklistItemAction(groupId, boardId, item.id)
+                                );
+                              } catch (err) {
+                                patchCard((curr) => ({
+                                  ...curr,
+                                  checklists: curr.checklists.map((c) =>
+                                    c.id === cl.id
+                                      ? {
+                                          ...c,
+                                          items: c.items.some((it) => it.id === removedItem.id)
+                                            ? c.items
+                                            : [...c.items, removedItem].sort(
+                                                (a, b) => a.position - b.position
+                                              ),
+                                        }
+                                      : c
+                                  ),
+                                }));
+                                showToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to delete checklist item",
+                                  "error"
+                                );
+                              }
                             }}
                             className="text-[var(--muted)] hover:text-[var(--danger)] p-0.5"
                           >
@@ -1262,26 +2000,30 @@ export function CardDetailModal({
                       onSubmit={async (e) => {
                         e.preventDefault();
                         const text = newItemTexts[cl.id]?.trim();
-                        if (!text || submitLockRef.current) return;
-                        submitLockRef.current = true;
-                        setBusy(true);
+                        const lockKey = `addItem:${cl.id}`;
+                        if (!text || formLockRef.current[lockKey]) return;
+                        formLockRef.current[lockKey] = true;
+                        localTouchedCollectionsRef.current.checklists = true;
                         setNewItemTexts((prev) => ({ ...prev, [cl.id]: "" }));
                         try {
-                          const newItem = await addChecklistItemAction(
-                            groupId,
-                            boardId,
-                            cl.id,
-                            text
+                          const newItem = await runQueuedMutation(() =>
+                            addChecklistItemAction(groupId, boardId, cl.id, text)
                           );
-                          applyCardUpdate({
-                            ...card,
-                            checklists: card.checklists.map((c) =>
+                          localAddedIdsRef.current.checklistItemIds.add(newItem.id);
+                          patchCard((curr) => ({
+                            ...curr,
+                            checklists: curr.checklists.map((c) =>
                               c.id === cl.id ? { ...c, items: [...c.items, newItem] } : c
                             ),
-                          });
+                          }));
+                        } catch (err) {
+                          setNewItemTexts((prev) => ({ ...prev, [cl.id]: text }));
+                          showToast(
+                            err instanceof Error ? err.message : "Failed to add checklist item",
+                            "error"
+                          );
                         } finally {
-                          submitLockRef.current = false;
-                          setBusy(false);
+                          formLockRef.current[lockKey] = false;
                         }
                       }}
                       className="flex gap-1.5 pt-1"
@@ -1363,15 +2105,44 @@ export function CardDetailModal({
                                 type="button"
                                 onClick={async () => {
                                   const nextCover = isCover ? null : att.id;
-                                  applyCardUpdate({
-                                    ...card,
+                                  const seq = ++fieldSeqRef.current.cover;
+                                  const prevCoverId = latestCardRef.current.cover_attachment_id;
+                                  const prevCoverUrl = latestCardRef.current.cover_url;
+                                  localTouchedCollectionsRef.current.cover = true;
+                                  patchCard((curr) => ({
+                                    ...curr,
                                     cover_attachment_id: nextCover,
                                     cover_url: nextCover ? att.signed_url ?? null : null,
-                                  });
-                                  const updated = await updateCardAction(groupId, boardId, card.id, {
-                                    coverAttachmentId: nextCover,
-                                  });
-                                  applyCardUpdate(updated);
+                                  }));
+                                  try {
+                                    const updated = await runQueuedMutation(() =>
+                                      updateCardAction(
+                                        groupId,
+                                        boardId,
+                                        card.id,
+                                        { coverAttachmentId: nextCover },
+                                        { notify: false }
+                                      )
+                                    );
+                                    patchCard((curr) => ({
+                                      ...curr,
+                                      updated_at: updated.updated_at,
+                                    }));
+                                  } catch (err) {
+                                    if (fieldSeqRef.current.cover === seq) {
+                                      patchCard((curr) => ({
+                                        ...curr,
+                                        cover_attachment_id: prevCoverId,
+                                        cover_url: prevCoverUrl,
+                                      }));
+                                    }
+                                    showToast(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Failed to update cover",
+                                      "error"
+                                    );
+                                  }
                                 }}
                                 title="Set as Cover"
                                 className={`p-1.5 rounded-lg border text-xs ${
@@ -1398,19 +2169,48 @@ export function CardDetailModal({
                             <button
                               type="button"
                               onClick={async () => {
-                                applyCardUpdate({
-                                  ...card,
-                                  attachments: card.attachments.filter((x) => x.id !== att.id),
+                                const removedAtt = att;
+                                const prevCoverId = latestCardRef.current.cover_attachment_id;
+                                const prevCoverUrl = latestCardRef.current.cover_url;
+                                localTouchedCollectionsRef.current.attachments = true;
+                                patchCard((curr) => ({
+                                  ...curr,
+                                  attachments: curr.attachments.filter((x) => x.id !== att.id),
                                   ...(isCover
                                     ? { cover_attachment_id: null, cover_url: null }
                                     : {}),
-                                });
-                                await deleteAttachmentAction(
-                                  groupId,
-                                  boardId,
-                                  att.id,
-                                  att.storage_path
-                                );
+                                }));
+                                try {
+                                  await runQueuedMutation(() =>
+                                    deleteAttachmentAction(
+                                      groupId,
+                                      boardId,
+                                      att.id,
+                                      att.storage_path
+                                    )
+                                  );
+                                } catch (err) {
+                                  patchCard((curr) => ({
+                                    ...curr,
+                                    attachments: curr.attachments.some((x) => x.id === removedAtt.id)
+                                      ? curr.attachments
+                                      : [...curr.attachments, removedAtt].sort((a, b) =>
+                                          a.created_at.localeCompare(b.created_at)
+                                        ),
+                                    ...(isCover
+                                      ? {
+                                          cover_attachment_id: prevCoverId,
+                                          cover_url: prevCoverUrl,
+                                        }
+                                      : {}),
+                                  }));
+                                  showToast(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Failed to delete attachment",
+                                    "error"
+                                  );
+                                }
                               }}
                               className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--danger)]"
                             >
@@ -1482,15 +2282,38 @@ export function CardDetailModal({
                     onChange={async (e) => {
                       const agId = e.target.value || null;
                       const agObj = agId ? agents.find((a) => a.id === agId) ?? null : null;
-                      applyCardUpdate({
-                        ...card,
+                      const seq = ++fieldSeqRef.current.assignedAgent;
+                      const prevAgId = latestCardRef.current.assigned_agent_id;
+                      const prevAgObj = latestCardRef.current.assigned_agent;
+                      patchCard((curr) => ({
+                        ...curr,
                         assigned_agent_id: agId,
                         assigned_agent: agObj,
-                      });
-                      const updated = await updateCardAction(groupId, boardId, card.id, {
-                        assignedAgentId: agId,
-                      });
-                      applyCardUpdate(updated);
+                      }));
+                      try {
+                        const updated = await runQueuedMutation(() =>
+                          updateCardAction(
+                            groupId,
+                            boardId,
+                            card.id,
+                            { assignedAgentId: agId },
+                            { notify: false }
+                          )
+                        );
+                        patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+                      } catch (err) {
+                        if (fieldSeqRef.current.assignedAgent === seq) {
+                          patchCard((curr) => ({
+                            ...curr,
+                            assigned_agent_id: prevAgId,
+                            assigned_agent: prevAgObj,
+                          }));
+                        }
+                        showToast(
+                          err instanceof Error ? err.message : "Failed to update AI agent",
+                          "error"
+                        );
+                      }
                     }}
                     className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
                   >
@@ -1645,11 +2468,29 @@ export function CardDetailModal({
                 value={card.priority}
                 onChange={async (e) => {
                   const p = e.target.value as CardPriority;
-                  applyCardUpdate({ ...card, priority: p });
-                  const updated = await updateCardAction(groupId, boardId, card.id, {
-                    priority: p,
-                  });
-                  applyCardUpdate(updated);
+                  const seq = ++fieldSeqRef.current.priority;
+                  const prevPriority = latestCardRef.current.priority;
+                  patchCard((curr) => ({ ...curr, priority: p }));
+                  try {
+                    const updated = await runQueuedMutation(() =>
+                      updateCardAction(
+                        groupId,
+                        boardId,
+                        card.id,
+                        { priority: p },
+                        { notify: false }
+                      )
+                    );
+                    patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+                  } catch (err) {
+                    if (fieldSeqRef.current.priority === seq) {
+                      patchCard((curr) => ({ ...curr, priority: prevPriority }));
+                    }
+                    showToast(
+                      err instanceof Error ? err.message : "Failed to update priority",
+                      "error"
+                    );
+                  }
                 }}
                 className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
               >
@@ -1679,26 +2520,30 @@ export function CardDetailModal({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!linkLabel.trim() || !linkUrl.trim() || submitLockRef.current) return;
-                    submitLockRef.current = true;
-                    setBusy(true);
+                    if (!linkLabel.trim() || !linkUrl.trim() || formLockRef.current.addLink) return;
+                    formLockRef.current.addLink = true;
+                    localTouchedCollectionsRef.current.links = true;
                     const lbl = linkLabel.trim();
                     const url = linkUrl.trim();
                     setLinkLabel("");
                     setLinkUrl("");
                     setAddingLink(false);
                     try {
-                      const newLink = await addCardLinkAction(
-                        groupId,
-                        boardId,
-                        card.id,
-                        lbl,
-                        url
+                      const newLink = await runQueuedMutation(() =>
+                        addCardLinkAction(groupId, boardId, card.id, lbl, url)
                       );
-                      applyCardUpdate({ ...card, links: [...card.links, newLink] });
+                      localAddedIdsRef.current.linkIds.add(newLink.id);
+                      patchCard((curr) => ({ ...curr, links: [...curr.links, newLink] }));
+                    } catch (err) {
+                      setLinkLabel(lbl);
+                      setLinkUrl(url);
+                      setAddingLink(true);
+                      showToast(
+                        err instanceof Error ? err.message : "Failed to add link",
+                        "error"
+                      );
                     } finally {
-                      submitLockRef.current = false;
-                      setBusy(false);
+                      formLockRef.current.addLink = false;
                     }
                   }}
                   className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5"
@@ -1764,11 +2609,30 @@ export function CardDetailModal({
                       <button
                         type="button"
                         onClick={async () => {
-                          applyCardUpdate({
-                            ...card,
-                            links: card.links.filter((x) => x.id !== lk.id),
-                          });
-                          await deleteCardLinkAction(groupId, boardId, lk.id);
+                          const removedLink = lk;
+                          localTouchedCollectionsRef.current.links = true;
+                          patchCard((curr) => ({
+                            ...curr,
+                            links: curr.links.filter((x) => x.id !== lk.id),
+                          }));
+                          try {
+                            await runQueuedMutation(() =>
+                              deleteCardLinkAction(groupId, boardId, lk.id)
+                            );
+                          } catch (err) {
+                            patchCard((curr) => ({
+                              ...curr,
+                              links: curr.links.some((x) => x.id === removedLink.id)
+                                ? curr.links
+                                : [...curr.links, removedLink].sort(
+                                    (a, b) => a.position - b.position
+                                  ),
+                            }));
+                            showToast(
+                              err instanceof Error ? err.message : "Failed to delete link",
+                              "error"
+                            );
+                          }
                         }}
                         className="p-1 text-[var(--muted)] hover:text-[var(--danger)]"
                       >
@@ -1847,24 +2711,34 @@ export function CardDetailModal({
                     type="button"
                     disabled={busy}
                     onClick={async () => {
-                      if (submitLockRef.current) return;
-                      submitLockRef.current = true;
-                      setBusy(true);
+                      if (formLockRef.current.restore) return;
+                      formLockRef.current.restore = true;
                       try {
-                        const restored = await restoreCardAction(groupId, card.id, {
-                          columnId: restoreColumnId || undefined,
-                        });
+                        const restored = await runQueuedMutation(() =>
+                          restoreCardAction(groupId, card.id, {
+                            columnId: restoreColumnId || undefined,
+                          })
+                        );
+                        const finalRestored = patchCard((curr) => ({
+                          ...curr,
+                          is_archived: false,
+                          archived_at: null,
+                          column_id: restored.column_id,
+                          completed_at: restored.completed_at,
+                          updated_at: restored.updated_at,
+                        }));
                         showToast("Ticket restored to board");
-                        onCardRestored?.(restored);
-                        onClose();
+                        finalizeAndClose(() => {
+                          onCardRestored?.(finalRestored);
+                          onClose();
+                        });
                       } catch (err) {
                         showToast(
                           err instanceof Error ? err.message : "Failed to restore ticket",
                           "error"
                         );
                       } finally {
-                        submitLockRef.current = false;
-                        setBusy(false);
+                        formLockRef.current.restore = false;
                       }
                     }}
                     className="w-full rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] py-2 text-xs font-semibold hover:opacity-90 flex items-center justify-center gap-1.5 disabled:opacity-50"
@@ -1878,22 +2752,24 @@ export function CardDetailModal({
                         type="button"
                         disabled={busy}
                         onClick={async () => {
-                          if (submitLockRef.current) return;
-                          submitLockRef.current = true;
-                          setBusy(true);
+                          if (formLockRef.current.permanentDelete) return;
+                          formLockRef.current.permanentDelete = true;
+                          skipFlushRef.current = true;
                           try {
-                            await deleteCardPermanentlyAction(groupId, card.id);
+                            await runQueuedMutation(() =>
+                              deleteCardPermanentlyAction(groupId, card.id)
+                            );
                             showToast("Ticket permanently deleted");
                             onCardDeleted?.(card.id);
                             onClose();
                           } catch (err) {
+                            skipFlushRef.current = false;
                             showToast(
                               err instanceof Error ? err.message : "Failed to delete ticket",
                               "error"
                             );
                           } finally {
-                            submitLockRef.current = false;
-                            setBusy(false);
+                            formLockRef.current.permanentDelete = false;
                           }
                         }}
                         className="flex-1 rounded-xl bg-[var(--danger)] text-white py-2 text-xs font-semibold disabled:opacity-50"
@@ -1923,23 +2799,36 @@ export function CardDetailModal({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={async () => {
-                    if (submitLockRef.current) return;
-                    submitLockRef.current = true;
-                    setBusy(true);
-                    applyCardUpdate({
-                      ...card,
+                  onClick={() => {
+                    if (formLockRef.current.archive) return;
+                    formLockRef.current.archive = true;
+                    const nowIso = new Date().toISOString();
+                    patchCard((curr) => ({
+                      ...curr,
                       is_archived: true,
-                      archived_at: new Date().toISOString(),
-                    });
-                    onClose();
+                      archived_at: nowIso,
+                    }));
+                    void runQueuedMutation(() =>
+                      updateCardAction(
+                        groupId,
+                        boardId,
+                        card.id,
+                        { isArchived: true },
+                        { notify: false }
+                      )
+                    )
+                      .catch((err) => {
+                        showToast(
+                          err instanceof Error ? err.message : "Failed to archive ticket",
+                          "error"
+                        );
+                        onRefresh();
+                      })
+                      .finally(() => {
+                        formLockRef.current.archive = false;
+                      });
                     showToast("Ticket archived");
-                    try {
-                      await updateCardAction(groupId, boardId, card.id, { isArchived: true });
-                    } finally {
-                      submitLockRef.current = false;
-                      setBusy(false);
-                    }
+                    finalizeAndClose();
                   }}
                   className="w-full rounded-xl border border-[var(--danger)]/40 py-2 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >

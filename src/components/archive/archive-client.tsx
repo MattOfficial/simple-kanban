@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -76,13 +76,9 @@ export function ArchiveClient({
   const router = useRouter();
   const { showToast } = useToast();
 
-  const [cards, setCards] = useState<CardFull[]>(initialCards);
-  const [prevInitialCards, setPrevInitialCards] = useState(initialCards);
-  if (initialCards !== prevInitialCards) {
-    setPrevInitialCards(initialCards);
-    setCards(initialCards);
-  }
-
+  const [openCardId, setOpenCardId] = useState<string | null>(null);
+  const [pendingCardOps, setPendingCardOps] = useState<Record<string, number>>({});
+  const [hydratedCardIds, setHydratedCardIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
   const [boardFilter, setBoardFilter] = useState<string>(() =>
     initialBoardId && boards.some((b) => b.id === initialBoardId) ? initialBoardId : "all"
@@ -94,8 +90,21 @@ export function ArchiveClient({
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [openCardId, setOpenCardId] = useState<string | null>(null);
-  const [hydratedCardIds, setHydratedCardIds] = useState<Record<string, boolean>>({});
+
+  const [cards, setCards] = useState<CardFull[]>(initialCards);
+  const [prevInitialCards, setPrevInitialCards] = useState(initialCards);
+  if (initialCards !== prevInitialCards) {
+    setPrevInitialCards(initialCards);
+    setCards((prev) => {
+      const preservedById = new Map<string, CardFull>();
+      for (const c of prev) {
+        if (c.id === openCardId || (pendingCardOps[c.id] ?? 0) > 0) {
+          preservedById.set(c.id, c);
+        }
+      }
+      return initialCards.map((c) => preservedById.get(c.id) ?? c);
+    });
+  }
 
   const boardMap = useMemo(() => new Map(boards.map((b) => [b.id, b])), [boards]);
   const columnMap = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
@@ -149,13 +158,59 @@ export function ArchiveClient({
     [cards, openCardId]
   );
 
+  const handlePatchCard = useCallback(
+    (cardId: string, updater: (current: CardFull) => CardFull) => {
+      setHydratedCardIds((prev) => ({ ...prev, [cardId]: true }));
+      setCards((prev) =>
+        prev.flatMap((c) => {
+          if (c.id !== cardId) return [c];
+          const next = updater(c);
+          return !next.is_archived ? [] : [next];
+        })
+      );
+    },
+    []
+  );
+
+  const handleCardPendingChange = useCallback((cardId: string, count: number) => {
+    setPendingCardOps((prev) => {
+      if (count <= 0) {
+        if (!(cardId in prev)) return prev;
+        const next = { ...prev };
+        delete next[cardId];
+        return next;
+      }
+      if (prev[cardId] === count) return prev;
+      return { ...prev, [cardId]: count };
+    });
+  }, []);
+
   function handleOpenCard(cardId: string) {
     setOpenCardId(cardId);
     if (!hydratedCardIds[cardId]) {
       void getCardDetailsAction(activeGroup.id, cardId)
         .then((fullCard) => {
           setHydratedCardIds((prev) => ({ ...prev, [cardId]: true }));
-          setCards((prev) => prev.map((c) => (c.id === cardId ? fullCard : c)));
+          const signedById = new Map(
+            fullCard.attachments.map((a) => [a.id, a.signed_url ?? null])
+          );
+          setCards((prev) =>
+            prev.map((c) => {
+              if (c.id !== cardId) return c;
+              const nextAttachments = c.attachments.map((att) => ({
+                ...att,
+                signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
+              }));
+              const coverAtt = c.cover_attachment_id
+                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
+                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              return {
+                ...c,
+                attachments: nextAttachments,
+                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+              };
+            })
+          );
         })
         .catch(() => {
           // Modal still renders core metadata if attachment signing fails
@@ -669,6 +724,7 @@ export function ArchiveClient({
 
       {activeCard && (
         <CardDetailModal
+          key={activeCard.id}
           groupId={activeGroup.id}
           boardId={activeCard.board_id}
           boards={boards}
@@ -679,6 +735,7 @@ export function ArchiveClient({
           agents={agents}
           labels={labels}
           categories={categories}
+          detailsLoaded={true}
           onClose={() => setOpenCardId(null)}
           onRefresh={() => router.refresh()}
           onCardUpdated={(updated) => {
@@ -689,6 +746,8 @@ export function ArchiveClient({
                 : prev.map((c) => (c.id === updated.id ? updated : c))
             );
           }}
+          onPatchCard={handlePatchCard}
+          onPendingChange={handleCardPendingChange}
           onCardRestored={(restored) => {
             setCards((prev) => prev.filter((c) => c.id !== restored.id));
           }}

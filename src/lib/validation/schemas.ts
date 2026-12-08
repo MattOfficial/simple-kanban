@@ -145,3 +145,73 @@ export const createTemplateSchema = z.object({
     .optional()
     .default([]),
 });
+
+const stringListSchema = z.array(z.string().max(300)).max(100).optional();
+
+export const cardSessionChangesSchema = z.object({
+  addedAssigneeIds: z.array(z.string().uuid()).max(50).optional(),
+  removedAssigneeIds: z.array(z.string().uuid()).max(50).optional(),
+  assignedAgentName: z.string().max(120).nullable().optional(),
+  movedBoard: z
+    .object({
+      toBoardName: z.string().max(120),
+      toColumnName: z.string().max(120).optional(),
+    })
+    .optional(),
+  columnChange: z
+    .object({
+      fromName: z.string().max(120),
+      toName: z.string().max(120),
+      toIsDone: z.boolean().optional(),
+    })
+    .optional(),
+  swimlaneChange: z
+    .object({
+      toName: z.string().max(120).nullable(),
+    })
+    .optional(),
+  completedChange: z.boolean().optional(),
+  archivedChange: z.boolean().optional(),
+  titleChange: z
+    .object({
+      from: z.string().max(250),
+      to: z.string().max(250),
+    })
+    .optional(),
+  descriptionChanged: z.boolean().optional(),
+  priorityChange: z
+    .object({
+      from: z.enum(["low", "medium", "high", "urgent"]),
+      to: z.enum(["low", "medium", "high", "urgent"]),
+    })
+    .optional(),
+  scheduleChange: z
+    .object({
+      scheduledAt: z.string().nullable(),
+      hasSpecificTime: z.boolean(),
+    })
+    .optional(),
+  addedLabelNames: stringListSchema,
+  removedLabelNames: stringListSchema,
+  addedCategoryNames: stringListSchema,
+  removedCategoryNames: stringListSchema,
+  updatedCopyFieldLabels: stringListSchema,
+  removedCopyFieldLabels: stringListSchema,
+  addedChecklistTitles: stringListSchema,
+  removedChecklistTitles: stringListSchema,
+  completedChecklistItems: stringListSchema,
+  uncheckedChecklistItems: stringListSchema,
+  addedChecklistItems: stringListSchema,
+  removedChecklistItems: stringListSchema,
+  addedLinkLabels: stringListSchema,
+  removedLinkLabels: stringListSchema,
+  addedAttachmentNames: stringListSchema,
+  removedAttachmentNames: stringListSchema,
+  coverChanged: z.boolean().optional(),
+  addedComments: z.array(z.string().max(5000)).max(50).optional(),
+});
+
+export const cardSessionFlushSchema = z.object({
+  groupId: z.string().uuid(),
+  changes: cardSessionChangesSchema,
+});
