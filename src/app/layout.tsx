@@ -7,6 +7,16 @@ export const metadata: Metadata = {
   title: "Simple Kanban — Creator Workflow & AI Board",
   description:
     "Mobile-friendly YouTube & Instagram Kanban board with 1-click copy fields, calendar scheduling, and MCP AI agent integration.",
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "16x16 32x32", type: "image/x-icon" },
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+    ],
+    shortcut: "/favicon.ico",
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",

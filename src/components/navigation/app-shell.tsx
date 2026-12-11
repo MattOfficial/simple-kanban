@@ -28,6 +28,7 @@ import {
 } from "@/app/actions/board-actions";
 import { SignOutButton } from "@/components/auth/sign-out-button";
 import { DayNightToggleButton, ThemeHeaderMenu } from "@/components/theme/theme-switcher";
+import { BrandLogo } from "@/components/ui/brand-logo";
 import { useToast } from "@/components/ui/toast";
 import { getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
 import { getInitials } from "@/lib/utils";
@@ -192,9 +193,7 @@ export function AppShell({
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:sticky md:top-0 md:h-screen md:w-64 md:shrink-0 md:flex-col border-r-2 border-[var(--border)] bg-[var(--surface)]">
         <div className="p-4 border-b-2 border-[var(--border)] flex items-center gap-3">
-          <div className="h-9 w-9 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)] flex items-center justify-center shrink-0">
-            <Kanban className="h-4.5 w-4.5 stroke-[2.4]" />
-          </div>
+          <BrandLogo className="h-9 w-9 shrink-0" />
           <div className="min-w-0">
             <div className="font-display text-sm font-extrabold tracking-tight truncate">
               Simple Kanban
@@ -444,9 +443,7 @@ export function AppShell({
         {/* Top Bar (Mobile + Desktop) */}
         <header className="sticky top-0 z-20 h-14 px-3 sm:px-5 border-b-2 border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0 md:hidden">
-            <div className="h-8 w-8 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)] flex items-center justify-center shrink-0">
-              <Kanban className="h-4 w-4 stroke-[2.4]" />
-            </div>
+            <BrandLogo className="h-8 w-8 shrink-0" />
             <div className="min-w-0">
               <div className="font-display text-xs font-extrabold truncate">
                 {activeGroup?.name ?? "Simple Kanban"}

@@ -2,7 +2,8 @@
 
 import React, { useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { Kanban, Lock, Mail, ArrowRight } from "lucide-react";
+import { ArrowRight, Lock, Mail } from "lucide-react";
+import { BrandLogo } from "@/components/ui/brand-logo";
 import { loginWithEmail } from "@/app/actions/auth-actions";
 import { DayNightToggleButton, ThemeHeaderMenu } from "@/components/theme/theme-switcher";
 
@@ -31,9 +32,7 @@ function LoginForm() {
 
       <div className="nb-panel w-full max-w-md overflow-hidden">
         <div className="px-6 py-5 border-b-2 border-[var(--border)] bg-[var(--surface-2)] flex items-center gap-3.5">
-          <div className="h-11 w-11 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)] flex items-center justify-center shrink-0">
-            <Kanban className="h-5 w-5 stroke-[2.4]" />
-          </div>
+          <BrandLogo className="h-11 w-11 shrink-0" />
           <div>
             <h1 className="font-display text-xl font-extrabold tracking-tight">Simple Kanban</h1>
             <p className="text-xs font-bold uppercase tracking-wider text-[var(--muted)]">
