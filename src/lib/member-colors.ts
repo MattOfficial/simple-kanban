@@ -19,6 +19,21 @@ export function isValidHexColor(color?: string | null): color is string {
 }
 
 /**
+ * Picks crisp black or white foreground ink for any 6-digit hex color
+ * using WCAG relative luminance so user-picked category/avatar colors stay readable.
+ */
+export function getContrastTextColor(hex: string): "#000000" | "#ffffff" {
+  if (!isValidHexColor(hex)) return "#ffffff";
+  const clean = hex.trim().slice(1);
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+  return luminance > 0.34 ? "#000000" : "#ffffff";
+}
+
+/**
  * Resolves a member's configured card tint color or falls back to a stable,
  * deterministic palette color derived from their user ID.
  */
@@ -45,13 +60,11 @@ export function getCardTintStyle(
 ): React.CSSProperties | undefined {
   if (assignees.length === 0) return undefined;
   const primaryColor = getUserCardColor(assignees[0]);
-  const bgMix = strength === "compact" ? "14%" : "9%";
-  const borderMix = strength === "compact" ? "40%" : "34%";
+  const bgMix = strength === "compact" ? "16%" : "11%";
 
   return {
     backgroundColor: `color-mix(in srgb, ${primaryColor} ${bgMix}, var(--surface))`,
-    borderColor: `color-mix(in srgb, ${primaryColor} ${borderMix}, var(--border))`,
-    borderLeftWidth: "3px",
+    borderLeftWidth: strength === "compact" ? "5px" : "6px",
     borderLeftColor: primaryColor,
   };
 }

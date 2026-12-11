@@ -26,7 +26,8 @@ import {
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { AppShell } from "@/components/navigation/app-shell";
 import { useToast } from "@/components/ui/toast";
-import { getCardTintStyle, getUserCardColor } from "@/lib/member-colors";
+import { getCardTintStyle, getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
+import { resolveCardCover } from "@/lib/hosted-image";
 import { formatBytes, formatScheduledBadge, getInitials } from "@/lib/utils";
 import type {
   AgentIdentity,
@@ -201,13 +202,17 @@ export function ArchiveClient({
                 ...att,
                 signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
               }));
-              const coverAtt = c.cover_attachment_id
-                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
-                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              const resolvedCover = resolveCardCover({
+                attachments: nextAttachments,
+                coverAttachmentId: c.cover_attachment_id,
+                coverImageUrl: c.cover_image_url,
+                coverImageWidth: c.cover_image_width,
+                coverImageHeight: c.cover_image_height,
+              });
               return {
                 ...c,
                 attachments: nextAttachments,
-                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+                cover_url: c.cover_url ?? resolvedCover.url,
               };
             })
           );
@@ -292,14 +297,18 @@ export function ArchiveClient({
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Archive className="h-5 w-5 text-[var(--primary)]" />
-              <h1 className="text-lg font-semibold">Archived Tickets</h1>
-              <span className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 text-xs font-semibold text-[var(--muted)]">
+            <div className="flex items-center gap-2.5">
+              <span className="h-8 w-8 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)] flex items-center justify-center shrink-0">
+                <Archive className="h-4 w-4" />
+              </span>
+              <h1 className="font-display text-xl font-extrabold tracking-tight">
+                Archived Tickets
+              </h1>
+              <span className="nb-badge bg-[var(--surface)] px-2.5 py-0.5 font-mono text-xs">
                 {cards.length}
               </span>
             </div>
-            <p className="text-xs text-[var(--muted)]">
+            <p className="text-xs font-medium text-[var(--muted)]">
               Finished tickets auto-archive 7 days after completion, alongside manually archived tickets.
             </p>
           </div>
@@ -307,7 +316,7 @@ export function ArchiveClient({
           {backBoardId && (
             <Link
               href={`/boards/${backBoardId}`}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)]"
+              className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Board
@@ -316,7 +325,7 @@ export function ArchiveClient({
         </div>
 
         {/* Search & Filters */}
-        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5">
+        <div className="nb-card p-3 space-y-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative flex-1 min-w-[200px]">
               <Search className="h-3.5 w-3.5 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -325,7 +334,7 @@ export function ArchiveClient({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search archived titles, notes, captions, hashtags..."
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-3 py-1.5 text-xs"
+                className="nb-input w-full pl-8 pr-3 py-1.5 text-xs"
               />
             </div>
 
@@ -334,7 +343,7 @@ export function ArchiveClient({
                 aria-label="Filter by board"
                 value={boardFilter}
                 onChange={(e) => setBoardFilter(e.target.value)}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium"
+                className="nb-input px-2.5 py-1.5 text-xs font-bold"
               >
                 <option value="all">All Boards</option>
                 {boards.map((b) => (
@@ -350,7 +359,7 @@ export function ArchiveClient({
                 aria-label="Filter by category"
                 value={categoryFilter}
                 onChange={(e) => setCategoryFilter(e.target.value)}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                className="nb-input px-2.5 py-1.5 text-xs font-bold"
               >
                 <option value="all">All Categories</option>
                 {categories.map((cat) => (
@@ -366,7 +375,7 @@ export function ArchiveClient({
                 aria-label="Filter by label"
                 value={labelFilter}
                 onChange={(e) => setLabelFilter(e.target.value)}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                className="nb-input px-2.5 py-1.5 text-xs font-bold"
               >
                 <option value="all">All Labels</option>
                 {labels.map((l) => (
@@ -382,10 +391,10 @@ export function ArchiveClient({
             <button
               type="button"
               onClick={() => setAssigneeFilter("all")}
-              className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                 assigneeFilter === "all"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                  : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
               }`}
             >
               All ({cards.length})
@@ -393,10 +402,10 @@ export function ArchiveClient({
             <button
               type="button"
               onClick={() => setAssigneeFilter("me")}
-              className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                 assigneeFilter === "me"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                  : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
               }`}
             >
               My Queue
@@ -406,10 +415,10 @@ export function ArchiveClient({
                 key={m.user_id}
                 type="button"
                 onClick={() => setAssigneeFilter(m.user_id)}
-                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                   assigneeFilter === m.user_id
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                 }`}
               >
                 {m.profile?.display_name || m.profile?.email}
@@ -420,10 +429,10 @@ export function ArchiveClient({
                 key={ag.id}
                 type="button"
                 onClick={() => setAssigneeFilter(`agent:${ag.id}`)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                   assigneeFilter === `agent:${ag.id}`
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                 }`}
               >
                 <Bot className="h-3 w-3" /> {ag.name}
@@ -432,10 +441,10 @@ export function ArchiveClient({
             <button
               type="button"
               onClick={() => setAssigneeFilter("unassigned")}
-              className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                 assigneeFilter === "unassigned"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                  : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
               }`}
             >
               Unassigned
@@ -445,21 +454,21 @@ export function ArchiveClient({
 
         {/* Archived Cards Grid */}
         {filteredCards.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)]/50 p-10 text-center space-y-2">
+          <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)]/70 p-10 text-center space-y-2">
             <Archive className="h-7 w-7 text-[var(--muted)] mx-auto" />
-            <div className="text-sm font-semibold">
+            <div className="font-display text-sm font-extrabold">
               {cards.length === 0
                 ? "No archived tickets yet"
                 : "No archived tickets match your filters"}
             </div>
-            <p className="text-xs text-[var(--muted)] max-w-md mx-auto">
+            <p className="text-xs font-medium text-[var(--muted)] max-w-md mx-auto">
               {cards.length === 0
                 ? "Finished tickets stay collapsed on your board for 7 days, then automatically move here to keep your boards clean."
                 : "Try clearing the search query or switching board/assignee filters."}
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredCards.map((card) => {
               const board = boardMap.get(card.board_id);
               const col = columnMap.get(card.column_id);
@@ -486,34 +495,32 @@ export function ArchiveClient({
                     if (e.key === "Enter") handleOpenCard(card.id);
                   }}
                   style={getCardTintStyle(card.assignees, "card")}
-                  className="group cursor-pointer rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-col justify-between gap-3 hover:border-[var(--primary)] transition shadow-sm"
+                  className="nb-card-interactive group cursor-pointer p-4 flex flex-col justify-between gap-3"
                 >
                   <div className="space-y-2.5">
                     {/* Top Board/Column + Tags */}
                     <div className="flex flex-wrap items-center gap-1.5">
                       {board && (
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--surface-2)] border border-[var(--border)] text-[var(--fg)]">
+                        <span className="px-2 py-0.5 rounded-[4px] text-[10px] font-extrabold bg-[var(--surface-2)] border-2 border-[var(--border)] text-[var(--fg)]">
                           {board.name}
                         </span>
                       )}
                       {col && (
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
+                        <span className="px-2 py-0.5 rounded-[4px] text-[10px] font-bold bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
                           {col.name}
                         </span>
                       )}
                       {lane && (
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
+                        <span className="px-2 py-0.5 rounded-[4px] text-[10px] font-bold bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
                           {lane.name}
                         </span>
                       )}
                       {card.categories.map((cat) => (
                         <span
                           key={cat.id}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] border-2 border-[var(--border)] text-[10px] font-extrabold text-[var(--fg)]"
                           style={{
-                            backgroundColor: `${cat.color}22`,
-                            color: cat.color,
-                            border: `1px solid ${cat.color}55`,
+                            backgroundColor: `color-mix(in srgb, ${cat.color} 24%, var(--surface))`,
                           }}
                         >
                           {cat.name}
@@ -522,11 +529,9 @@ export function ArchiveClient({
                       {card.labels.map((lb) => (
                         <span
                           key={lb.id}
-                          className="px-2 py-0.5 rounded-md text-[10px] font-semibold"
+                          className="px-2 py-0.5 rounded-[4px] border-2 border-[var(--border)] text-[10px] font-extrabold text-[var(--fg)]"
                           style={{
-                            backgroundColor: `${lb.color}22`,
-                            color: lb.color,
-                            border: `1px solid ${lb.color}55`,
+                            backgroundColor: `color-mix(in srgb, ${lb.color} 24%, var(--surface))`,
                           }}
                         >
                           {lb.name}
@@ -537,10 +542,10 @@ export function ArchiveClient({
                     {/* Title + Cover Thumb */}
                     <div className="flex items-start gap-2.5">
                       <div className="flex-1 min-w-0 space-y-1">
-                        <h2 className="text-sm font-semibold leading-snug group-hover:text-[var(--primary)] transition">
+                        <h2 className="font-display text-sm font-extrabold leading-snug group-hover:underline">
                           {card.title}
                         </h2>
-                        <div className="text-[11px] text-[var(--muted)] space-x-2">
+                        <div className="font-mono text-[11px] font-bold text-[var(--muted)] space-x-2">
                           <span>
                             Archived {new Date(archivedDate).toLocaleDateString()}
                           </span>
@@ -551,8 +556,8 @@ export function ArchiveClient({
                           )}
                         </div>
                       </div>
-                      {card.cover_url && (
-                        <div className="h-12 w-16 rounded-lg overflow-hidden border border-[var(--border)] bg-[var(--surface-2)] shrink-0">
+                      {card.cover_url && card.show_cover_preview !== false && (
+                        <div className="h-12 w-16 rounded-[4px] overflow-hidden border-2 border-[var(--border)] bg-[var(--surface-2)] shrink-0">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
                             src={card.cover_url}
@@ -568,6 +573,7 @@ export function ArchiveClient({
                       <div className="flex flex-wrap gap-1.5">
                         {card.copy_fields.slice(0, 3).map((cf) => {
                           const k = `${card.id}:${cf.field_key}`;
+                          const copied = copiedKey === k;
                           return (
                             <button
                               key={cf.id}
@@ -575,12 +581,16 @@ export function ArchiveClient({
                               onClick={(e) =>
                                 void handleQuickCopy(e, k, cf.label, cf.content)
                               }
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium hover:border-[var(--primary)] transition"
+                              className={`nb-btn-sm inline-flex items-center gap-1 px-2 py-1 text-[11px] ${
+                                copied
+                                  ? "bg-[var(--success)] text-black"
+                                  : "bg-[var(--surface-2)] text-[var(--fg)]"
+                              }`}
                             >
-                              {copiedKey === k ? (
-                                <Check className="h-3 w-3 text-[var(--success)]" />
+                              {copied ? (
+                                <Check className="h-3 w-3" />
                               ) : (
-                                <Copy className="h-3 w-3 text-[var(--muted)]" />
+                                <Copy className="h-3 w-3" />
                               )}
                               <span className="truncate max-w-[95px]">{cf.label}</span>
                             </button>
@@ -590,7 +600,7 @@ export function ArchiveClient({
                     )}
 
                     {/* Meta row */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] font-bold text-[var(--muted)]">
                       <div className="flex flex-wrap items-center gap-2">
                         {card.scheduled_at && (
                           <span className="inline-flex items-center gap-1">
@@ -620,7 +630,7 @@ export function ArchiveClient({
 
                       <div className="flex items-center gap-1">
                         {(card.assigned_agent || card.created_by_agent) && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px]">
+                          <span className="inline-flex items-center gap-1 rounded-[4px] border-2 border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-sans font-bold text-[var(--fg)]">
                             <Bot className="h-2.5 w-2.5 text-[var(--primary)]" />
                             <span className="max-w-[70px] truncate">
                               {card.assigned_agent?.name ?? card.created_by_agent?.name}
@@ -628,17 +638,23 @@ export function ArchiveClient({
                           </span>
                         )}
                         {card.assignees.length > 0 && (
-                          <div className="flex -space-x-1.5">
-                            {card.assignees.map((u) => (
-                              <span
-                                key={u.id}
-                                title={u.display_name}
-                                style={{ backgroundColor: getUserCardColor(u) }}
-                                className="h-5 w-5 rounded-full text-white text-[10px] font-semibold flex items-center justify-center ring-2 ring-[var(--surface)]"
-                              >
-                                {getInitials(u.display_name)}
-                              </span>
-                            ))}
+                          <div className="flex -space-x-1">
+                            {card.assignees.map((u) => {
+                              const bgHex = getUserCardColor(u);
+                              return (
+                                <span
+                                  key={u.id}
+                                  title={u.display_name}
+                                  style={{
+                                    backgroundColor: bgHex,
+                                    color: getContrastTextColor(bgHex),
+                                  }}
+                                  className="h-5.5 w-5.5 rounded-[4px] border-2 border-[var(--border)] text-[10px] font-extrabold font-sans flex items-center justify-center"
+                                >
+                                  {getInitials(u.display_name)}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -648,7 +664,7 @@ export function ArchiveClient({
                   {/* Restore / Permanent Delete Footer */}
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="pt-2.5 border-t border-[var(--border)]/70 flex flex-wrap items-center gap-2 text-xs"
+                    className="pt-2.5 border-t-2 border-[var(--border-subtle)] flex flex-wrap items-center gap-2 text-xs"
                   >
                     {boardCols.length > 0 && (
                       <select
@@ -660,7 +676,7 @@ export function ArchiveClient({
                             [card.id]: e.target.value,
                           }))
                         }
-                        className="flex-1 min-w-[110px] rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-[11px]"
+                        className="nb-input flex-1 min-w-[110px] px-2 py-1.5 text-[11px] font-bold"
                       >
                         {boardCols.map((c) => (
                           <option key={c.id} value={c.id}>
@@ -674,7 +690,7 @@ export function ArchiveClient({
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleRestore(card)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] px-2.5 py-1.5 text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+                      className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--primary)] text-[var(--primary-fg)] px-2.5 py-1.5 text-[11px] disabled:opacity-50"
                     >
                       {isBusy ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -690,14 +706,14 @@ export function ArchiveClient({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleDeletePermanently(card)}
-                          className="rounded-lg bg-[var(--danger)] text-white px-2 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                          className="nb-btn-sm bg-[var(--danger)] text-black px-2 py-1.5 text-[11px] disabled:opacity-50"
                         >
                           Confirm
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="rounded-lg border border-[var(--border)] px-2 py-1.5 text-[11px]"
+                          className="nb-btn-sm bg-[var(--surface-2)] px-2 py-1.5 text-[11px]"
                         >
                           Cancel
                         </button>
@@ -709,7 +725,7 @@ export function ArchiveClient({
                         onClick={() => setConfirmDeleteId(card.id)}
                         title="Delete permanently"
                         aria-label="Delete permanently"
-                        className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--danger)] hover:border-[var(--danger)]/50 disabled:opacity-50"
+                        className="nb-btn-sm p-1.5 bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

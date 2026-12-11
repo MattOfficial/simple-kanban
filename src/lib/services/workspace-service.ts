@@ -3,6 +3,7 @@ import type { VerifiedAuthUser } from "@/lib/auth/fast-auth";
 import { buildFallbackProfile } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeTelegramUsername, slugify } from "@/lib/utils";
+import { resolveCardCover } from "@/lib/hosted-image";
 import { isCardDueForAutoArchive } from "@/lib/finished-tickets";
 import {
   autoArchiveExpiredCardRows,
@@ -197,12 +198,27 @@ export async function hydrateCardsForBoard(
     );
 
     const coverAttachmentId = (c.cover_attachment_id as string | null) ?? null;
-    const coverAtt = coverAttachmentId
-      ? attachments.find((a) => a.id === coverAttachmentId)
-      : attachments.find((a) => a.mime_type.startsWith("image/"));
+    const coverImageUrl = (c.cover_image_url as string | null | undefined) ?? null;
+    const coverImageWidth = (c.cover_image_width as number | null | undefined) ?? null;
+    const coverImageHeight = (c.cover_image_height as number | null | undefined) ?? null;
+    const showCoverPreview =
+      c.show_cover_preview === undefined || c.show_cover_preview === null
+        ? true
+        : Boolean(c.show_cover_preview);
+    const resolvedCover = resolveCardCover({
+      attachments,
+      coverAttachmentId,
+      coverImageUrl,
+      coverImageWidth,
+      coverImageHeight,
+    });
 
     return {
       ...(c as unknown as CardFull),
+      cover_image_url: coverImageUrl,
+      cover_image_width: coverImageWidth,
+      cover_image_height: coverImageHeight,
+      show_cover_preview: showCoverPreview,
       assignees: cardAssignees,
       assigned_agent: c.assigned_agent_id
         ? agentMap.get(String(c.assigned_agent_id)) ?? null
@@ -217,7 +233,7 @@ export async function hydrateCardsForBoard(
       links,
       attachments,
       comments,
-      cover_url: coverAtt?.signed_url ?? null,
+      cover_url: resolvedCover.url,
     };
   });
 }
@@ -409,13 +425,28 @@ async function hydrateEmbeddedCardRows(
         return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
       });
 
-    const coverAtt = findCoverAttachment(
+    const coverAttachmentId = (cardBase.cover_attachment_id as string | null) ?? null;
+    const coverImageUrl = (cardBase.cover_image_url as string | null | undefined) ?? null;
+    const coverImageWidth = (cardBase.cover_image_width as number | null | undefined) ?? null;
+    const coverImageHeight = (cardBase.cover_image_height as number | null | undefined) ?? null;
+    const showCoverPreview =
+      cardBase.show_cover_preview === undefined || cardBase.show_cover_preview === null
+        ? true
+        : Boolean(cardBase.show_cover_preview);
+    const resolvedCover = resolveCardCover({
       attachments,
-      (cardBase.cover_attachment_id as string | null) ?? null
-    );
+      coverAttachmentId,
+      coverImageUrl,
+      coverImageWidth,
+      coverImageHeight,
+    });
 
     return {
       ...(cardBase as unknown as CardFull),
+      cover_image_url: coverImageUrl,
+      cover_image_width: coverImageWidth,
+      cover_image_height: coverImageHeight,
+      show_cover_preview: showCoverPreview,
       assignees,
       assigned_agent: cardBase.assigned_agent_id
         ? agentMap.get(String(cardBase.assigned_agent_id)) ?? null
@@ -430,7 +461,7 @@ async function hydrateEmbeddedCardRows(
       links,
       attachments,
       comments,
-      cover_url: coverAtt?.signed_url ?? null,
+      cover_url: options?.signCoverUrlsOnly === false ? null : resolvedCover.url,
     };
   });
 }

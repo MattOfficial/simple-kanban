@@ -1,7 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { THEME_PRESETS } from "@/lib/themes";
+import {
+  DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
+  THEME_PRESETS,
+  getEffectiveThemeMode,
+  getPreferredThemeForMode,
+} from "@/lib/themes";
+import {
+  detectImageOrientation,
+  parseHostedImageInput,
+  resolveCardCover,
+} from "@/lib/hosted-image";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -48,7 +59,12 @@ import {
   isCardDueForAutoArchive,
   isCardFinished,
 } from "@/lib/finished-tickets";
-import { getCardTintStyle, getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
+import {
+  getCardTintStyle,
+  getContrastTextColor,
+  getUserCardColor,
+  USER_COLOR_PALETTE,
+} from "@/lib/member-colors";
 import {
   assertUniqueBoardName,
   createCardTemplate,
@@ -975,11 +991,28 @@ describe("Self-Documenting Remote MCP Server", () => {
     ).toBe("#ec4899");
   });
 
-  it("defines CSS theme rules for every preset in THEME_PRESETS", () => {
+  it("defines CSS theme rules and neobrutalism tokens for every day/night preset in THEME_PRESETS", () => {
     const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    const darkPresets = THEME_PRESETS.filter((p) => p.mode === "dark");
+    const lightPresets = THEME_PRESETS.filter((p) => p.mode === "light");
+    expect(darkPresets.length).toBeGreaterThanOrEqual(5);
+    expect(lightPresets.length).toBeGreaterThanOrEqual(4);
+
     for (const preset of THEME_PRESETS) {
       expect(css).toContain(`[data-theme="${preset.id}"]`);
     }
+    expect(css).toContain("--shadow:");
+    expect(css).toContain("--radius-base:");
+    expect(css).toContain(".nb-card");
+    expect(css).toContain(".nb-btn");
+
+    expect(getEffectiveThemeMode(DEFAULT_LIGHT_THEME_ID)).toBe("light");
+    expect(getEffectiveThemeMode(DEFAULT_DARK_THEME_ID)).toBe("dark");
+    expect(getPreferredThemeForMode("light")).toBe(DEFAULT_LIGHT_THEME_ID);
+    expect(getPreferredThemeForMode("dark")).toBe(DEFAULT_DARK_THEME_ID);
+    expect(getContrastTextColor("#ffdc58")).toBe("#000000");
+    expect(getContrastTextColor("#1e2230")).toBe("#ffffff");
+    expect(getContrastTextColor("#4f46e5")).toBe("#ffffff");
   });
 
   it("computes finished state and 7-day auto-archive countdown boundaries", () => {
@@ -1509,5 +1542,130 @@ describe("Self-Documenting Remote MCP Server", () => {
       process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it("parses markdown/raw hosted image links, detects portrait vs landscape, and supports per-card preview visibility", async () => {
+    const anilistSample =
+      "[bx198409-EiWJXfYnvfu4.png (230×337)](https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx198409-EiWJXfYnvfu4.png)";
+    const parsedPortrait = parseHostedImageInput(anilistSample);
+    expect(parsedPortrait).toEqual({
+      url: "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx198409-EiWJXfYnvfu4.png",
+      label: "bx198409-EiWJXfYnvfu4.png (230×337)",
+      width: 230,
+      height: 337,
+      orientation: "portrait",
+    });
+
+    const parsedLandscape = parseHostedImageInput(
+      "![hero (1280x720)](https://cdn.example.com/hero.jpg)"
+    );
+    expect(parsedLandscape?.width).toBe(1280);
+    expect(parsedLandscape?.height).toBe(720);
+    expect(parsedLandscape?.orientation).toBe("landscape");
+
+    const parsedRaw = parseHostedImageInput("https://cdn.example.com/poster.webp");
+    expect(parsedRaw?.url).toBe("https://cdn.example.com/poster.webp");
+    expect(parsedRaw?.orientation).toBeNull();
+
+    expect(parseHostedImageInput("javascript:alert(1)")).toBeNull();
+    expect(parseHostedImageInput("not a url")).toBeNull();
+    expect(detectImageOrientation(400, 400)).toBe("square");
+
+    const resolvedHosted = resolveCardCover({
+      attachments: [
+        {
+          id: "att-1",
+          card_id: "card-1",
+          storage_path: "g/c/img.png",
+          file_name: "img.png",
+          mime_type: "image/png",
+          size_bytes: 100,
+          uploaded_by: null,
+          created_at: new Date().toISOString(),
+          signed_url: "https://signed.example.com/img.png",
+        },
+      ],
+      coverAttachmentId: null,
+      coverImageUrl: parsedPortrait?.url ?? null,
+      coverImageWidth: parsedPortrait?.width ?? null,
+      coverImageHeight: parsedPortrait?.height ?? null,
+    });
+    expect(resolvedHosted.source).toBe("hosted");
+    expect(resolvedHosted.orientation).toBe("portrait");
+    expect(resolvedHosted.url).toBe(parsedPortrait?.url);
+
+    // Migration + Calendar view isolation assertions
+    const migrationSql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/0007_hosted_image_cover_preview.sql"),
+      "utf8"
+    );
+    expect(migrationSql).toContain("cover_image_url");
+    expect(migrationSql).toContain("show_cover_preview");
+
+    const calendarViewSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/calendar/calendar-view.tsx"),
+      "utf8"
+    );
+    expect(calendarViewSrc).not.toContain("cover_url");
+    expect(calendarViewSrc).not.toContain("cover_image_url");
+
+    // Persistence in createCard / updateCard
+    const { client, groupId, boardId } = createMockSupabase();
+    const actor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Owner",
+    };
+    const col = await createColumn(client, groupId, actor, { boardId, name: "Ideas" });
+
+    const created = await createCard(client, groupId, actor, {
+      boardId,
+      columnId: col.id,
+      title: "Anime Poster Card",
+      coverImageUrl: anilistSample,
+      showCoverPreview: true,
+    });
+
+    expect(created.cover_image_url).toBe(
+      "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx198409-EiWJXfYnvfu4.png"
+    );
+    expect(created.cover_image_width).toBe(230);
+    expect(created.cover_image_height).toBe(337);
+    expect(created.show_cover_preview).toBe(true);
+    expect(created.cover_url).toBe(
+      "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx198409-EiWJXfYnvfu4.png"
+    );
+
+    const toggledOff = await updateCard(client, groupId, actor, created.id, {
+      showCoverPreview: false,
+    });
+    expect(toggledOff.show_cover_preview).toBe(false);
+    expect(toggledOff.cover_image_url).toBe(created.cover_image_url);
+
+    const swappedLandscape = await updateCard(client, groupId, actor, created.id, {
+      coverImageUrl: "[thumb (1920×1080)](https://cdn.example.com/thumb.png)",
+      showCoverPreview: true,
+    });
+    expect(swappedLandscape.cover_image_url).toBe("https://cdn.example.com/thumb.png");
+    expect(swappedLandscape.cover_image_width).toBe(1920);
+    expect(swappedLandscape.cover_image_height).toBe(1080);
+    expect(swappedLandscape.show_cover_preview).toBe(true);
+
+    const cleared = await updateCard(client, groupId, actor, created.id, {
+      coverImageUrl: null,
+    });
+    expect(cleared.cover_image_url).toBeNull();
+    expect(cleared.cover_image_width).toBeNull();
+    expect(cleared.cover_image_height).toBeNull();
+    expect(cleared.cover_url).toBeNull();
+
+    await expect(
+      createCard(client, groupId, actor, {
+        boardId,
+        columnId: col.id,
+        title: "Bad Image",
+        coverImageUrl: "javascript:alert(1)",
+      })
+    ).rejects.toThrow(/Invalid hosted image URL/i);
   });
 });

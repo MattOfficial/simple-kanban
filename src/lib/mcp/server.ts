@@ -488,6 +488,15 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         categories: z.array(z.string()).optional().describe("Category names or IDs"),
         template: z.string().optional().describe("Optional template name or ID"),
         is_completed: z.boolean().optional().describe("Mark ticket finished right away (auto-archives after 7 days)"),
+        cover_image_url: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Optional hosted image URL or Markdown link e.g. [cover.png (230×337)](https://...)"),
+        show_cover_preview: z
+          .boolean()
+          .optional()
+          .describe("Whether to display the image preview on the board card (default true)"),
         copy_fields: z
           .array(
             z.object({
@@ -594,6 +603,8 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           categoryIds,
           templateId,
           isCompleted: args.is_completed,
+          coverImageUrl: args.cover_image_url,
+          showCoverPreview: args.show_cover_preview,
           copyFields: args.copy_fields,
           checklists: args.checklists,
           links: args.links,
@@ -618,6 +629,15 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
         scheduled_at: z.string().nullable().optional(),
         has_specific_time: z.boolean().optional(),
+        cover_image_url: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Hosted image URL or Markdown link e.g. [cover.png (230×337)](https://...), or null to clear"),
+        show_cover_preview: z
+          .boolean()
+          .optional()
+          .describe("Whether to display the image preview on the board card"),
         is_completed: z.boolean().optional().describe("Mark finished (true) or reopen (false)"),
         is_archived: z.boolean().optional(),
         assignees: z.array(z.string()).optional(),
@@ -671,6 +691,8 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           priority: args.priority,
           scheduledAt: args.scheduled_at,
           hasSpecificTime: args.has_specific_time,
+          coverImageUrl: args.cover_image_url,
+          showCoverPreview: args.show_cover_preview,
           isCompleted: args.is_completed,
           isArchived: args.is_archived,
           assigneeIds,

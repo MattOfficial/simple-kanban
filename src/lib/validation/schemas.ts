@@ -61,6 +61,10 @@ export const createCardSchema = z.object({
   categoryIds: z.array(z.string().uuid()).optional().default([]),
   templateId: z.string().uuid().nullable().optional(),
   isCompleted: z.boolean().optional(),
+  coverImageUrl: z.string().trim().max(2500).nullable().optional(),
+  coverImageWidth: z.number().int().positive().max(100000).nullable().optional(),
+  coverImageHeight: z.number().int().positive().max(100000).nullable().optional(),
+  showCoverPreview: z.boolean().optional(),
   copyFields: z.array(copyFieldInputSchema).optional().default([]),
   checklists: z
     .array(
@@ -92,6 +96,10 @@ export const updateCardSchema = z.object({
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
   hasSpecificTime: z.boolean().optional(),
   coverAttachmentId: z.string().uuid().nullable().optional(),
+  coverImageUrl: z.string().trim().max(2500).nullable().optional(),
+  coverImageWidth: z.number().int().positive().max(100000).nullable().optional(),
+  coverImageHeight: z.number().int().positive().max(100000).nullable().optional(),
+  showCoverPreview: z.boolean().optional(),
   isCompleted: z.boolean().optional(),
   isArchived: z.boolean().optional(),
   assigneeIds: z.array(z.string().uuid()).optional(),

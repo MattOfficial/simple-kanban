@@ -179,24 +179,28 @@ export function CalendarView({
   return (
     <div className="space-y-4">
       {/* Calendar Header */}
-      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="nb-card p-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() =>
               setCursor((c) => new Date(c.getFullYear(), c.getMonth() - 1, 1))
             }
-            className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]"
+            aria-label="Previous month"
+            className="nb-btn-sm p-1.5 bg-[var(--surface-2)]"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <h2 className="text-sm font-semibold min-w-[140px] text-center">{monthLabel}</h2>
+          <h2 className="font-display text-sm sm:text-base font-extrabold min-w-[150px] text-center">
+            {monthLabel}
+          </h2>
           <button
             type="button"
             onClick={() =>
               setCursor((c) => new Date(c.getFullYear(), c.getMonth() + 1, 1))
             }
-            className="p-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]"
+            aria-label="Next month"
+            className="nb-btn-sm p-1.5 bg-[var(--surface-2)]"
           >
             <ChevronRight className="h-4 w-4" />
           </button>
@@ -207,7 +211,7 @@ export function CalendarView({
               setCursor(now);
               setSelectedDayKey(dateKey(now));
             }}
-            className="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-xs font-medium"
+            className="nb-btn-sm px-3 py-1.5 bg-[var(--surface-2)] text-xs"
           >
             Today
           </button>
@@ -217,7 +221,7 @@ export function CalendarView({
           <button
             type="button"
             onClick={() => void handleCopyIcs()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+            className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface-2)] px-3 py-1.5 text-xs"
           >
             <Copy className="h-3.5 w-3.5" /> Copy .ics Feed
           </button>
@@ -226,8 +230,8 @@ export function CalendarView({
 
       {/* Desktop Month Grid + Unscheduled Backlog Sidebar */}
       <div className="hidden md:grid grid-cols-[1fr_280px] gap-4 items-start">
-        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-          <div className="grid grid-cols-7 border-b border-[var(--border)] bg-[var(--surface-2)] text-center text-xs font-semibold text-[var(--muted)] py-2">
+        <div className="nb-card overflow-hidden">
+          <div className="grid grid-cols-7 border-b-2 border-[var(--border)] bg-[var(--surface-2)] text-center text-[11px] font-extrabold uppercase tracking-wider text-[var(--fg)] py-2.5">
             {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
               <div key={d}>{d}</div>
             ))}
@@ -266,18 +270,20 @@ export function CalendarView({
                     const found = cards.find((c) => c.id === droppedId);
                     if (found) void scheduleCardOnDate(found, k);
                   }}
-                  className={`min-h-[120px] border-b border-r border-[var(--border)] p-1.5 space-y-1 transition ${
+                  className={`min-h-[122px] border-b border-r border-[var(--border-subtle)] p-1.5 space-y-1.5 transition ${
                     isDropTarget
                       ? "bg-[var(--primary-soft)] ring-2 ring-inset ring-[var(--primary)]"
                       : inMonth
                       ? "bg-[var(--surface)]"
-                      : "bg-[var(--surface-2)]/40 opacity-60"
+                      : "bg-[var(--surface-2)]/65 opacity-60"
                   }`}
                 >
-                  <div className="flex items-center justify-between px-1">
+                  <div className="flex items-center justify-between px-0.5">
                     <span
-                      className={`text-xs font-semibold px-1.5 py-0.5 rounded-md ${
-                        isToday ? "bg-[var(--primary)] text-[var(--primary-fg)]" : ""
+                      className={`font-mono text-xs font-extrabold px-1.5 py-0.5 rounded-[4px] ${
+                        isToday
+                          ? "bg-[var(--primary)] text-[var(--primary-fg)] border-2 border-[var(--border)] shadow-[1px_1px_0_0_var(--shadow-color)]"
+                          : ""
                       }`}
                     >
                       {day.getDate()}
@@ -297,20 +303,20 @@ export function CalendarView({
                           onDragEnd={handleCardDragEnd}
                           onClick={() => onOpenCard(c.id)}
                           style={tint}
-                          className={`cursor-grab active:cursor-grabbing select-none rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] hover:border-[var(--primary)] space-y-0.5 transition ${
+                          className={`cursor-grab active:cursor-grabbing select-none rounded-[4px] border-2 border-[var(--border)] bg-[var(--surface-2)] p-1.5 text-[11px] shadow-[1px_1px_0_0_var(--shadow-color)] hover:-translate-x-[1px] hover:-translate-y-[1px] space-y-0.5 transition ${
                             dragCardId === c.id ? "opacity-45" : finished ? "opacity-75" : ""
                           }`}
                         >
-                          <div className="font-semibold truncate flex items-center gap-1">
+                          <div className="font-bold truncate flex items-center gap-1">
                             {finished && (
                               <CheckCircle2 className="h-3 w-3 text-[var(--success)] shrink-0" />
                             )}
                             <span className="truncate">{c.title}</span>
                           </div>
-                          <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
+                          <div className="flex items-center justify-between text-[10px] font-semibold text-[var(--muted)]">
                             <span className="truncate">{col?.name}</span>
                             {c.has_specific_time && c.scheduled_at && (
-                              <span>
+                              <span className="font-mono">
                                 {new Date(c.scheduled_at).toLocaleTimeString("en-US", {
                                   hour: "numeric",
                                   minute: "2-digit",
@@ -352,23 +358,21 @@ export function CalendarView({
             const found = cards.find((c) => c.id === droppedId);
             if (found && found.scheduled_at) void unscheduleCard(found);
           }}
-          className={`rounded-2xl border p-3 space-y-3 transition ${
-            dragOverUnscheduled
-              ? "border-[var(--primary)] bg-[var(--primary-soft)] ring-2 ring-[var(--primary)]/40"
-              : "border-[var(--border)] bg-[var(--surface)]"
+          className={`nb-card p-3 space-y-3 transition ${
+            dragOverUnscheduled ? "bg-[var(--primary-soft)] ring-2 ring-[var(--primary)]" : ""
           }`}
         >
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+          <div className="pb-2 border-b-2 border-[var(--border)]">
+            <h3 className="font-display text-xs font-extrabold uppercase tracking-wider">
               Unscheduled ({unscheduledCards.length})
             </h3>
-            <p className="text-[11px] text-[var(--muted)] mt-0.5">
+            <p className="text-[11px] font-medium text-[var(--muted)] mt-0.5">
               Drag any ticket onto a day cell, or click Schedule.
             </p>
           </div>
-          <div className="space-y-2 max-h-[600px] overflow-y-auto pr-0.5">
+          <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-0.5">
             {unscheduledCards.length === 0 ? (
-              <div className="text-xs text-[var(--muted)] py-4 text-center">
+              <div className="text-xs font-bold text-[var(--muted)] py-4 text-center">
                 All tickets are scheduled!
               </div>
             ) : (
@@ -383,25 +387,27 @@ export function CalendarView({
                     onDragEnd={handleCardDragEnd}
                     onClick={() => onOpenCard(c.id)}
                     style={tint}
-                    className={`cursor-grab active:cursor-grabbing select-none rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 space-y-1.5 hover:border-[var(--primary)] transition ${
+                    className={`nb-card-sm cursor-grab active:cursor-grabbing select-none p-2.5 space-y-1.5 hover:-translate-x-[1px] hover:-translate-y-[1px] transition ${
                       dragCardId === c.id ? "opacity-45" : ""
                     }`}
                   >
                     <div className="flex items-start gap-1.5">
                       <GripVertical className="h-3.5 w-3.5 text-[var(--muted)] shrink-0 mt-0.5" />
-                      <span className="text-left text-xs font-semibold hover:text-[var(--primary)] block flex-1">
+                      <span className="text-left text-xs font-bold block flex-1">
                         {c.title}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-[11px] text-[var(--muted)] pl-5">
-                      <span>{col?.name ?? "Unassigned"}</span>
+                    <div className="flex items-center justify-between text-[11px] pl-5">
+                      <span className="font-medium text-[var(--muted)]">
+                        {col?.name ?? "Unassigned"}
+                      </span>
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setSchedulePickerCard(c);
                         }}
-                        className="text-[var(--primary)] font-medium hover:underline"
+                        className="nb-btn-sm bg-[var(--primary)] text-[var(--primary-fg)] px-2 py-0.5 text-[10px]"
                       >
                         Schedule
                       </button>
@@ -416,7 +422,7 @@ export function CalendarView({
 
       {/* Mobile 7-Day Strip + Vertical Day Agenda */}
       <div className="md:hidden space-y-3">
-        <div className="grid grid-cols-7 gap-1 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2">
+        <div className="nb-card grid grid-cols-7 gap-1 p-2">
           {weekDays.map((day) => {
             const k = dateKey(day);
             const active = k === selectedDayKey;
@@ -426,17 +432,17 @@ export function CalendarView({
                 key={k}
                 type="button"
                 onClick={() => setSelectedDayKey(k)}
-                className={`rounded-xl py-2 text-center text-xs transition ${
+                className={`rounded-[var(--radius-base)] py-2 text-center text-xs border-2 transition ${
                   active
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-                    : "hover:bg-[var(--surface-2)]"
+                    ? "border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] font-extrabold shadow-[var(--shadow-sm)]"
+                    : "border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] font-bold"
                 }`}
               >
                 <div className="text-[10px] opacity-80">
                   {day.toLocaleDateString("en-US", { weekday: "narrow" })}
                 </div>
-                <div className="text-sm">{day.getDate()}</div>
-                <div className="text-[10px] h-3">
+                <div className="font-mono text-sm">{day.getDate()}</div>
+                <div className="text-[10px] h-3 leading-none">
                   {count > 0 ? "•".repeat(Math.min(count, 3)) : ""}
                 </div>
               </button>
@@ -444,15 +450,15 @@ export function CalendarView({
           })}
         </div>
 
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
-            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+            <span className="font-mono text-xs font-extrabold uppercase text-[var(--muted)]">
               Agenda · {selectedDayKey}
             </span>
           </div>
 
           {(cardsByDay.get(selectedDayKey) ?? []).length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-[var(--border)] p-6 text-center text-xs text-[var(--muted)]">
+            <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)]/70 p-6 text-center text-xs font-bold text-[var(--muted)]">
               No posts scheduled for this day.
             </div>
           ) : (
@@ -465,24 +471,22 @@ export function CalendarView({
                   key={c.id}
                   onClick={() => onOpenCard(c.id)}
                   style={tint}
-                  className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5 ${
-                    finished ? "opacity-75" : ""
-                  }`}
+                  className={`nb-card-sm p-3 space-y-1.5 ${finished ? "opacity-75" : ""}`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
-                    <span className="font-semibold text-[var(--primary)]">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono font-extrabold text-[var(--primary)]">
                       {formatScheduledBadge(c.scheduled_at, c.has_specific_time)}
                     </span>
-                    <span>{col?.name}</span>
+                    <span className="font-bold text-[var(--muted)]">{col?.name}</span>
                   </div>
-                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                  <div className="font-display text-sm font-extrabold flex items-center gap-1.5">
                     {finished && (
                       <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
                     )}
                     <span className="truncate">{c.title}</span>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                    <span>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[var(--muted)]">
                       {c.assignees.map((a) => a.display_name).join(", ") || "Unassigned"}
                     </span>
                     <button
@@ -491,7 +495,7 @@ export function CalendarView({
                         e.stopPropagation();
                         setSchedulePickerCard(c);
                       }}
-                      className="inline-flex items-center gap-1 text-[var(--primary)] font-medium"
+                      className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface-2)] px-2 py-0.5 text-[11px]"
                     >
                       <CalendarIcon className="h-3 w-3" /> Reschedule
                     </button>
@@ -504,26 +508,26 @@ export function CalendarView({
 
         {unscheduledCards.length > 0 && (
           <div className="space-y-2 pt-2">
-            <div className="text-xs font-semibold uppercase text-[var(--muted)] px-1">
+            <div className="text-xs font-extrabold uppercase tracking-wider text-[var(--muted)] px-1">
               Unscheduled Backlog ({unscheduledCards.length})
             </div>
             {unscheduledCards.slice(0, 8).map((c) => (
               <div
                 key={c.id}
                 style={getCardTintStyle(c.assignees, "compact")}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex items-center justify-between gap-2"
+                className="nb-card-sm p-3 flex items-center justify-between gap-2"
               >
                 <button
                   type="button"
                   onClick={() => onOpenCard(c.id)}
-                  className="text-left text-xs font-semibold truncate flex-1"
+                  className="text-left text-xs font-bold truncate flex-1"
                 >
                   {c.title}
                 </button>
                 <button
                   type="button"
                   onClick={() => setSchedulePickerCard(c)}
-                  className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] px-2.5 py-1 text-xs font-semibold"
+                  className="nb-btn-sm shrink-0 inline-flex items-center gap-1 bg-[var(--primary)] text-[var(--primary-fg)] px-2.5 py-1 text-xs"
                 >
                   <Plus className="h-3 w-3" /> Pick Date
                 </button>
@@ -536,14 +540,14 @@ export function CalendarView({
       {/* Quick Date Picker Modal */}
       {schedulePickerCard && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
           onClick={() => setSchedulePickerCard(null)}
         >
           <div
-            className="w-full max-w-xs rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3"
+            className="nb-panel w-full max-w-xs p-4 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-sm font-semibold truncate">
+            <div className="font-display text-sm font-extrabold truncate">
               Schedule: {schedulePickerCard.title}
             </div>
             <input
@@ -555,13 +559,13 @@ export function CalendarView({
                 setSchedulePickerCard(null);
                 await scheduleCardOnDate(targetCard, e.target.value);
               }}
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+              className="nb-input w-full px-3 py-2 text-sm"
             />
             <div className="flex justify-end">
               <button
                 type="button"
                 onClick={() => setSchedulePickerCard(null)}
-                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs"
+                className="nb-btn-sm px-3 py-1.5 bg-[var(--surface-2)] text-xs"
               >
                 Close
               </button>

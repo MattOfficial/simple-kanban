@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { hasCardSessionChanges, type CardSessionChanges } from "@/lib/card-session-batch";
 import { dispatchNotifications, type NotifyPayload } from "@/lib/notifications/dispatch";
+import { parseHostedImageInput } from "@/lib/hosted-image";
 import { detectLinkProvider, formatScheduledBadge } from "@/lib/utils";
 import {
   assertBoardInGroup,
@@ -201,6 +202,10 @@ export interface CreateCardInput {
   categoryIds?: string[];
   templateId?: string | null;
   isCompleted?: boolean;
+  coverImageUrl?: string | null;
+  coverImageWidth?: number | null;
+  coverImageHeight?: number | null;
+  showCoverPreview?: boolean;
   copyFields?: Array<{
     field_key: string;
     label: string;
@@ -210,6 +215,42 @@ export interface CreateCardInput {
   }>;
   checklists?: Array<{ title: string; items: string[] }>;
   links?: Array<{ label: string; url: string }>;
+}
+
+function normalizeHostedCoverInput(params: {
+  coverImageUrl?: string | null;
+  coverImageWidth?: number | null;
+  coverImageHeight?: number | null;
+}): {
+  url: string | null;
+  width: number | null;
+  height: number | null;
+} {
+  if (params.coverImageUrl === undefined || params.coverImageUrl === null) {
+    return {
+      url: null,
+      width: params.coverImageWidth ?? null,
+      height: params.coverImageHeight ?? null,
+    };
+  }
+
+  const trimmed = params.coverImageUrl.trim();
+  if (!trimmed) {
+    return { url: null, width: null, height: null };
+  }
+
+  const parsed = parseHostedImageInput(trimmed);
+  if (!parsed) {
+    throw new Error(
+      "Invalid hosted image URL. Paste an http(s) URL or Markdown image link."
+    );
+  }
+
+  return {
+    url: parsed.url,
+    width: params.coverImageWidth ?? parsed.width,
+    height: params.coverImageHeight ?? parsed.height,
+  };
 }
 
 export async function createCard(
@@ -278,24 +319,47 @@ export async function createCard(
     }
   }
 
+  const hasHostedCoverInput =
+    input.coverImageUrl !== undefined &&
+    input.coverImageUrl !== null &&
+    input.coverImageUrl.trim() !== "";
+  const normalizedCover = hasHostedCoverInput
+    ? normalizeHostedCoverInput({
+        coverImageUrl: input.coverImageUrl,
+        coverImageWidth: input.coverImageWidth,
+        coverImageHeight: input.coverImageHeight,
+      })
+    : { url: null, width: null, height: null };
+
+  const insertPayload: Record<string, unknown> = {
+    board_id: input.boardId,
+    column_id: input.columnId,
+    swimlane_id: input.swimlaneId ?? null,
+    position,
+    title: input.title.trim(),
+    description: descriptionText,
+    priority: input.priority ?? "medium",
+    scheduled_at: input.scheduledAt ?? null,
+    has_specific_time: input.hasSpecificTime ?? false,
+    completed_at: completedAt,
+    archived_at: null,
+    created_by_user_id: actor.kind === "user" ? actor.userId : null,
+    created_by_agent_id: actor.kind === "agent" ? actor.agentId : null,
+    assigned_agent_id: input.assignedAgentId ?? null,
+  };
+
+  if (normalizedCover.url) {
+    insertPayload.cover_image_url = normalizedCover.url;
+    insertPayload.cover_image_width = normalizedCover.width;
+    insertPayload.cover_image_height = normalizedCover.height;
+    insertPayload.show_cover_preview = input.showCoverPreview ?? true;
+  } else if (input.showCoverPreview !== undefined) {
+    insertPayload.show_cover_preview = input.showCoverPreview;
+  }
+
   const { data: card, error } = await db
     .from("cards")
-    .insert({
-      board_id: input.boardId,
-      column_id: input.columnId,
-      swimlane_id: input.swimlaneId ?? null,
-      position,
-      title: input.title.trim(),
-      description: descriptionText,
-      priority: input.priority ?? "medium",
-      scheduled_at: input.scheduledAt ?? null,
-      has_specific_time: input.hasSpecificTime ?? false,
-      completed_at: completedAt,
-      archived_at: null,
-      created_by_user_id: actor.kind === "user" ? actor.userId : null,
-      created_by_agent_id: actor.kind === "agent" ? actor.agentId : null,
-      assigned_agent_id: input.assignedAgentId ?? null,
-    })
+    .insert(insertPayload)
     .select("*")
     .single();
 
@@ -481,6 +545,10 @@ export async function updateCard(
     scheduledAt?: string | null;
     hasSpecificTime?: boolean;
     coverAttachmentId?: string | null;
+    coverImageUrl?: string | null;
+    coverImageWidth?: number | null;
+    coverImageHeight?: number | null;
+    showCoverPreview?: boolean;
     isCompleted?: boolean;
     isArchived?: boolean;
     assigneeIds?: string[];
@@ -503,6 +571,20 @@ export async function updateCard(
   if (patch.scheduledAt !== undefined) updateFields.scheduled_at = patch.scheduledAt;
   if (patch.hasSpecificTime !== undefined) updateFields.has_specific_time = patch.hasSpecificTime;
   if (patch.coverAttachmentId !== undefined) updateFields.cover_attachment_id = patch.coverAttachmentId;
+  if (patch.coverImageUrl !== undefined) {
+    const normalizedCover = normalizeHostedCoverInput({
+      coverImageUrl: patch.coverImageUrl,
+      coverImageWidth: patch.coverImageWidth,
+      coverImageHeight: patch.coverImageHeight,
+    });
+    updateFields.cover_image_url = normalizedCover.url;
+    updateFields.cover_image_width = normalizedCover.width;
+    updateFields.cover_image_height = normalizedCover.height;
+  } else {
+    if (patch.coverImageWidth !== undefined) updateFields.cover_image_width = patch.coverImageWidth;
+    if (patch.coverImageHeight !== undefined) updateFields.cover_image_height = patch.coverImageHeight;
+  }
+  if (patch.showCoverPreview !== undefined) updateFields.show_cover_preview = patch.showCoverPreview;
   if (patch.assignedAgentId !== undefined) updateFields.assigned_agent_id = patch.assignedAgentId;
 
   const effectiveColumnId = patch.columnId ?? existing.column_id;

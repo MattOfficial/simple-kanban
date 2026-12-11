@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   Kanban,
   LayoutTemplate,
   List as ListIcon,
@@ -41,6 +42,12 @@ import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { useToast } from "@/components/ui/toast";
 import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
+import {
+  detectImageOrientation,
+  parseHostedImageInput,
+  resolveCardCover,
+} from "@/lib/hosted-image";
+import { getContrastTextColor } from "@/lib/member-colors";
 import { formatScheduledBadge } from "@/lib/utils";
 import type {
   BoardWorkspaceData,
@@ -55,6 +62,30 @@ import type {
 
 type ViewMode = "board" | "calendar" | "list";
 type SortMode = "manual" | "assignee_az" | "me_first" | "scheduled" | "updated";
+
+const BOARD_PREVIEWS_STORAGE_KEY = "sk-board-show-previews";
+const BOARD_PREVIEWS_EVENT = "sk-board-previews-change";
+
+function subscribeBoardPreviews(callback: () => void) {
+  window.addEventListener("storage", callback);
+  window.addEventListener(BOARD_PREVIEWS_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(BOARD_PREVIEWS_EVENT, callback);
+  };
+}
+
+function getBoardPreviewsSnapshot(): boolean {
+  try {
+    return window.localStorage.getItem(BOARD_PREVIEWS_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function getBoardPreviewsServerSnapshot(): boolean {
+  return true;
+}
 
 interface BoardWorkspaceProps {
   profile: Profile;
@@ -87,6 +118,11 @@ export function BoardWorkspace({
   const [openCardId, setOpenCardId] = useState<string | null>(() => searchParams.get("card"));
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [hideFinished, setHideFinished] = useState(false);
+  const showCardPreviews = useSyncExternalStore(
+    subscribeBoardPreviews,
+    getBoardPreviewsSnapshot,
+    getBoardPreviewsServerSnapshot
+  );
   const [autoArchiveNoticeCount, setAutoArchiveNoticeCount] = useState(
     initialData.autoArchivedCount ?? 0
   );
@@ -99,6 +135,13 @@ export function BoardWorkspace({
   const [creatingCard, setCreatingCard] = useState(false);
   const [newCardTitle, setNewCardTitle] = useState("");
   const [newCardDescription, setNewCardDescription] = useState("");
+  const [newCardCoverInput, setNewCardCoverInput] = useState("");
+  const [newCardShowPreview, setNewCardShowPreview] = useState(true);
+  const [detectedNewCoverDims, setDetectedNewCoverDims] = useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [newCardColId, setNewCardColId] = useState(initialData.columns[0]?.id ?? "");
   const [newCardLaneId, setNewCardLaneId] = useState<string>("");
   const [newCardTemplateId, setNewCardTemplateId] = useState<string>("");
@@ -388,6 +431,9 @@ export function BoardWorkspace({
     setNewCardColId(data.columns[0]?.id ?? "");
     setNewCardLaneId("");
     setNewCardDescription("");
+    setNewCardCoverInput("");
+    setNewCardShowPreview(true);
+    setDetectedNewCoverDims(null);
     setNewCardCategoryIds([]);
     setNewCardAssignees([]);
     setNewCardDate("");
@@ -524,6 +570,10 @@ export function BoardWorkspace({
       scheduled_at: null,
       has_specific_time: false,
       cover_attachment_id: null,
+      cover_image_url: null,
+      cover_image_width: null,
+      cover_image_height: null,
+      show_cover_preview: true,
       is_archived: false,
       completed_at: columnMap.get(columnId)?.is_done_column ? new Date().toISOString() : null,
       archived_at: null,
@@ -571,6 +621,21 @@ export function BoardWorkspace({
     }
   }
 
+  const parsedNewCardCover = useMemo(
+    () => parseHostedImageInput(newCardCoverInput),
+    [newCardCoverInput]
+  );
+
+  function handleToggleBoardPreviews() {
+    const next = !showCardPreviews;
+    try {
+      window.localStorage.setItem(BOARD_PREVIEWS_STORAGE_KEY, next ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+    window.dispatchEvent(new Event(BOARD_PREVIEWS_EVENT));
+  }
+
   async function handleCreateCardModal(e: React.FormEvent) {
     e.preventDefault();
     const targetCol = newCardColId || data.columns[0]?.id;
@@ -581,7 +646,31 @@ export function BoardWorkspace({
       return;
     }
 
+    const rawCoverTrimmed = newCardCoverInput.trim();
+    if (rawCoverTrimmed && !parsedNewCardCover) {
+      showToast(
+        "Invalid hosted image URL — paste an http(s) URL or Markdown image link.",
+        "error"
+      );
+      return;
+    }
+
     createCardLockRef.current = true;
+    setCreatingCard(true);
+    markLocalMutation();
+
+    const capturedCoverUrl = parsedNewCardCover?.url ?? null;
+    const capturedCoverWidth =
+      parsedNewCardCover?.width ??
+      (capturedCoverUrl && detectedNewCoverDims?.url === capturedCoverUrl
+        ? detectedNewCoverDims.width
+        : null);
+    const capturedCoverHeight =
+      parsedNewCardCover?.height ??
+      (capturedCoverUrl && detectedNewCoverDims?.url === capturedCoverUrl
+        ? detectedNewCoverDims.height
+        : null);
+    const capturedShowPreview = newCardShowPreview;
     setCreatingCard(true);
     markLocalMutation();
 
@@ -621,6 +710,10 @@ export function BoardWorkspace({
       scheduled_at: scheduledIso,
       has_specific_time: false,
       cover_attachment_id: null,
+      cover_image_url: capturedCoverUrl,
+      cover_image_width: capturedCoverWidth,
+      cover_image_height: capturedCoverHeight,
+      show_cover_preview: capturedShowPreview,
       is_archived: false,
       completed_at: columnMap.get(targetCol)?.is_done_column ? new Date().toISOString() : null,
       archived_at: null,
@@ -639,13 +732,16 @@ export function BoardWorkspace({
       links: [],
       attachments: [],
       comments: [],
-      cover_url: null,
+      cover_url: capturedCoverUrl,
     };
 
     setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
     setCreateCardOpen(false);
     setNewCardTitle("");
     setNewCardDescription("");
+    setNewCardCoverInput("");
+    setNewCardShowPreview(true);
+    setDetectedNewCoverDims(null);
     setNewCardTemplateId("");
     setNewCardCategoryIds([]);
     setNewCardAssignees([]);
@@ -663,6 +759,10 @@ export function BoardWorkspace({
           categoryIds: capturedCategoryIds,
           assigneeIds: capturedAssignees,
           scheduledAt: scheduledIso,
+          coverImageUrl: capturedCoverUrl,
+          coverImageWidth: capturedCoverWidth,
+          coverImageHeight: capturedCoverHeight,
+          showCoverPreview: capturedShowPreview,
         })
       );
       markLocalMutation();
@@ -990,13 +1090,17 @@ export function BoardWorkspace({
                 ...att,
                 signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
               }));
-              const coverAtt = c.cover_attachment_id
-                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
-                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              const resolvedCover = resolveCardCover({
+                attachments: nextAttachments,
+                coverAttachmentId: c.cover_attachment_id,
+                coverImageUrl: c.cover_image_url,
+                coverImageWidth: c.cover_image_width,
+                coverImageHeight: c.cover_image_height,
+              });
               return {
                 ...c,
                 attachments: nextAttachments,
-                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+                cover_url: c.cover_url ?? resolvedCover.url,
               };
             }),
           }));
@@ -1022,14 +1126,14 @@ export function BoardWorkspace({
       <div className="p-3 sm:p-5 space-y-4">
         {/* View Switcher + Primary Action Row */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1">
+          <div className="nb-card-sm flex items-center gap-1 p-1">
             <button
               type="button"
               onClick={() => setViewMode("board")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`inline-flex items-center gap-1.5 rounded-[4px] border-2 px-3 py-1.5 text-xs font-extrabold transition ${
                 viewMode === "board"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
-                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+                  ? "border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)]"
               }`}
             >
               <Kanban className="h-3.5 w-3.5" /> Board
@@ -1037,10 +1141,10 @@ export function BoardWorkspace({
             <button
               type="button"
               onClick={() => setViewMode("calendar")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`inline-flex items-center gap-1.5 rounded-[4px] border-2 px-3 py-1.5 text-xs font-extrabold transition ${
                 viewMode === "calendar"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
-                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+                  ? "border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)]"
               }`}
             >
               <Calendar className="h-3.5 w-3.5" /> Calendar
@@ -1048,19 +1152,19 @@ export function BoardWorkspace({
             <button
               type="button"
               onClick={() => setViewMode("list")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`inline-flex items-center gap-1.5 rounded-[4px] border-2 px-3 py-1.5 text-xs font-extrabold transition ${
                 viewMode === "list"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)]"
-                  : "text-[var(--muted)] hover:text-[var(--fg)]"
+                  ? "border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-2)]"
               }`}
             >
               <ListIcon className="h-3.5 w-3.5" /> List
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {totalPendingOps > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)]">
+              <span className="nb-badge inline-flex items-center gap-1.5 bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--fg)]">
                 <Loader2 className="h-3 w-3 animate-spin text-[var(--primary)]" />
                 Syncing...
               </span>
@@ -1068,17 +1172,17 @@ export function BoardWorkspace({
             <button
               type="button"
               onClick={() => setTemplatesOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)]"
+              className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)]"
             >
               <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)]" />
               <span>Templates</span>
-              <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+              <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px]">
                 {data.templates.length}
               </span>
             </button>
             <Link
               href={`/archive?group=${data.group.id}&board=${data.board.id}`}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)]"
+              className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)]"
               title="View archived tickets"
             >
               <Archive className="h-3.5 w-3.5 text-[var(--muted)]" />
@@ -1088,34 +1192,34 @@ export function BoardWorkspace({
               <button
                 type="button"
                 onClick={() => openNewCardModal()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] px-3.5 py-2 text-xs font-semibold"
+                className="nb-btn inline-flex items-center gap-1.5 bg-[var(--primary)] text-[var(--primary-fg)] px-3.5 py-2 text-xs"
               >
-                <Plus className="h-3.5 w-3.5" /> New Ticket
+                <Plus className="h-3.5 w-3.5 stroke-[2.5]" /> New Ticket
               </button>
             )}
           </div>
         </div>
 
         {autoArchiveNoticeCount > 0 && (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <Archive className="h-4 w-4 text-[var(--primary)] shrink-0" />
+          <div className="nb-card-sm bg-[var(--primary-soft)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-bold">
+              <Archive className="h-4 w-4 shrink-0" />
               <span>
-                Auto-archived <strong>{autoArchiveNoticeCount}</strong> finished ticket
+                Auto-archived <strong className="font-mono">{autoArchiveNoticeCount}</strong> finished ticket
                 {autoArchiveNoticeCount === 1 ? "" : "s"} completed more than 7 days ago.
               </span>
             </div>
             <div className="flex items-center gap-2">
               <Link
                 href={`/archive?group=${data.group.id}&board=${data.board.id}`}
-                className="font-semibold text-[var(--primary)] hover:underline"
+                className="nb-btn-sm bg-[var(--surface)] px-2.5 py-1 text-[11px]"
               >
                 View Archive →
               </Link>
               <button
                 type="button"
                 onClick={() => setAutoArchiveNoticeCount(0)}
-                className="p-1 rounded-lg text-[var(--muted)] hover:text-[var(--fg)]"
+                className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--fg)]"
                 aria-label="Dismiss notice"
               >
                 <X className="h-3.5 w-3.5" />
@@ -1126,7 +1230,7 @@ export function BoardWorkspace({
 
         {/* Compact Search, Assignee Filter & Sort Bar */}
         {data.columns.length > 0 && (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5">
+          <div className="nb-card p-3 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[180px]">
                 <Search className="h-3.5 w-3.5 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1135,15 +1239,25 @@ export function BoardWorkspace({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search titles, captions, hashtags..."
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-3 py-1.5 text-xs"
+                  className="nb-input w-full pl-8 pr-8 py-1.5 text-xs"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded-[3px] text-[var(--muted)] hover:text-[var(--fg)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
 
               <select
                 aria-label="Sort tickets"
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as SortMode)}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium"
+                className="nb-input px-2.5 py-1.5 text-xs font-bold"
               >
                 <option value="manual">Sort: Manual</option>
                 <option value="assignee_az">Sort: Assignee (A–Z)</option>
@@ -1157,7 +1271,7 @@ export function BoardWorkspace({
                   aria-label="Filter by category"
                   value={categoryFilter}
                   onChange={(e) => setCategoryFilter(e.target.value)}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                  className="nb-input px-2.5 py-1.5 text-xs font-bold"
                 >
                   <option value="all">All Categories</option>
                   {data.categories.map((cat) => (
@@ -1173,7 +1287,7 @@ export function BoardWorkspace({
                   aria-label="Filter by label"
                   value={labelFilter}
                   onChange={(e) => setLabelFilter(e.target.value)}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                  className="nb-input px-2.5 py-1.5 text-xs font-bold"
                 >
                   <option value="all">All Labels</option>
                   {data.labels.map((l) => (
@@ -1185,14 +1299,14 @@ export function BoardWorkspace({
               )}
 
               {viewMode === "board" && (
-                <div className="hidden md:flex rounded-xl border border-[var(--border)] overflow-hidden text-xs">
+                <div className="hidden md:flex rounded-[var(--radius-base)] border-2 border-[var(--border)] overflow-hidden text-xs divide-x-2 divide-[var(--border)] shadow-[var(--shadow-sm)]">
                   <button
                     type="button"
                     onClick={() => setGroupBy("columns")}
-                    className={`px-2.5 py-1.5 ${
+                    className={`px-2.5 py-1.5 font-bold transition ${
                       groupBy === "columns"
-                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-                        : "bg-[var(--surface-2)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] hover:bg-[var(--surface)]"
                     }`}
                   >
                     Columns
@@ -1200,10 +1314,10 @@ export function BoardWorkspace({
                   <button
                     type="button"
                     onClick={() => setGroupBy("swimlanes")}
-                    className={`px-2.5 py-1.5 ${
+                    className={`px-2.5 py-1.5 font-bold transition ${
                       groupBy === "swimlanes"
-                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-                        : "bg-[var(--surface-2)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] hover:bg-[var(--surface)]"
                     }`}
                   >
                     Swimlanes
@@ -1211,10 +1325,10 @@ export function BoardWorkspace({
                   <button
                     type="button"
                     onClick={() => setGroupBy("assignee")}
-                    className={`px-2.5 py-1.5 ${
+                    className={`px-2.5 py-1.5 font-bold transition ${
                       groupBy === "assignee"
-                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-                        : "bg-[var(--surface-2)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] hover:bg-[var(--surface)]"
                     }`}
                   >
                     By Assignee
@@ -1222,15 +1336,39 @@ export function BoardWorkspace({
                   <button
                     type="button"
                     onClick={() => setGroupBy("category")}
-                    className={`px-2.5 py-1.5 ${
+                    className={`px-2.5 py-1.5 font-bold transition ${
                       groupBy === "category"
-                        ? "bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
-                        : "bg-[var(--surface-2)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] hover:bg-[var(--surface)]"
                     }`}
                   >
                     By Category
                   </button>
                 </div>
+              )}
+
+              {viewMode === "board" && (
+                <button
+                  type="button"
+                  onClick={handleToggleBoardPreviews}
+                  title={
+                    showCardPreviews
+                      ? "Hide image previews on board cards"
+                      : "Show image previews on board cards"
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-[var(--radius-base)] border-2 border-[var(--border)] px-2.5 py-1.5 text-xs font-extrabold transition ${
+                    showCardPreviews
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {showCardPreviews ? (
+                    <ImageIcon className="h-3.5 w-3.5" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  )}
+                  <span>{showCardPreviews ? "Previews On" : "Previews Off"}</span>
+                </button>
               )}
             </div>
 
@@ -1239,10 +1377,10 @@ export function BoardWorkspace({
               <button
                 type="button"
                 onClick={() => setAssigneeFilter("all")}
-                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                   assigneeFilter === "all"
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                 }`}
               >
                 All ({data.cards.length})
@@ -1250,10 +1388,10 @@ export function BoardWorkspace({
               <button
                 type="button"
                 onClick={() => setAssigneeFilter("me")}
-                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                   assigneeFilter === "me"
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                 }`}
               >
                 My Queue
@@ -1263,10 +1401,10 @@ export function BoardWorkspace({
                   key={m.user_id}
                   type="button"
                   onClick={() => setAssigneeFilter(m.user_id)}
-                  className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                     assigneeFilter === m.user_id
-                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                   }`}
                 >
                   {m.profile?.display_name || m.profile?.email}
@@ -1277,10 +1415,10 @@ export function BoardWorkspace({
                   key={ag.id}
                   type="button"
                   onClick={() => setAssigneeFilter(`agent:${ag.id}`)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                     assigneeFilter === `agent:${ag.id}`
-                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                   }`}
                 >
                   <Bot className="h-3 w-3" /> {ag.name}
@@ -1289,23 +1427,41 @@ export function BoardWorkspace({
               <button
                 type="button"
                 onClick={() => setAssigneeFilter("unassigned")}
-                className={`px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                className={`px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                   assigneeFilter === "unassigned"
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                 }`}
               >
                 Unassigned
               </button>
 
+              {(searchQuery.trim() ||
+                assigneeFilter !== "all" ||
+                categoryFilter !== "all" ||
+                labelFilter !== "all") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setAssigneeFilter("all");
+                    setCategoryFilter("all");
+                    setLabelFilter("all");
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] bg-[var(--warning)] text-black font-extrabold whitespace-nowrap"
+                >
+                  <X className="h-3 w-3" /> Clear ({visibleCards.length}/{data.cards.length})
+                </button>
+              )}
+
               {finishedCardsCount > 0 && (
                 <button
                   type="button"
                   onClick={() => setHideFinished((v) => !v)}
-                  className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border whitespace-nowrap ${
+                  className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] whitespace-nowrap font-bold transition ${
                     hideFinished
-                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface-2)] text-[var(--fg)] hover:bg-[var(--surface)]"
                   }`}
                 >
                   {hideFinished ? (
@@ -1324,10 +1480,15 @@ export function BoardWorkspace({
 
         {/* Empty-Board Onboarding (Zero Default Columns) */}
         {data.columns.length === 0 ? (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 max-w-2xl mx-auto space-y-6">
-            <div className="space-y-1.5">
-              <h2 className="text-lg font-semibold">Configure Your Board</h2>
-              <p className="text-xs text-[var(--muted)] leading-relaxed">
+          <div className="nb-panel p-6 sm:p-8 max-w-2xl mx-auto space-y-6">
+            <div className="space-y-1.5 pb-4 border-b-2 border-[var(--border)]">
+              <div className="nb-badge inline-block bg-[var(--primary)] text-[var(--primary-fg)] px-2 py-0.5 text-[10px] uppercase tracking-wider">
+                Board Setup
+              </div>
+              <h2 className="font-display text-xl font-extrabold tracking-tight">
+                Configure Your Board
+              </h2>
+              <p className="text-xs font-medium text-[var(--muted)] leading-relaxed">
                 This board starts completely clean with zero default columns. Add your own columns and custom swimlanes below—or connect your AI agent (GPT 6.2) via MCP and ask it to build the board structure for you.
               </p>
             </div>
@@ -1349,21 +1510,28 @@ export function BoardWorkspace({
                     setOnboardingBusy(false);
                   }
                 }}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3"
+                className="nb-well p-4 space-y-3"
               >
-                <div className="text-xs font-semibold">1. Add a Column</div>
+                <div className="flex items-center gap-2">
+                  <span className="nb-badge bg-[var(--primary)] text-[var(--primary-fg)] px-1.5 py-0.5 font-mono text-[10px]">
+                    01
+                  </span>
+                  <span className="font-display text-xs font-extrabold uppercase tracking-wider">
+                    Add a Column
+                  </span>
+                </div>
                 <input
                   type="text"
                   required
                   value={newColName}
                   onChange={(e) => setNewColName(e.target.value)}
                   placeholder="e.g., Ideas, Ready to Post, YT Shorts..."
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                  className="nb-input w-full px-3 py-2 text-xs"
                 />
                 <button
                   type="submit"
                   disabled={onboardingBusy}
-                  className="w-full rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] py-2 text-xs font-semibold disabled:opacity-60"
+                  className="nb-btn-sm w-full bg-[var(--primary)] text-[var(--primary-fg)] py-2 text-xs disabled:opacity-60"
                 >
                   {onboardingBusy ? "Creating..." : "+ Create Column"}
                 </button>
@@ -1386,29 +1554,36 @@ export function BoardWorkspace({
                     setOnboardingBusy(false);
                   }
                 }}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3"
+                className="nb-well p-4 space-y-3"
               >
-                <div className="text-xs font-semibold">2. Add a Custom Swimlane (Optional)</div>
+                <div className="flex items-center gap-2">
+                  <span className="nb-badge bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px]">
+                    02
+                  </span>
+                  <span className="font-display text-xs font-extrabold uppercase tracking-wider">
+                    Custom Swimlane (Optional)
+                  </span>
+                </div>
                 <input
                   type="text"
                   required
                   value={newLaneName}
                   onChange={(e) => setNewLaneName(e.target.value)}
                   placeholder="e.g., Instagram Reels, YouTube Long..."
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+                  className="nb-input w-full px-3 py-2 text-xs"
                 />
                 <button
                   type="submit"
                   disabled={onboardingBusy}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] py-2 text-xs font-semibold hover:border-[var(--primary)] disabled:opacity-60"
+                  className="nb-btn-sm w-full bg-[var(--surface)] py-2 text-xs disabled:opacity-60"
                 >
                   {onboardingBusy ? "Creating..." : "+ Create Swimlane"}
                 </button>
               </form>
             </div>
 
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-xs">
+            <div className="nb-well p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs font-bold">
                 <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
                 <span>
                   Want GPT 6.2 to set up columns &amp; swimlanes automatically?
@@ -1416,7 +1591,7 @@ export function BoardWorkspace({
               </div>
               <Link
                 href={`/settings?group=${data.group.id}`}
-                className="px-3 py-1.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs font-semibold hover:border-[var(--primary)]"
+                className="nb-btn-sm px-3 py-1.5 bg-[var(--surface)] text-xs"
               >
                 Open AI / MCP Keys
               </Link>
@@ -1434,6 +1609,7 @@ export function BoardWorkspace({
                 members={data.members}
                 agents={data.agents}
                 groupBy={groupBy}
+                showCardPreviews={showCardPreviews}
                 onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
@@ -1461,6 +1637,7 @@ export function BoardWorkspace({
                 swimlanes={data.swimlanes}
                 cards={visibleCards}
                 templateCount={data.templates.length}
+                showCardPreviews={showCardPreviews}
                 onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
@@ -1485,20 +1662,20 @@ export function BoardWorkspace({
             onCardUpdated={handleCardUpdated}
           />
         ) : (
-          /* Clean Table/List View */
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-x-auto">
+          /* Neobrutalist Table/List View */
+          <div className="nb-card overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
+              <thead className="border-b-2 border-[var(--border)] bg-[var(--surface-2)] text-[var(--fg)] uppercase tracking-wider text-[11px]">
                 <tr>
-                  <th className="p-3 font-semibold">Ticket</th>
-                  <th className="p-3 font-semibold">Column</th>
-                  <th className="p-3 font-semibold">Status</th>
-                  <th className="p-3 font-semibold">Assigned To</th>
-                  <th className="p-3 font-semibold">Scheduled</th>
-                  <th className="p-3 font-semibold">Copy Blocks</th>
+                  <th className="p-3 font-extrabold">Ticket</th>
+                  <th className="p-3 font-extrabold">Column</th>
+                  <th className="p-3 font-extrabold">Status</th>
+                  <th className="p-3 font-extrabold">Assigned To</th>
+                  <th className="p-3 font-extrabold">Scheduled</th>
+                  <th className="p-3 font-extrabold">Copy Blocks</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border)]">
+              <tbody className="divide-y-2 divide-[var(--border-subtle)]">
                 {visibleCards.map((c) => {
                   const col = columnMap.get(c.column_id);
                   const finished = isCardFinished(c, col);
@@ -1507,33 +1684,35 @@ export function BoardWorkspace({
                     <tr
                       key={c.id}
                       onClick={() => handleOpenCard(c.id)}
-                      className={`hover:bg-[var(--surface-2)]/60 cursor-pointer ${
+                      className={`hover:bg-[var(--primary-soft)] cursor-pointer transition-colors ${
                         finished ? "opacity-75" : ""
                       }`}
                     >
-                      <td className="p-3 font-semibold">{c.title}</td>
-                      <td className="p-3">{col?.name}</td>
+                      <td className="p-3 font-display font-bold">{c.title}</td>
+                      <td className="p-3 font-semibold">{col?.name}</td>
                       <td className="p-3">
                         {finished ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success)]/15 text-[var(--success)] px-2 py-0.5 text-[11px] font-semibold">
+                          <span className="inline-flex items-center gap-1 rounded-[4px] border-2 border-[var(--border)] bg-[var(--success)] text-black px-2 py-0.5 text-[10px] font-extrabold">
                             <CheckCircle2 className="h-3 w-3" />
                             Finished
                             {archiveInfo ? ` · ${archiveInfo.shortLabel}` : ""}
                           </span>
                         ) : (
-                          <span className="text-[var(--muted)]">Active</span>
+                          <span className="inline-flex items-center rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-bold text-[var(--muted)]">
+                            Active
+                          </span>
                         )}
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 font-medium">
                         {c.assignees.map((a) => a.display_name).join(", ") ||
                           (c.assigned_agent ? `AI: ${c.assigned_agent.name}` : "Unassigned")}
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 font-mono font-bold">
                         {c.scheduled_at
                           ? formatScheduledBadge(c.scheduled_at, c.has_specific_time)
                           : "—"}
                       </td>
-                      <td className="p-3">{c.copy_fields.length}</td>
+                      <td className="p-3 font-mono font-bold">{c.copy_fields.length}</td>
                     </tr>
                   );
                 })}
@@ -1595,29 +1774,29 @@ export function BoardWorkspace({
       {/* New Ticket Modal */}
       {createCardOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center sm:p-4"
           onClick={() => setCreateCardOpen(false)}
         >
           <form
             onSubmit={handleCreateCardModal}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4"
+            className="nb-panel w-full sm:max-w-md max-h-[92vh] overflow-y-auto rounded-t-xl sm:rounded-[var(--radius-base)]"
           >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">New Ticket</h2>
+            <div className="px-5 py-3.5 border-b-2 border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between sticky top-0 z-10">
+              <h2 className="font-display text-base font-extrabold">New Ticket</h2>
               <button
                 type="button"
                 onClick={() => setCreateCardOpen(false)}
-                className="p-1.5 rounded-lg bg-[var(--surface-2)]"
+                className="nb-btn-sm p-1.5 bg-[var(--surface)]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-3 text-xs">
+            <div className="p-5 space-y-3.5 text-xs">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="font-medium text-[var(--muted)]">
+                  <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)]">
                     Card Template (Optional)
                   </label>
                   <button
@@ -1626,7 +1805,7 @@ export function BoardWorkspace({
                       setCreateCardOpen(false);
                       setTemplatesOpen(true);
                     }}
-                    className="text-[11px] font-medium text-[var(--primary)] hover:underline"
+                    className="text-[11px] font-bold text-[var(--primary)] hover:underline"
                   >
                     Manage / New Template
                   </button>
@@ -1634,7 +1813,7 @@ export function BoardWorkspace({
                 <select
                   value={newCardTemplateId}
                   onChange={(e) => applyTemplateSelection(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                  className="nb-input w-full px-2.5 py-2 font-semibold"
                 >
                   <option value="">Blank Ticket</option>
                   {data.templates.map((t) => (
@@ -1646,7 +1825,9 @@ export function BoardWorkspace({
               </div>
 
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">Title</label>
+                <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1">
+                  Title
+                </label>
                 <input
                   type="text"
                   required
@@ -1654,12 +1835,12 @@ export function BoardWorkspace({
                   value={newCardTitle}
                   onChange={(e) => setNewCardTitle(e.target.value)}
                   placeholder="e.g., AI Desk Setup Reel"
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+                  className="nb-input w-full px-3 py-2 text-sm"
                 />
               </div>
 
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">
+                <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1">
                   Description / Notes (Optional)
                 </label>
                 <textarea
@@ -1667,17 +1848,118 @@ export function BoardWorkspace({
                   value={newCardDescription}
                   onChange={(e) => setNewCardDescription(e.target.value)}
                   placeholder="Optional brief notes or context..."
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  className="nb-input w-full px-3 py-2"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="nb-well p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] flex items-center gap-1.5">
+                    <ImageIcon className="h-3.5 w-3.5" /> Hosted Image Preview Link (Optional)
+                  </label>
+                  {parsedNewCardCover && (
+                    <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                      {(() => {
+                        const w =
+                          parsedNewCardCover.width ??
+                          (detectedNewCoverDims?.url === parsedNewCardCover.url
+                            ? detectedNewCoverDims.width
+                            : null);
+                        const h =
+                          parsedNewCardCover.height ??
+                          (detectedNewCoverDims?.url === parsedNewCardCover.url
+                            ? detectedNewCoverDims.height
+                            : null);
+                        const orient = detectImageOrientation(w, h);
+                        if (orient && w && h) return `${orient} · ${w}×${h}`;
+                        if (orient) return orient;
+                        return "detected on load";
+                      })()}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  value={newCardCoverInput}
+                  onChange={(e) => setNewCardCoverInput(e.target.value)}
+                  placeholder="Paste URL or [cover.png (230×337)](https://...)"
+                  className="nb-input w-full px-3 py-2 text-xs font-mono"
+                />
+
+                {newCardCoverInput.trim() && !parsedNewCardCover && (
+                  <p className="text-[11px] font-bold text-[var(--danger)]">
+                    Enter a valid http(s) image URL or Markdown link like{" "}
+                    <span className="font-mono">[name (230×337)](https://...)</span>.
+                  </p>
+                )}
+
+                {parsedNewCardCover && (
+                  <div className="space-y-2 pt-1">
+                    {(() => {
+                      const previewW =
+                        parsedNewCardCover.width ??
+                        (detectedNewCoverDims?.url === parsedNewCardCover.url
+                          ? detectedNewCoverDims.width
+                          : null);
+                      const previewH =
+                        parsedNewCardCover.height ??
+                        (detectedNewCoverDims?.url === parsedNewCardCover.url
+                          ? detectedNewCoverDims.height
+                          : null);
+                      const previewOrient = detectImageOrientation(previewW, previewH);
+                      return (
+                        <div className="flex items-center justify-center rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] p-2">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={parsedNewCardCover.url}
+                            alt={parsedNewCardCover.label ?? "Image preview"}
+                            onLoad={(e) => {
+                              const { naturalWidth, naturalHeight } = e.currentTarget;
+                              if (naturalWidth > 0 && naturalHeight > 0) {
+                                setDetectedNewCoverDims({
+                                  url: parsedNewCardCover.url,
+                                  width: naturalWidth,
+                                  height: naturalHeight,
+                                });
+                              }
+                            }}
+                            className={
+                              previewOrient === "portrait"
+                                ? "max-h-36 w-auto rounded-[3px] border border-[var(--border)] object-contain"
+                                : previewOrient === "landscape"
+                                ? "max-h-28 w-full rounded-[3px] object-cover"
+                                : "max-h-32 w-auto max-w-full rounded-[3px] object-contain"
+                            }
+                          />
+                        </div>
+                      );
+                    })()}
+                    <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={newCardShowPreview}
+                        onChange={(e) => setNewCardShowPreview(e.target.checked)}
+                        className="h-4 w-4 accent-[var(--primary)]"
+                      />
+                      <span>Show preview on board card</span>
+                      <span className="text-[10px] font-medium text-[var(--muted)]">
+                        (Board only · hidden on Calendar)
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="font-medium text-[var(--muted)] block mb-1">Column</label>
+                  <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1">
+                    Column
+                  </label>
                   <select
                     value={newCardColId || data.columns[0]?.id || ""}
                     onChange={(e) => setNewCardColId(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                    className="nb-input w-full px-2.5 py-2 font-semibold"
                   >
                     {data.columns.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -1689,11 +1971,13 @@ export function BoardWorkspace({
 
                 {data.swimlanes.length > 0 && (
                   <div>
-                    <label className="font-medium text-[var(--muted)] block mb-1">Swimlane</label>
+                    <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1">
+                      Swimlane
+                    </label>
                     <select
                       value={newCardLaneId}
                       onChange={(e) => setNewCardLaneId(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                      className="nb-input w-full px-2.5 py-2 font-semibold"
                     >
                       <option value="">None</option>
                       {data.swimlanes.map((s) => (
@@ -1707,7 +1991,7 @@ export function BoardWorkspace({
               </div>
 
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">
+                <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1.5">
                   Categories (Optional)
                 </label>
                 <div className="flex flex-wrap gap-1.5 mb-2">
@@ -1718,6 +2002,7 @@ export function BoardWorkspace({
                   ) : (
                     data.categories.map((cat) => {
                       const active = newCardCategoryIds.includes(cat.id);
+                      const activeInk = getContrastTextColor(cat.color);
                       return (
                         <button
                           key={cat.id}
@@ -1727,26 +2012,22 @@ export function BoardWorkspace({
                               active ? prev.filter((id) => id !== cat.id) : [...prev, cat.id]
                             )
                           }
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition ${
-                            active ? "font-semibold" : "opacity-80"
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-base)] border-2 border-[var(--border)] transition font-bold ${
+                            active
+                              ? "shadow-[var(--shadow-sm)]"
+                              : "bg-[var(--surface-2)] text-[var(--fg)] opacity-85 hover:opacity-100"
                           }`}
                           style={
                             active
-                              ? {
-                                  backgroundColor: cat.color,
-                                  color: "#fff",
-                                  borderColor: cat.color,
-                                }
+                              ? { backgroundColor: cat.color, color: activeInk }
                               : {
-                                  backgroundColor: "transparent",
-                                  color: cat.color,
-                                  borderColor: `${cat.color}66`,
+                                  backgroundColor: `color-mix(in srgb, ${cat.color} 18%, var(--surface))`,
                                 }
                           }
                         >
                           <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: active ? "#fff" : cat.color }}
+                            className="h-2 w-2 rounded-[2px] border border-black"
+                            style={{ backgroundColor: active ? activeInk : cat.color }}
                           />
                           {cat.name}
                         </button>
@@ -1766,19 +2047,19 @@ export function BoardWorkspace({
                       }
                     }}
                     placeholder="+ Quick new category..."
-                    className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs"
+                    className="nb-input flex-1 min-w-0 px-2.5 py-1.5 text-xs"
                   />
                   <input
                     type="color"
                     value={quickCatColor}
                     onChange={(e) => setQuickCatColor(e.target.value)}
-                    className="h-8 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 shrink-0"
+                    className="nb-input h-8 w-9 p-0.5 shrink-0 cursor-pointer"
                   />
                   <button
                     type="button"
                     disabled={creatingQuickCat || !quickCatName.trim()}
                     onClick={(e) => void handleQuickAddCategory(e)}
-                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                    className="nb-btn-sm bg-[var(--surface-2)] px-2.5 py-1.5 text-xs disabled:opacity-50"
                   >
                     {creatingQuickCat ? "..." : "Add"}
                   </button>
@@ -1786,7 +2067,7 @@ export function BoardWorkspace({
               </div>
 
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">
+                <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1.5">
                   Assign To
                 </label>
                 <div className="flex flex-wrap gap-1.5">
@@ -1803,10 +2084,10 @@ export function BoardWorkspace({
                               : [...prev, m.user_id]
                           )
                         }
-                        className={`px-2.5 py-1 rounded-full border ${
+                        className={`px-2.5 py-1 rounded-[var(--radius-base)] border-2 border-[var(--border)] font-bold transition ${
                           active
-                            ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                            : "bg-[var(--surface-2)] border-[var(--border)]"
+                            ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                            : "bg-[var(--surface-2)] text-[var(--fg)]"
                         }`}
                       >
                         {m.profile?.display_name || m.profile?.email}
@@ -1817,34 +2098,34 @@ export function BoardWorkspace({
               </div>
 
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">
+                <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] block mb-1">
                   Scheduled Date (Optional)
                 </label>
                 <input
                   type="date"
                   value={newCardDate}
                   onChange={(e) => setNewCardDate(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  className="nb-input w-full px-3 py-2"
                 />
               </div>
-            </div>
 
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={creatingCard}
-                onClick={() => setCreateCardOpen(false)}
-                className="px-3.5 py-2 rounded-xl border border-[var(--border)] text-xs disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={creatingCard}
-                className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-60"
-              >
-                {creatingCard ? "Creating..." : "Create Ticket"}
-              </button>
+              <div className="flex justify-end gap-2 pt-2 border-t-2 border-[var(--border)]">
+                <button
+                  type="button"
+                  disabled={creatingCard}
+                  onClick={() => setCreateCardOpen(false)}
+                  className="nb-btn-sm px-3.5 py-2 bg-[var(--surface-2)] text-xs disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingCard}
+                  className="nb-btn-sm px-4 py-2 bg-[var(--primary)] text-[var(--primary-fg)] text-xs disabled:opacity-60"
+                >
+                  {creatingCard ? "Creating..." : "Create Ticket"}
+                </button>
+              </div>
             </div>
           </form>
         </div>

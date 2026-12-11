@@ -329,27 +329,33 @@ export function SettingsClient({
       <div className="max-w-5xl mx-auto p-3 sm:p-6 space-y-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h1 className="text-lg font-semibold">Workspace, AI Agents &amp; Notifications</h1>
-            <p className="text-xs text-[var(--muted)]">
+            <h1 className="font-display text-xl font-extrabold tracking-tight">
+              Workspace, AI Agents &amp; Notifications
+            </h1>
+            <p className="text-xs font-medium text-[var(--muted)]">
               Manage {activeGroup.name}, connect AI agents (GPT 6.2) via MCP, and configure Telegram/Gmail notifications.
             </p>
           </div>
           <div className="flex items-center gap-2.5">
-            <span className="hidden sm:inline text-xs text-[var(--muted)]">
-              Signed in as <strong className="text-[var(--fg)]">{profile.email}</strong>
+            <span className="hidden sm:inline text-xs font-medium text-[var(--muted)]">
+              Signed in as <strong className="text-[var(--fg)] font-extrabold">{profile.email}</strong>
             </span>
             <SignOutButton showLabelOnMobile />
           </div>
         </div>
 
         {/* 1. AI Agents & MCP Connection */}
-        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+        <section className="nb-card p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b-2 border-[var(--border)]">
             <div className="flex items-center gap-2">
-              <Bot className="h-4 w-4 text-[var(--primary)]" />
-              <h2 className="text-sm font-semibold">AI Agents &amp; Remote MCP Server</h2>
+              <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+                <Bot className="h-4 w-4" />
+              </span>
+              <h2 className="font-display text-sm font-extrabold">
+                AI Agents &amp; Remote MCP Server
+              </h2>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
+            <span className="nb-badge bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] uppercase tracking-wider text-[var(--muted)]">
               Self-Documenting MCP + OpenAPI
             </span>
           </div>
@@ -379,12 +385,12 @@ export function SettingsClient({
               value={agentName}
               onChange={(e) => setAgentName(e.target.value)}
               placeholder="Agent Name (e.g., GPT 6.2)"
-              className="flex-1 min-w-[160px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+              className="nb-input flex-1 min-w-[160px] px-3 py-2 text-xs"
             />
             <select
               value={agentRole}
               onChange={(e) => setAgentRole(e.target.value as AgentRole)}
-              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+              className="nb-input px-3 py-2 text-xs font-bold"
             >
               <option value="admin">Admin (Columns, Swimlanes &amp; Cards)</option>
               <option value="write">Write (Cards &amp; Copy Fields)</option>
@@ -393,7 +399,7 @@ export function SettingsClient({
             <button
               type="submit"
               disabled={creatingAgent}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] px-4 py-2 text-xs font-semibold disabled:opacity-60"
+              className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--primary)] text-[var(--primary-fg)] px-4 py-2 text-xs disabled:opacity-60"
             >
               <KeyRound className="h-3.5 w-3.5" />{" "}
               {creatingAgent ? "Generating..." : "Generate Agent Token"}
@@ -401,18 +407,18 @@ export function SettingsClient({
           </form>
 
           {revealedToken && (
-            <div className="rounded-xl border border-[var(--success)]/60 bg-[var(--success)]/10 p-3.5 space-y-2">
-              <div className="text-xs font-semibold text-[var(--success)]">
+            <div className="nb-card-sm bg-[var(--success)]/20 p-3.5 space-y-2">
+              <div className="text-xs font-extrabold text-[var(--success)]">
                 Copy your new Bearer token now — it will only be shown once:
               </div>
               <div className="flex items-center gap-2">
-                <code className="flex-1 rounded-lg bg-[var(--surface)] border border-[var(--border)] px-3 py-2 text-xs font-mono break-all">
+                <code className="nb-input flex-1 px-3 py-2 text-xs font-mono break-all">
                   {revealedToken}
                 </code>
                 <button
                   type="button"
                   onClick={() => void copy("token", "Bearer Token", revealedToken)}
-                  className="px-3 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold shrink-0"
+                  className="nb-btn-sm px-3 py-2 bg-[var(--primary)] text-[var(--primary-fg)] text-xs shrink-0"
                 >
                   {copiedKey === "token" ? "Copied!" : "Copy"}
                 </button>
@@ -423,24 +429,24 @@ export function SettingsClient({
           {/* Active Agent Identities */}
           <div className="space-y-2">
             {agentsList.length === 0 ? (
-              <div className="text-xs text-[var(--muted)]">
+              <div className="text-xs font-medium text-[var(--muted)]">
                 No AI agents configured yet. Create one above to connect GPT 6.2.
               </div>
             ) : (
               agentsList.map((ag) => (
                 <div
                   key={ag.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs"
+                  className="nb-well flex items-center justify-between gap-2 px-3 py-2.5 text-xs"
                 >
                   <div>
-                    <div className="font-semibold flex items-center gap-1.5">
+                    <div className="font-extrabold flex items-center gap-1.5">
                       <Bot className="h-3.5 w-3.5 text-[var(--primary)]" />
                       {ag.name}
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase">
+                      <span className="nb-badge px-1.5 py-0.5 bg-[var(--surface)] text-[10px] font-mono uppercase">
                         {ag.role}
                       </span>
                     </div>
-                    <div className="text-[11px] text-[var(--muted)]">
+                    <div className="font-mono text-[11px] text-[var(--muted)] mt-0.5">
                       Token: {ag.token_prefix}... •{" "}
                       {ag.last_used_at
                         ? `Last used ${new Date(ag.last_used_at).toLocaleString()}`
@@ -454,7 +460,7 @@ export function SettingsClient({
                       setAgentsList((prev) => prev.filter((item) => item.id !== ag.id));
                       showToast(`Revoked ${ag.name}`);
                     }}
-                    className="px-2.5 py-1 rounded-lg border border-[var(--danger)]/40 text-[var(--danger)] hover:bg-[var(--danger)]/10 text-xs"
+                    className="nb-btn-sm px-2.5 py-1 bg-[var(--surface)] text-[var(--danger)] text-xs"
                   >
                     Revoke
                   </button>
@@ -464,16 +470,18 @@ export function SettingsClient({
           </div>
 
           {/* Connection Endpoints */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--border)] text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t-2 border-[var(--border)] text-xs">
             <div className="space-y-1.5">
-              <div className="font-semibold text-[var(--muted)]">MCP Client Config Snippet</div>
-              <pre className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[11px] overflow-x-auto">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                MCP Client Config Snippet
+              </div>
+              <pre className="nb-well p-3 font-mono text-[11px] overflow-x-auto">
                 {mcpConfigJson}
               </pre>
               <button
                 type="button"
                 onClick={() => void copy("mcpjson", "MCP JSON", mcpConfigJson)}
-                className="inline-flex items-center gap-1 text-xs text-[var(--primary)] hover:underline"
+                className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface-2)] px-2.5 py-1 text-xs"
               >
                 <Copy className="h-3 w-3" /> Copy MCP JSON
               </button>
@@ -481,32 +489,34 @@ export function SettingsClient({
 
             <div className="space-y-2.5">
               <div>
-                <div className="font-semibold text-[var(--muted)] mb-1">Remote MCP URL</div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] mb-1">
+                  Remote MCP URL
+                </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] truncate">
+                  <code className="nb-well flex-1 px-2.5 py-1.5 font-mono text-[11px] truncate">
                     {mcpUrl}
                   </code>
                   <button
                     type="button"
                     onClick={() => void copy("mcpurl", "MCP URL", mcpUrl)}
-                    className="p-1.5 rounded-lg border border-[var(--border)]"
+                    className="nb-btn-sm p-1.5 bg-[var(--surface-2)]"
                   >
                     {copiedKey === "mcpurl" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   </button>
                 </div>
               </div>
               <div>
-                <div className="font-semibold text-[var(--muted)] mb-1">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] mb-1">
                   OpenAPI Schema (Custom GPT Actions)
                 </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] truncate">
+                  <code className="nb-well flex-1 px-2.5 py-1.5 font-mono text-[11px] truncate">
                     {openApiUrl}
                   </code>
                   <button
                     type="button"
                     onClick={() => void copy("openapi", "OpenAPI URL", openApiUrl)}
-                    className="p-1.5 rounded-lg border border-[var(--border)]"
+                    className="nb-btn-sm p-1.5 bg-[var(--surface-2)]"
                   >
                     {copiedKey === "openapi" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   </button>
@@ -517,13 +527,17 @@ export function SettingsClient({
         </section>
 
         {/* Appearance & Color Themes */}
-        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+        <section className="nb-card p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b-2 border-[var(--border)]">
             <div className="flex items-center gap-2">
-              <Palette className="h-4 w-4 text-[var(--primary)]" />
-              <h2 className="text-sm font-semibold">Appearance &amp; Color Themes</h2>
+              <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+                <Palette className="h-4 w-4" />
+              </span>
+              <h2 className="font-display text-sm font-extrabold">
+                Appearance &amp; Color Themes
+              </h2>
             </div>
-            <span className="text-[11px] text-[var(--muted)]">
+            <span className="nb-badge bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] uppercase tracking-wider text-[var(--muted)]">
               Saved locally in this browser
             </span>
           </div>
@@ -531,26 +545,32 @@ export function SettingsClient({
         </section>
 
         {/* 2. Profile & Notifications (In-App + Telegram + Gmail SMTP) */}
-        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <MessageSquare className="h-4 w-4 text-[var(--primary)]" />
-            <h2 className="text-sm font-semibold">Profile &amp; Notifications (In-App, Telegram, Gmail)</h2>
+        <section className="nb-card p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2 pb-3 border-b-2 border-[var(--border)]">
+            <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+              <MessageSquare className="h-4 w-4" />
+            </span>
+            <h2 className="font-display text-sm font-extrabold">
+              Profile &amp; Notifications (In-App, Telegram, Gmail)
+            </h2>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="font-medium text-[var(--muted)] block mb-1">Display Name</label>
+                  <label className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] block mb-1">
+                    Display Name
+                  </label>
                   <input
                     type="text"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input w-full px-3 py-2"
                   />
                 </div>
                 <div>
-                  <label className="font-medium text-[var(--muted)] block mb-1">
+                  <label className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] block mb-1">
                     Telegram Username (@handle)
                   </label>
                   <input
@@ -558,12 +578,12 @@ export function SettingsClient({
                     value={telegramUsername}
                     onChange={(e) => setTelegramUsername(e.target.value)}
                     placeholder="e.g., matt110110"
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input w-full px-3 py-2"
                   />
                 </div>
               </div>
               <div>
-                <label className="font-medium text-[var(--muted)] block mb-1">
+                <label className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] block mb-1">
                   Personal Telegram Chat ID
                 </label>
                 <div className="flex gap-2">
@@ -572,7 +592,7 @@ export function SettingsClient({
                     value={telegramChatId}
                     onChange={(e) => setTelegramChatId(e.target.value)}
                     placeholder="e.g., 123456789"
-                    className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input flex-1 px-3 py-2 font-mono"
                   />
                   <button
                     type="button"
@@ -580,7 +600,7 @@ export function SettingsClient({
                       const res = await createTelegramLinkCodeAction();
                       setTelegramLink(res);
                     }}
-                    className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium hover:border-[var(--primary)]"
+                    className="nb-btn-sm px-3 py-2 bg-[var(--surface-2)]"
                   >
                     Link Code
                   </button>
@@ -600,7 +620,7 @@ export function SettingsClient({
                           setTestingPersonal(false);
                         }
                       }}
-                      className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--primary)] disabled:opacity-50"
+                      className="nb-btn-sm px-3 py-2 bg-[var(--surface-2)] disabled:opacity-50"
                     >
                       {testingPersonal ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -611,9 +631,9 @@ export function SettingsClient({
                   )}
                 </div>
                 {telegramLink && (
-                  <div className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[11px] space-y-2">
-                    <div>
-                      1. Send <code>/start {telegramLink.code}</code> to{" "}
+                  <div className="mt-2 nb-well p-3 text-[11px] space-y-2">
+                    <div className="font-bold">
+                      1. Send <code className="font-mono">/start {telegramLink.code}</code> to{" "}
                       {telegramLink.botUsername ? `@${telegramLink.botUsername}` : "your bot"}:
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -622,7 +642,7 @@ export function SettingsClient({
                           href={`https://t.me/${telegramLink.botUsername}?start=${encodeURIComponent(telegramLink.code)}`}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 font-semibold text-[var(--primary-fg)] hover:opacity-90"
+                          className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--primary)] px-2.5 py-1.5 text-[var(--primary-fg)]"
                         >
                           Open @{telegramLink.botUsername}
                           <ExternalLink className="h-3 w-3" />
@@ -632,7 +652,7 @@ export function SettingsClient({
                         type="button"
                         disabled={syncingBot}
                         onClick={() => void handleSyncFromBot()}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                        className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface)] px-2.5 py-1.5 disabled:opacity-50"
                       >
                         {syncingBot ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
@@ -651,36 +671,42 @@ export function SettingsClient({
             </div>
 
             <div className="space-y-2.5">
-              <div className="font-medium text-[var(--muted)]">Alert Channels</div>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                Alert Channels
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
                   checked={prefs.in_app}
                   onChange={(e) => setPrefs((p) => ({ ...p, in_app: e.target.checked }))}
+                  className="h-4 w-4 accent-[var(--primary)]"
                 />
                 <span>In-App Notification Bell (Always free)</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
                   checked={prefs.telegram}
                   onChange={(e) => setPrefs((p) => ({ ...p, telegram: e.target.checked }))}
+                  className="h-4 w-4 accent-[var(--primary)]"
                 />
                 <span>Telegram Bot Alerts (Requires TELEGRAM_BOT_TOKEN)</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
                   checked={prefs.email_on_assign}
                   onChange={(e) => setPrefs((p) => ({ ...p, email_on_assign: e.target.checked }))}
+                  className="h-4 w-4 accent-[var(--primary)]"
                 />
                 <span>Gmail Alert when assigned to a ticket</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
                   checked={prefs.email_on_mention}
                   onChange={(e) => setPrefs((p) => ({ ...p, email_on_mention: e.target.checked }))}
+                  className="h-4 w-4 accent-[var(--primary)]"
                 />
                 <span>Gmail Alert on comment / @mention</span>
               </label>
@@ -689,24 +715,24 @@ export function SettingsClient({
                 Personal DMs alert you when a teammate or AI agent (GPT 6.2) assigns, mentions, or moves your ticket. To receive alerts for all activity (including your own moves/assignments), link a Shared Group Chat below.
               </p>
 
-              <div className="space-y-1.5 pt-2 border-t border-[var(--border)]/60">
+              <div className="space-y-2 pt-2 border-t-2 border-[var(--border-subtle)]">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-[var(--muted)]">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                     Your Card Tint Color
                   </span>
                   <button
                     type="button"
                     onClick={() => setPrefs((p) => ({ ...p, card_color: null }))}
-                    className={`text-[11px] px-2 py-0.5 rounded-md border ${
+                    className={`nb-btn-sm text-[11px] px-2 py-0.5 ${
                       !prefs.card_color
-                        ? "border-[var(--primary)] bg-[var(--primary-soft)] font-semibold"
-                        : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] text-[var(--muted)]"
                     }`}
                   >
                     Auto
                   </button>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   {USER_COLOR_PALETTE.map((hex) => {
                     const effective =
                       prefs.card_color ??
@@ -720,8 +746,10 @@ export function SettingsClient({
                         title={hex}
                         aria-label={`Select card color ${hex}`}
                         style={{ backgroundColor: hex }}
-                        className={`h-6 w-6 rounded-full border-2 transition ${
-                          active ? "border-[var(--fg)] scale-110" : "border-transparent opacity-80 hover:opacity-100"
+                        className={`h-6 w-6 rounded-[4px] border-2 border-[var(--border)] transition ${
+                          active
+                            ? "ring-2 ring-[var(--fg)] ring-offset-2 ring-offset-[var(--surface)] scale-110"
+                            : "opacity-80 hover:opacity-100"
                         }`}
                       />
                     );
@@ -734,11 +762,11 @@ export function SettingsClient({
                       getUserCardColor({ ...profile, notification_prefs: prefs })
                     }
                     onChange={(e) => setPrefs((p) => ({ ...p, card_color: e.target.value }))}
-                    className="h-7 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 cursor-pointer"
+                    className="nb-input h-7 w-9 p-0.5 cursor-pointer"
                   />
                 </div>
                 <p className="text-[11px] text-[var(--muted)]">
-                  Tickets assigned to you get a subtle tint in this color. Click Save Preferences to persist.
+                  Tickets assigned to you get a bold left stripe and subtle tint in this color. Click Save Preferences to persist.
                 </p>
               </div>
 
@@ -778,7 +806,7 @@ export function SettingsClient({
                     setSavingProfile(false);
                   }
                 }}
-                className="mt-2 px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
+                className="nb-btn-sm mt-2 px-4 py-2 bg-[var(--primary)] text-[var(--primary-fg)] disabled:opacity-50"
               >
                 {savingProfile ? "Saving..." : "Save Preferences"}
               </button>
@@ -786,15 +814,17 @@ export function SettingsClient({
           </div>
 
           {/* Telegram Diagnostics, Chat Auto-Discovery & Webhook Registration */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-3.5 space-y-3 text-xs">
+          <div className="nb-well p-3.5 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-semibold">Telegram Bot Setup &amp; Diagnostics</div>
+              <div className="font-display font-extrabold">
+                Telegram Bot Setup &amp; Diagnostics
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={loadingDiag}
                   onClick={handleCheckBotStatus}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                  className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface)] px-2.5 py-1.5 disabled:opacity-50"
                 >
                   {loadingDiag ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -807,7 +837,7 @@ export function SettingsClient({
                   type="button"
                   disabled={syncingBot}
                   onClick={() => void handleSyncFromBot()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                  className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface)] px-2.5 py-1.5 disabled:opacity-50"
                 >
                   {syncingBot ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -820,7 +850,7 @@ export function SettingsClient({
                   type="button"
                   disabled={registeringWebhook}
                   onClick={handleRegisterWebhook}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 font-semibold text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50"
+                  className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--primary)] px-2.5 py-1.5 text-[var(--primary-fg)] disabled:opacity-50"
                 >
                   {registeringWebhook && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Register Webhook (HTTPS)
@@ -829,52 +859,54 @@ export function SettingsClient({
             </div>
 
             {tgDiag && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className="nb-card-sm grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] p-3">
                 <div className="flex items-start gap-2">
                   {tgDiag.botInfo ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
+                    <CheckCircle2 className="h-4 w-4 text-[var(--success)] shrink-0 mt-0.5" />
                   ) : (
-                    <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />
+                    <AlertCircle className="h-4 w-4 text-[var(--danger)] shrink-0 mt-0.5" />
                   )}
                   <div>
-                    <div className="font-semibold">
+                    <div className="font-extrabold">
                       Bot Token:{" "}
                       {tgDiag.botInfo ? `@${tgDiag.botInfo.username} (Connected)` : "Invalid / Missing"}
                     </div>
                     {tgDiag.botError && (
-                      <div className="text-red-500">{tgDiag.botError}</div>
+                      <div className="text-[var(--danger)] font-semibold">{tgDiag.botError}</div>
                     )}
                   </div>
                 </div>
 
                 <div className="flex items-start gap-2">
                   {tgDiag.webhookUrl ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
+                    <CheckCircle2 className="h-4 w-4 text-[var(--success)] shrink-0 mt-0.5" />
                   ) : (
-                    <AlertCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                    <AlertCircle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" />
                   )}
                   <div className="min-w-0">
-                    <div className="font-semibold">
+                    <div className="font-extrabold">
                       Webhook: {tgDiag.webhookUrl ? "Registered" : "Not Registered (Local Sync Mode)"}
                     </div>
                     <div className="text-[var(--muted)] truncate">
                       {tgDiag.webhookUrl || "Use 'Fetch Recent Bot Chats' locally until deployed to HTTPS"}
                     </div>
                     {tgDiag.webhookLastError && (
-                      <div className="text-red-500">Telegram error: {tgDiag.webhookLastError}</div>
+                      <div className="text-[var(--danger)] font-semibold">
+                        Telegram error: {tgDiag.webhookLastError}
+                      </div>
                     )}
                   </div>
                 </div>
 
                 <div className="text-[var(--muted)]">
                   Webhook Secret:{" "}
-                  <span className="font-medium text-[var(--fg)]">
+                  <span className="font-bold text-[var(--fg)]">
                     {tgDiag.webhookSecretConfigured ? "Configured" : "Not set (optional locally)"}
                   </span>
                 </div>
                 <div className="text-[var(--muted)]">
                   App URL:{" "}
-                  <span className="font-medium text-[var(--fg)]">{tgDiag.appUrl}</span>
+                  <span className="font-mono font-bold text-[var(--fg)]">{tgDiag.appUrl}</span>
                   {!tgDiag.isPublicHttpsUrl && " (local — button links hidden until HTTPS)"}
                 </div>
               </div>
@@ -882,19 +914,19 @@ export function SettingsClient({
 
             {detectedChats.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-[var(--muted)]">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                   Recent Chats Messaged Your Bot ({detectedChats.length}):
                 </div>
                 <div className="space-y-1.5">
                   {detectedChats.map((chat) => (
                     <div
                       key={chat.chatId}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                      className="nb-card-sm flex flex-wrap items-center justify-between gap-2 px-3 py-2"
                     >
                       <div className="min-w-0">
-                        <span className="font-semibold">{chat.title}</span>{" "}
+                        <span className="font-extrabold">{chat.title}</span>{" "}
                         <span className="text-[11px] text-[var(--muted)]">
-                          ({chat.chatType} · ID: <code>{chat.chatId}</code>)
+                          ({chat.chatType} · ID: <code className="font-mono">{chat.chatId}</code>)
                         </span>
                         {chat.text && (
                           <div className="text-[11px] text-[var(--muted)] truncate">
@@ -915,7 +947,7 @@ export function SettingsClient({
                             router.refresh();
                             showToast(`Saved personal Chat ID (${chat.chatId})`);
                           }}
-                          className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+                          className="nb-btn-sm bg-[var(--surface-2)] px-2.5 py-1 text-[11px]"
                         >
                           Use for Personal
                         </button>
@@ -928,7 +960,7 @@ export function SettingsClient({
                               router.refresh();
                               showToast(`Saved group Chat ID (${chat.chatId})`);
                             }}
-                            className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--primary-fg)]"
+                            className="nb-btn-sm bg-[var(--primary)] px-2.5 py-1 text-[11px] text-[var(--primary-fg)]"
                           >
                             Use as Group Chat
                           </button>
@@ -943,13 +975,17 @@ export function SettingsClient({
         </section>
 
         {/* 3. Group Members & Shared Telegram Chat */}
-        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <UserPlus className="h-4 w-4 text-[var(--primary)]" />
-            <h2 className="text-sm font-semibold">Group Members &amp; Shared Chat</h2>
+        <section className="nb-card p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2 pb-3 border-b-2 border-[var(--border)]">
+            <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+              <UserPlus className="h-4 w-4" />
+            </span>
+            <h2 className="font-display text-sm font-extrabold">
+              Group Members &amp; Shared Chat
+            </h2>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             {membersList.map((m) => {
               const savedHandle = m.profile?.telegram_username ?? "";
               const draftHandle =
@@ -959,21 +995,18 @@ export function SettingsClient({
               const memberColor = m.profile ? getUserCardColor(m.profile) : "#6366f1";
               const isCustomColor = Boolean(m.profile?.notification_prefs?.card_color);
               return (
-                <div
-                  key={m.user_id}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 space-y-2"
-                >
+                <div key={m.user_id} className="nb-well p-3 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                      <div className="font-extrabold flex flex-wrap items-center gap-1.5">
                         <span
-                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          className="h-3 w-3 rounded-[3px] border border-black shrink-0"
                           style={{ backgroundColor: memberColor }}
                           title={isCustomColor ? `Custom tint: ${memberColor}` : `Auto tint: ${memberColor}`}
                         />
                         <span>{m.profile?.display_name}</span>
                         {savedHandle && (
-                          <span className="text-[11px] font-medium text-[var(--primary)]">
+                          <span className="text-[11px] font-bold text-[var(--primary)]">
                             @{savedHandle}
                           </span>
                         )}
@@ -982,14 +1015,14 @@ export function SettingsClient({
                         {m.profile?.email}
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[10px] uppercase shrink-0">
+                    <span className="nb-badge px-2 py-0.5 bg-[var(--surface)] text-[10px] font-mono uppercase shrink-0">
                       {m.role}
                     </span>
                   </div>
 
                   {isGroupAdmin && (
                     <>
-                      <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--border)]/60">
+                      <div className="flex items-center gap-1.5 pt-2 border-t-2 border-[var(--border-subtle)]">
                         <input
                           type="text"
                           value={draftHandle}
@@ -1000,7 +1033,7 @@ export function SettingsClient({
                             }))
                           }
                           placeholder="Telegram @username (for group pings)"
-                          className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+                          className="nb-input flex-1 min-w-0 px-2.5 py-1 text-[11px]"
                         />
                         <button
                           type="button"
@@ -1044,14 +1077,16 @@ export function SettingsClient({
                               setSavingMemberHandleId(null);
                             }
                           }}
-                          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                          className="nb-btn-sm bg-[var(--surface)] px-2.5 py-1 text-[11px] disabled:opacity-50"
                         >
                           {savingMemberHandleId === m.user_id ? "Saving..." : "Save @"}
                         </button>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <span className="text-[10px] text-[var(--muted)] mr-0.5">Card tint:</span>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] mr-0.5">
+                          Card tint:
+                        </span>
                         {USER_COLOR_PALETTE.slice(0, 6).map((hex) => (
                           <button
                             key={hex}
@@ -1087,10 +1122,10 @@ export function SettingsClient({
                                 setSavingMemberColorId(null);
                               }
                             }}
-                            className={`h-4 w-4 rounded-full border transition ${
+                            className={`h-4.5 w-4.5 rounded-[3px] border-2 border-[var(--border)] transition ${
                               memberColor.toLowerCase() === hex.toLowerCase()
-                                ? "border-[var(--fg)] scale-110"
-                                : "border-transparent opacity-75 hover:opacity-100"
+                                ? "ring-2 ring-[var(--fg)] scale-110"
+                                : "opacity-80 hover:opacity-100"
                             }`}
                           />
                         ))}
@@ -1127,7 +1162,7 @@ export function SettingsClient({
                               setSavingMemberColorId(null);
                             }
                           }}
-                          className="h-5 w-6 rounded border border-[var(--border)] bg-[var(--surface)] p-0 cursor-pointer"
+                          className="nb-input h-5.5 w-7 p-0 cursor-pointer"
                         />
                         {isCustomColor && (
                           <button
@@ -1161,7 +1196,7 @@ export function SettingsClient({
                                 setSavingMemberColorId(null);
                               }
                             }}
-                            className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+                            className="nb-btn-sm text-[10px] px-1.5 py-0.5 bg-[var(--surface)]"
                           >
                             Auto
                           </button>
@@ -1175,14 +1210,16 @@ export function SettingsClient({
           </div>
 
           {isGroupAdmin && (
-            <div className="space-y-3 pt-2 border-t border-[var(--border)] text-xs">
+            <div className="space-y-3 pt-3 border-t-2 border-[var(--border)] text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-semibold text-[var(--muted)]">Add / Create Teammate</div>
-                <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 text-[11px]">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                  Add / Create Teammate
+                </div>
+                <div className="inline-flex rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] p-0.5 text-[11px]">
                   <button
                     type="button"
                     onClick={() => setMemberMode("create")}
-                    className={`px-2.5 py-1 rounded-md font-medium ${
+                    className={`px-2.5 py-1 rounded-[3px] font-bold ${
                       memberMode === "create"
                         ? "bg-[var(--primary)] text-[var(--primary-fg)]"
                         : "text-[var(--muted)]"
@@ -1193,7 +1230,7 @@ export function SettingsClient({
                   <button
                     type="button"
                     onClick={() => setMemberMode("existing")}
-                    className={`px-2.5 py-1 rounded-md font-medium ${
+                    className={`px-2.5 py-1 rounded-[3px] font-bold ${
                       memberMode === "existing"
                         ? "bg-[var(--primary)] text-[var(--primary-fg)]"
                         : "text-[var(--muted)]"
@@ -1248,7 +1285,7 @@ export function SettingsClient({
                     value={inviteDisplayName}
                     onChange={(e) => setInviteDisplayName(e.target.value)}
                     placeholder="Display Name (e.g., Editor)"
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2"
                   />
                   <input
                     type="email"
@@ -1256,7 +1293,7 @@ export function SettingsClient({
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
                     placeholder="Email address"
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2"
                   />
                   <input
                     type="password"
@@ -1265,19 +1302,19 @@ export function SettingsClient({
                     value={invitePassword}
                     onChange={(e) => setInvitePassword(e.target.value)}
                     placeholder="Password (min 6 chars)"
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2"
                   />
                   <input
                     type="text"
                     value={inviteTgUsername}
                     onChange={(e) => setInviteTgUsername(e.target.value)}
                     placeholder="Telegram @username"
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2"
                   />
                   <select
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2 font-bold"
                   >
                     <option value="member">Member</option>
                     <option value="admin">Admin</option>
@@ -1285,7 +1322,7 @@ export function SettingsClient({
                   <button
                     type="submit"
                     disabled={memberSubmitting}
-                    className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
+                    className="nb-btn-sm px-4 py-2 bg-[var(--primary)] text-[var(--primary-fg)] disabled:opacity-50"
                   >
                     {memberSubmitting ? "Creating..." : "Create User"}
                   </button>
@@ -1324,19 +1361,19 @@ export function SettingsClient({
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
                     placeholder="Existing user email (added in Supabase Auth)"
-                    className="flex-1 min-w-[200px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input flex-1 min-w-[200px] px-3 py-2"
                   />
                   <input
                     type="text"
                     value={inviteTgUsername}
                     onChange={(e) => setInviteTgUsername(e.target.value)}
                     placeholder="Telegram @username (optional)"
-                    className="w-48 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input w-48 px-3 py-2"
                   />
                   <select
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as "member" | "admin")}
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                    className="nb-input px-3 py-2 font-bold"
                   >
                     <option value="member">Member</option>
                     <option value="admin">Admin</option>
@@ -1344,7 +1381,7 @@ export function SettingsClient({
                   <button
                     type="submit"
                     disabled={memberSubmitting}
-                    className="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold disabled:opacity-50"
+                    className="nb-btn-sm px-4 py-2 bg-[var(--primary)] text-[var(--primary-fg)] disabled:opacity-50"
                   >
                     {memberSubmitting ? "Adding..." : "Add to Group"}
                   </button>
@@ -1367,9 +1404,9 @@ export function SettingsClient({
                 );
               }
             }}
-            className="space-y-2 pt-3 border-t border-[var(--border)] text-xs"
+            className="space-y-2 pt-3 border-t-2 border-[var(--border)] text-xs"
           >
-            <div className="font-medium text-[var(--muted)]">
+            <div className="text-[11px] font-bold text-[var(--muted)]">
               Shared Team Telegram Group Chat (receives ALL ticket creations, assignments, moves &amp; comments)
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1378,13 +1415,13 @@ export function SettingsClient({
                 value={groupTgChatId}
                 onChange={(e) => setGroupTgChatId(e.target.value)}
                 placeholder="Shared Telegram Group Chat ID (e.g., -5586942512)"
-                className="flex-1 min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                className="nb-input flex-1 min-w-[220px] px-3 py-2 font-mono"
               />
               <button
                 type="button"
                 disabled={syncingBot}
                 onClick={() => void handleSyncFromBot(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                className="nb-btn-sm inline-flex items-center gap-1.5 px-3 py-2 bg-[var(--surface-2)] disabled:opacity-50"
               >
                 {syncingBot ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1409,7 +1446,7 @@ export function SettingsClient({
                       setTestingGroup(false);
                     }
                   }}
-                  className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--primary)] disabled:opacity-50"
+                  className="nb-btn-sm px-3 py-2 bg-[var(--surface-2)] disabled:opacity-50"
                 >
                   {testingGroup ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1420,7 +1457,7 @@ export function SettingsClient({
               )}
               <button
                 type="submit"
-                className="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold hover:opacity-90"
+                className="nb-btn-sm px-3.5 py-2 bg-[var(--primary)] text-[var(--primary-fg)]"
               >
                 Save Group Telegram
               </button>
@@ -1429,16 +1466,20 @@ export function SettingsClient({
         </section>
 
         {/* 4. Categories, Labels, Templates & Storage Quota */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-            <div className="flex items-center gap-2">
-              <FolderKanban className="h-4 w-4 text-[var(--primary)]" />
-              <h2 className="text-sm font-semibold">Categories, Labels &amp; Card Templates</h2>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <section className="nb-card p-4 sm:p-5 space-y-4">
+            <div className="flex items-center gap-2 pb-3 border-b-2 border-[var(--border)]">
+              <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+                <FolderKanban className="h-4 w-4" />
+              </span>
+              <h2 className="font-display text-sm font-extrabold">
+                Categories, Labels &amp; Card Templates
+              </h2>
             </div>
 
             {/* Categories */}
             <div className="space-y-2">
-              <div className="text-xs font-semibold text-[var(--muted)]">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Categories ({categoriesList.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -1450,15 +1491,13 @@ export function SettingsClient({
                 {categoriesList.map((cat) => (
                   <span
                     key={cat.id}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-base)] border-2 border-[var(--border)] text-xs font-extrabold text-[var(--fg)]"
                     style={{
-                      backgroundColor: `${cat.color}22`,
-                      color: cat.color,
-                      border: `1px solid ${cat.color}55`,
+                      backgroundColor: `color-mix(in srgb, ${cat.color} 24%, var(--surface))`,
                     }}
                   >
                     <span
-                      className="h-2 w-2 rounded-full"
+                      className="h-2.5 w-2.5 rounded-[2px] border border-black"
                       style={{ backgroundColor: cat.color }}
                     />
                     {cat.name}
@@ -1468,7 +1507,7 @@ export function SettingsClient({
                       title={`Delete category "${cat.name}"`}
                       aria-label={`Delete category ${cat.name}`}
                       onClick={() => void handleDeleteTaxonomy("category", cat.id, cat.name)}
-                      className="opacity-70 hover:opacity-100 disabled:opacity-40"
+                      className="opacity-70 hover:opacity-100 hover:text-[var(--danger)] disabled:opacity-40"
                     >
                       {deletingTagKey === `category:${cat.id}` ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -1506,17 +1545,17 @@ export function SettingsClient({
                   value={catName}
                   onChange={(e) => setCatName(e.target.value)}
                   placeholder="Category (e.g., Tutorial, Sponsorship, Podcast)"
-                  className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  className="nb-input flex-1 px-3 py-2"
                 />
                 <input
                   type="color"
                   value={catColor}
                   onChange={(e) => setCatColor(e.target.value)}
-                  className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
+                  className="nb-input h-9 w-11 p-1 cursor-pointer"
                 />
                 <button
                   type="submit"
-                  className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                  className="nb-btn-sm px-3 py-2 bg-[var(--primary)] text-[var(--primary-fg)]"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -1524,8 +1563,8 @@ export function SettingsClient({
             </div>
 
             {/* Labels */}
-            <div className="space-y-2 pt-3 border-t border-[var(--border)]">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+            <div className="space-y-2 pt-3 border-t-2 border-[var(--border)]">
+              <div className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 <Tag className="h-3.5 w-3.5" />
                 Labels ({labelsList.length})
               </div>
@@ -1538,11 +1577,9 @@ export function SettingsClient({
                 {labelsList.map((lb) => (
                   <span
                     key={lb.id}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-base)] border-2 border-[var(--border)] text-xs font-extrabold text-[var(--fg)]"
                     style={{
-                      backgroundColor: `${lb.color}22`,
-                      color: lb.color,
-                      border: `1px solid ${lb.color}55`,
+                      backgroundColor: `color-mix(in srgb, ${lb.color} 24%, var(--surface))`,
                     }}
                   >
                     {lb.name}
@@ -1552,7 +1589,7 @@ export function SettingsClient({
                       title={`Delete label "${lb.name}"`}
                       aria-label={`Delete label ${lb.name}`}
                       onClick={() => void handleDeleteTaxonomy("label", lb.id, lb.name)}
-                      className="opacity-70 hover:opacity-100 disabled:opacity-40"
+                      className="opacity-70 hover:opacity-100 hover:text-[var(--danger)] disabled:opacity-40"
                     >
                       {deletingTagKey === `label:${lb.id}` ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -1590,17 +1627,17 @@ export function SettingsClient({
                   value={labelName}
                   onChange={(e) => setLabelName(e.target.value)}
                   placeholder="Label (e.g., IG Reel, YT Short)"
-                  className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                  className="nb-input flex-1 px-3 py-2"
                 />
                 <input
                   type="color"
                   value={labelColor}
                   onChange={(e) => setLabelColor(e.target.value)}
-                  className="h-9 w-11 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-1"
+                  className="nb-input h-9 w-11 p-1 cursor-pointer"
                 />
                 <button
                   type="submit"
-                  className="px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-semibold"
+                  className="nb-btn-sm px-3 py-2 bg-[var(--primary)] text-[var(--primary-fg)]"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -1608,23 +1645,23 @@ export function SettingsClient({
             </div>
 
             {boards.length > 0 && (
-              <div className="space-y-3 pt-3 border-t border-[var(--border)] text-xs">
-                <div className="font-semibold text-[var(--muted)]">
-                  Card Templates ({templatesList.length} saved) — or manage directly inside any Board&apos;s Templates modal
+              <div className="space-y-3 pt-3 border-t-2 border-[var(--border)] text-xs">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                  Card Templates ({templatesList.length} saved) — or manage inside any Board&apos;s Templates modal
                 </div>
 
                 {templatesList.length > 0 && (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {templatesList.map((tpl) => {
                       const bName = boards.find((b) => b.id === tpl.board_id)?.name ?? "Board";
                       return (
                         <div
                           key={tpl.id}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                          className="nb-well flex items-center justify-between gap-2 px-3 py-2"
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold truncate">{tpl.name}</div>
-                            <div className="text-[11px] text-[var(--muted)]">
+                            <div className="font-extrabold truncate">{tpl.name}</div>
+                            <div className="font-mono text-[11px] text-[var(--muted)]">
                               {bName} · {tpl.default_copy_fields.length} copy field(s) ·{" "}
                               {tpl.default_checklists.length} checklist(s)
                             </div>
@@ -1643,7 +1680,7 @@ export function SettingsClient({
                                 );
                               }
                             }}
-                            className="p-1.5 rounded-lg text-[var(--muted)] hover:text-red-500"
+                            className="p-1.5 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)]"
                             title="Delete template"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -1711,7 +1748,7 @@ export function SettingsClient({
                     <select
                       value={tplBoardId}
                       onChange={(e) => setTplBoardId(e.target.value)}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2"
+                      className="nb-input px-2.5 py-2 font-bold"
                     >
                       {boards.map((b) => (
                         <option key={b.id} value={b.id}>
@@ -1725,7 +1762,7 @@ export function SettingsClient({
                       value={tplName}
                       onChange={(e) => setTplName(e.target.value)}
                       placeholder="Template Name (e.g., Instagram Reel)"
-                      className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2"
+                      className="nb-input flex-1 px-3 py-2"
                     />
                   </div>
                   <textarea
@@ -1733,23 +1770,23 @@ export function SettingsClient({
                     value={tplDesc}
                     onChange={(e) => setTplDesc(e.target.value)}
                     placeholder="Default description / brief notes (optional)"
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                    className="nb-input w-full p-2.5 text-[11px]"
                   />
                   <textarea
                     rows={3}
                     value={tplFieldsRaw}
                     onChange={(e) => setTplFieldsRaw(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                    className="nb-input w-full p-2.5 text-[11px] font-mono"
                   />
                   <textarea
                     rows={3}
                     value={tplCheckRaw}
                     onChange={(e) => setTplCheckRaw(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-[11px]"
+                    className="nb-input w-full p-2.5 text-[11px]"
                   />
                   <button
                     type="submit"
-                    className="px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] font-semibold hover:border-[var(--primary)]"
+                    className="nb-btn-sm px-3.5 py-2 bg-[var(--surface-2)]"
                   >
                     Save Card Template
                   </button>
@@ -1759,24 +1796,28 @@ export function SettingsClient({
           </section>
 
           {/* Storage Usage Meter */}
-          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 space-y-4">
-            <div className="flex items-center gap-2">
-              <HardDrive className="h-4 w-4 text-[var(--primary)]" />
-              <h2 className="text-sm font-semibold">Supabase Storage Quota (1 GB Free Tier)</h2>
+          <section className="nb-card p-4 sm:p-5 space-y-4">
+            <div className="flex items-center gap-2 pb-3 border-b-2 border-[var(--border)]">
+              <span className="h-7 w-7 rounded-[4px] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center">
+                <HardDrive className="h-4 w-4" />
+              </span>
+              <h2 className="font-display text-sm font-extrabold">
+                Supabase Storage Quota (1 GB Free Tier)
+              </h2>
             </div>
 
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between font-medium">
+            <div className="space-y-2.5 text-xs">
+              <div className="flex justify-between font-mono font-extrabold">
                 <span>{formatBytes(storageBytesUsed)} used</span>
                 <span className="text-[var(--muted)]">1.00 GB limit ({storagePct}%)</span>
               </div>
-              <div className="h-3 rounded-full bg-[var(--surface-2)] border border-[var(--border)] overflow-hidden">
+              <div className="h-4 rounded-[var(--radius-base)] bg-[var(--surface-2)] border-2 border-[var(--border)] overflow-hidden">
                 <div
-                  className="h-full bg-[var(--primary)] transition-all"
+                  className="h-full bg-[var(--primary)] border-r-2 border-[var(--border)] transition-all"
                   style={{ width: `${storagePct}%` }}
                 />
               </div>
-              <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+              <p className="text-[11px] font-medium text-[var(--muted)] leading-relaxed">
                 Keep thumbnails, carousel slides, and scripts (&lt;50 MB) inside Supabase Storage, and link raw 4K footage via Google Drive / Frame.io in the card Links section.
               </p>
             </div>

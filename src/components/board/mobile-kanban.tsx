@@ -27,6 +27,7 @@ interface MobileKanbanProps {
   swimlanes: Swimlane[];
   cards: CardFull[];
   templateCount?: number;
+  showCardPreviews?: boolean;
   onOpenCard: (cardId: string) => void;
   onMoveCard: (
     cardId: string,
@@ -47,6 +48,7 @@ export function MobileKanban({
   swimlanes,
   cards,
   templateCount = 0,
+  showCardPreviews = true,
   onOpenCard,
   onMoveCard,
   onQuickAddCard,
@@ -141,7 +143,7 @@ export function MobileKanban({
     <div className="space-y-3">
       {/* Mode Toggle + Column Pill Bar (NO horizontal board scrolling!) */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto hide-scrollbar flex-1 py-0.5">
+        <div className="flex items-center gap-1.5 overflow-x-auto hide-scrollbar flex-1 py-1 px-0.5">
           {!stackAll &&
             columns.map((col) => {
               const count = cards.filter((c) => c.column_id === col.id).length;
@@ -151,20 +153,21 @@ export function MobileKanban({
                   key={col.id}
                   type="button"
                   onClick={() => setSelectedColumnId(col.id)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border transition ${
+                  className={`px-3 py-1.5 rounded-[var(--radius-base)] text-xs font-extrabold whitespace-nowrap border-2 border-[var(--border)] transition ${
                     active
-                      ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
-                      : "bg-[var(--surface)] border-[var(--border)] text-[var(--muted)]"
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface)] text-[var(--fg)]"
                   }`}
                 >
                   {col.is_done_column ? "✓ " : ""}
-                  {col.name} ({count})
+                  {col.name}{" "}
+                  <span className="font-mono text-[11px] opacity-80">({count})</span>
                 </button>
               );
             })}
           {stackAll && (
-            <span className="text-xs font-semibold text-[var(--muted)] px-1">
-              All Columns (Vertical Stack)
+            <span className="text-xs font-extrabold uppercase tracking-wider text-[var(--muted)] px-1">
+              All Columns (Stack)
             </span>
           )}
         </div>
@@ -172,21 +175,21 @@ export function MobileKanban({
         <button
           type="button"
           onClick={() => setStackAll((s) => !s)}
-          className="shrink-0 inline-flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium"
+          className="nb-btn-sm shrink-0 inline-flex items-center gap-1 bg-[var(--surface)] px-2.5 py-1.5 text-xs"
         >
           <Layers className="h-3.5 w-3.5" />
-          <span>{stackAll ? "Pill Focus" : "Stack"}</span>
+          <span>{stackAll ? "Tabs" : "Stack"}</span>
         </button>
       </div>
 
       {/* Active Column Done-Status / Archive Bar */}
       {!stackAll && activeCol && (onToggleColumnDone || finishedVisibleCards.length > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px]">
+        <div className="nb-card-sm flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11px]">
           {onToggleColumnDone ? (
             <button
               type="button"
               onClick={() => void onToggleColumnDone(activeCol.id, !activeCol.is_done_column)}
-              className={`inline-flex items-center gap-1 font-semibold ${
+              className={`inline-flex items-center gap-1 font-extrabold ${
                 activeCol.is_done_column ? "text-[var(--success)]" : "text-[var(--muted)]"
               }`}
             >
@@ -194,7 +197,7 @@ export function MobileKanban({
               {activeCol.is_done_column ? "Done column (auto-archives in 7d)" : "Mark as Done column"}
             </button>
           ) : (
-            <span className="text-[var(--muted)]">
+            <span className="font-bold text-[var(--muted)]">
               {activeCol.is_done_column ? "Done column" : activeCol.name}
             </span>
           )}
@@ -204,14 +207,14 @@ export function MobileKanban({
               <button
                 type="button"
                 onClick={() => void onArchiveFinishedColumn(activeCol.id)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] px-2 py-0.5 font-medium text-[var(--fg)]"
+                className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface-2)] px-2 py-0.5 text-[11px]"
               >
                 <Archive className="h-3 w-3" /> Archive ({finishedVisibleCards.length})
               </button>
             )}
             <Link
               href={`/archive?group=${groupId}&board=${boardId}`}
-              className="text-[var(--primary)] font-medium hover:underline"
+              className="text-[var(--primary)] font-extrabold hover:underline"
             >
               View Archive
             </Link>
@@ -221,9 +224,9 @@ export function MobileKanban({
 
       {/* Single-Column Focus Feed OR Vertical Stack */}
       {!stackAll ? (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {visibleCards.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-[var(--border)] p-8 text-center text-xs text-[var(--muted)]">
+            <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)]/70 p-8 text-center text-xs font-bold text-[var(--muted)]">
               No tickets in {columnMap.get(activeColId)?.name ?? "this column"}.
             </div>
           ) : (
@@ -236,6 +239,7 @@ export function MobileKanban({
                   swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                   isMobile
                   isFinished={false}
+                  showImagePreview={showCardPreviews}
                   onOpenCard={onOpenCard}
                   onOpenMobileMove={openMoveSheet}
                   onToggleFinished={
@@ -252,7 +256,7 @@ export function MobileKanban({
                     <button
                       type="button"
                       onClick={() => toggleSection(`focus:${activeColId}`)}
-                      className="w-full flex items-center justify-between rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--muted)]"
+                      className="w-full flex items-center justify-between rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-bold text-[var(--fg)]"
                     >
                       <span className="inline-flex items-center gap-1.5">
                         {foldedSections[`focus:${activeColId}`] ? (
@@ -263,7 +267,7 @@ export function MobileKanban({
                         <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
                         <span>{finishedVisibleCards.length} finished ticket(s)</span>
                       </span>
-                      <span className="text-[11px]">
+                      <span className="font-mono text-[11px] uppercase">
                         {foldedSections[`focus:${activeColId}`] ? "Show" : "Hide"}
                       </span>
                     </button>
@@ -278,6 +282,7 @@ export function MobileKanban({
                         swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                         isMobile
                         isFinished
+                        showImagePreview={showCardPreviews}
                         onOpenCard={onOpenCard}
                         onOpenMobileMove={openMoveSheet}
                         onToggleFinished={
@@ -295,30 +300,27 @@ export function MobileKanban({
           {activeColId && (
             <div className="pt-1">
               {addingHere ? (
-                <form
-                  onSubmit={handleQuickCreate}
-                  className="rounded-xl border border-[var(--primary)] bg-[var(--surface)] p-3 space-y-2"
-                >
+                <form onSubmit={handleQuickCreate} className="nb-card p-3 space-y-2.5">
                   <input
                     type="text"
                     autoFocus
                     value={quickTitle}
                     onChange={(e) => setQuickTitle(e.target.value)}
                     placeholder={`New ticket in ${columnMap.get(activeColId)?.name}...`}
-                    className="w-full rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm"
+                    className="nb-input w-full px-3 py-2 text-sm"
                   />
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setAddingHere(false)}
-                      className="px-3 py-1.5 text-xs text-[var(--muted)]"
+                      className="nb-btn-sm px-3 py-1.5 bg-[var(--surface-2)] text-xs"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={busy}
-                      className="px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-50"
+                      className="nb-btn-sm px-3.5 py-1.5 bg-[var(--primary)] text-[var(--primary-fg)] text-xs disabled:opacity-50"
                     >
                       {busy ? "Adding..." : "Add Ticket"}
                     </button>
@@ -329,7 +331,7 @@ export function MobileKanban({
                   <button
                     type="button"
                     onClick={() => setAddingHere(true)}
-                    className="flex-1 rounded-xl border border-dashed border-[var(--border)] py-2.5 text-xs font-medium text-[var(--muted)] flex items-center justify-center gap-1.5"
+                    className="flex-1 rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] py-2.5 text-xs font-extrabold text-[var(--fg)] flex items-center justify-center gap-1.5"
                   >
                     <Plus className="h-3.5 w-3.5" /> Add Ticket to{" "}
                     {columnMap.get(activeColId)?.name}
@@ -338,7 +340,7 @@ export function MobileKanban({
                     <button
                       type="button"
                       onClick={onOpenTemplates}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs font-medium text-[var(--fg)] flex items-center gap-1.5 shrink-0"
+                      className="nb-btn-sm bg-[var(--surface-2)] px-3 py-2.5 text-xs flex items-center gap-1.5 shrink-0"
                       title="Templates"
                     >
                       <LayoutTemplate className="h-3.5 w-3.5 text-[var(--primary)]" />
@@ -360,21 +362,22 @@ export function MobileKanban({
             const isFolded = Boolean(foldedSections[stackFoldKey]);
 
             return (
-              <section key={col.id} className="space-y-2">
-                <div className="flex items-center justify-between px-1">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] flex items-center gap-1.5">
+              <section key={col.id} className="space-y-2.5">
+                <div className="flex items-center justify-between px-1 pb-1 border-b-2 border-[var(--border)]">
+                  <div className="font-display text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5">
                     {col.is_done_column && (
                       <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
                     )}
                     <span>
-                      {col.name} ({colCards.length})
+                      {col.name}{" "}
+                      <span className="font-mono text-[var(--muted)]">({colCards.length})</span>
                     </span>
                   </div>
                   {finishedColCards.length > 0 && (
                     <button
                       type="button"
                       onClick={() => toggleSection(stackFoldKey)}
-                      className="text-[11px] font-medium text-[var(--muted)] hover:text-[var(--fg)]"
+                      className="text-[11px] font-bold text-[var(--primary)] hover:underline"
                     >
                       {isFolded
                         ? `Show ${finishedColCards.length} finished`
@@ -383,11 +386,11 @@ export function MobileKanban({
                   )}
                 </div>
                 {colCards.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-xs text-[var(--muted)]">
+                  <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)]/60 p-4 text-center text-xs font-bold text-[var(--muted)]">
                     Empty
                   </div>
                 ) : (
-                  <>
+                  <div className="space-y-2.5">
                     {activeColCards.map((card) => (
                       <CardSummary
                         key={card.id}
@@ -396,6 +399,7 @@ export function MobileKanban({
                         swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                         isMobile
                         isFinished={false}
+                        showImagePreview={showCardPreviews}
                         onOpenCard={onOpenCard}
                         onOpenMobileMove={openMoveSheet}
                       />
@@ -409,11 +413,12 @@ export function MobileKanban({
                           swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                           isMobile
                           isFinished
+                          showImagePreview={showCardPreviews}
                           onOpenCard={onOpenCard}
                           onOpenMobileMove={openMoveSheet}
                         />
                       ))}
-                  </>
+                  </div>
                 )}
               </section>
             );
@@ -424,22 +429,26 @@ export function MobileKanban({
       {/* Thumb-Friendly Quick-Move Bottom Sheet */}
       {movingCard && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-end"
+          className="fixed inset-0 z-50 bg-black/65 flex items-end"
           onClick={() => setMovingCard(null)}
         >
           <div
-            className="w-full rounded-t-3xl border-t border-[var(--border)] bg-[var(--surface)] p-4 pb-safe space-y-4 max-h-[85vh] overflow-y-auto"
+            className="w-full rounded-t-xl border-t-2 border-x-2 border-[var(--border)] bg-[var(--surface)] p-4 pb-safe space-y-4 max-h-[85vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between pb-2 border-b-2 border-[var(--border)]">
               <div className="min-w-0">
-                <div className="text-xs text-[var(--muted)]">Quick Move Ticket</div>
-                <div className="text-sm font-semibold truncate">{movingCard.title}</div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                  Quick Move Ticket
+                </div>
+                <div className="font-display text-sm font-extrabold truncate">
+                  {movingCard.title}
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setMovingCard(null)}
-                className="p-1.5 rounded-lg bg-[var(--surface-2)]"
+                className="nb-btn-sm p-1.5 bg-[var(--surface-2)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -447,13 +456,13 @@ export function MobileKanban({
 
             {boards.length > 1 && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                   Board
                 </div>
                 <select
                   value={targetBoardId}
                   onChange={(e) => void handleSelectTargetBoard(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs font-semibold"
+                  className="nb-input w-full px-3 py-2 text-xs font-bold"
                 >
                   {boards.map((b) => (
                     <option key={b.id} value={b.id}>
@@ -465,20 +474,20 @@ export function MobileKanban({
             )}
 
             <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Column
               </div>
               {loadingTargets ? (
-                <div className="flex items-center gap-1.5 py-2 text-xs text-[var(--muted)]">
+                <div className="flex items-center gap-1.5 py-2 text-xs font-medium text-[var(--muted)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
                   Loading columns...
                 </div>
               ) : targetBoardCols.length === 0 ? (
-                <div className="text-xs text-[var(--warning)] py-1">
+                <div className="text-xs font-bold text-[var(--warning)] py-1">
                   Target board has no columns yet.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-1.5">
+                <div className="grid grid-cols-1 gap-2">
                   {targetBoardCols.map((col) => {
                     const isCurrent = targetBoardId === boardId && movingCard.column_id === col.id;
                     return (
@@ -491,10 +500,10 @@ export function MobileKanban({
                             columnId: col.id,
                           })
                         }
-                        className={`w-full rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center justify-between border ${
+                        className={`nb-btn-sm w-full px-3.5 py-2.5 text-xs flex items-center justify-between ${
                           isCurrent
-                            ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
-                            : "bg-[var(--surface-2)] border-[var(--border)]"
+                            ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                            : "bg-[var(--surface-2)] text-[var(--fg)]"
                         }`}
                       >
                         <span>{col.name}</span>
@@ -508,17 +517,17 @@ export function MobileKanban({
 
             {targetBoardId === boardId && targetBoardLanes.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                   Swimlane
                 </div>
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => void handleMobileMove(movingCard.id, { swimlaneId: null })}
-                    className={`rounded-xl px-3 py-2 text-xs font-medium border ${
+                    className={`nb-btn-sm px-3 py-2 text-xs ${
                       movingCard.swimlane_id === null
-                        ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
-                        : "bg-[var(--surface-2)] border-[var(--border)]"
+                        ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                        : "bg-[var(--surface-2)] text-[var(--fg)]"
                     }`}
                   >
                     None
@@ -528,10 +537,10 @@ export function MobileKanban({
                       key={lane.id}
                       type="button"
                       onClick={() => void handleMobileMove(movingCard.id, { swimlaneId: lane.id })}
-                      className={`rounded-xl px-3 py-2 text-xs font-medium border truncate ${
+                      className={`nb-btn-sm px-3 py-2 text-xs truncate ${
                         movingCard.swimlane_id === lane.id
-                          ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]"
-                          : "bg-[var(--surface-2)] border-[var(--border)]"
+                          ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                          : "bg-[var(--surface-2)] text-[var(--fg)]"
                       }`}
                     >
                       {lane.name}
