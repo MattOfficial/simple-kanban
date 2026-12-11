@@ -29,9 +29,9 @@ function SignOutSubmitButton({
       className={className}
     >
       {pending ? (
-        <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
       ) : (
-        <LogOut className="h-4 w-4 shrink-0" />
+        <LogOut className="h-3.5 w-3.5 shrink-0" />
       )}
       {!iconOnly && (
         <span className={showLabelOnMobile ? "inline" : "hidden sm:inline"}>
@@ -53,7 +53,7 @@ export function SignOutButton({
   label = "Log out",
   showLabelOnMobile = false,
   iconOnly = false,
-  className = "inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs font-medium text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)] transition disabled:opacity-60",
+  className = "nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--surface-2)] px-2.5 py-1.5 text-xs text-[var(--fg)] disabled:opacity-60",
 }: SignOutButtonProps) {
   return (
     <form action={signOutAction}>

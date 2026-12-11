@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useState } from "react";
-import { Check, AlertCircle, X } from "lucide-react";
+import { AlertCircle, Check, Info, X } from "lucide-react";
 
 interface ToastMessage {
   id: string;
@@ -39,18 +39,31 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="pointer-events-auto flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm shadow-xl"
+            className="nb-card pointer-events-auto flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold"
           >
-            {t.tone === "error" ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-[var(--danger)]" />
-            ) : (
-              <Check className="h-4 w-4 shrink-0 text-[var(--success)]" />
-            )}
-            <span className="flex-1">{t.text}</span>
+            <span
+              className={`h-6 w-6 rounded-[4px] border-2 border-[var(--border)] flex items-center justify-center shrink-0 text-black ${
+                t.tone === "error"
+                  ? "bg-[var(--danger)]"
+                  : t.tone === "info"
+                    ? "bg-[var(--primary)]"
+                    : "bg-[var(--success)]"
+              }`}
+            >
+              {t.tone === "error" ? (
+                <AlertCircle className="h-3.5 w-3.5" />
+              ) : t.tone === "info" ? (
+                <Info className="h-3.5 w-3.5" />
+              ) : (
+                <Check className="h-3.5 w-3.5" />
+              )}
+            </span>
+            <span className="flex-1 leading-snug">{t.text}</span>
             <button
               type="button"
               onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-              className="text-[var(--muted)] hover:text-[var(--fg)]"
+              className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]"
+              aria-label="Dismiss notification"
             >
               <X className="h-3.5 w-3.5" />
             </button>

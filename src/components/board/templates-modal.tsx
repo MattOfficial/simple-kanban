@@ -20,6 +20,7 @@ import {
   updateTemplateAction,
 } from "@/app/actions/board-actions";
 import { useToast } from "@/components/ui/toast";
+import { getContrastTextColor } from "@/lib/member-colors";
 import type {
   CardTemplate,
   Category,
@@ -293,21 +294,23 @@ export function TemplatesModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-2 sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-2 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl overflow-hidden"
+        className="nb-panel w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2 min-w-0">
-            <LayoutTemplate className="h-4 w-4 text-[var(--primary)] shrink-0" />
+        <div className="flex items-center justify-between px-4 py-3 border-b-2 border-[var(--border)] bg-[var(--surface-2)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="h-8 w-8 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)] flex items-center justify-center shrink-0">
+              <LayoutTemplate className="h-4 w-4" />
+            </span>
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold truncate">
+              <h2 className="font-display text-sm font-extrabold truncate">
                 Card Templates · {boardName}
               </h2>
-              <p className="text-[11px] text-[var(--muted)] truncate">
+              <p className="text-[11px] font-medium text-[var(--muted)] truncate">
                 Create reusable card blueprints with categories, copy fields &amp; checklists, or launch tickets from them.
               </p>
             </div>
@@ -315,7 +318,7 @@ export function TemplatesModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--surface-2)] text-[var(--muted)]"
+            className="nb-btn-sm p-1.5 bg-[var(--surface)] text-[var(--fg)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -325,14 +328,14 @@ export function TemplatesModal({
           {/* Left: Existing templates list */}
           <div className="lg:col-span-5 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+              <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Saved Templates ({templates.length})
               </h3>
               {editingId && (
                 <button
                   type="button"
                   onClick={resetForm}
-                  className="text-xs font-medium text-[var(--primary)] hover:underline"
+                  className="text-xs font-extrabold text-[var(--primary)] hover:underline"
                 >
                   + New Template
                 </button>
@@ -340,10 +343,12 @@ export function TemplatesModal({
             </div>
 
             {templates.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--border)] p-6 text-center space-y-2">
-                <LayoutTemplate className="h-7 w-7 mx-auto text-[var(--muted)] opacity-60" />
-                <div className="text-xs font-medium">No templates on this board yet</div>
-                <p className="text-[11px] text-[var(--muted)]">
+              <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-6 text-center space-y-2">
+                <LayoutTemplate className="h-7 w-7 mx-auto text-[var(--muted)] opacity-70" />
+                <div className="font-display text-xs font-extrabold">
+                  No templates on this board yet
+                </div>
+                <p className="text-[11px] font-medium text-[var(--muted)]">
                   Create one on the right or open any card and click &ldquo;Save as Template&rdquo;.
                 </p>
               </div>
@@ -360,17 +365,19 @@ export function TemplatesModal({
                   return (
                     <div
                       key={tpl.id}
-                      className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
+                      className={`nb-card-sm p-3 space-y-2.5 transition-colors ${
                         editingId === tpl.id
-                          ? "border-[var(--primary)] bg-[var(--primary-soft)]/30"
-                          : "border-[var(--border)] bg-[var(--surface-2)]"
+                          ? "bg-[var(--primary-soft)]"
+                          : "bg-[var(--surface)]"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold truncate">{tpl.name}</div>
+                          <div className="font-display text-sm font-extrabold truncate">
+                            {tpl.name}
+                          </div>
                           {tpl.default_description && (
-                            <p className="text-[11px] text-[var(--muted)] line-clamp-2 mt-0.5">
+                            <p className="text-[11px] font-medium text-[var(--muted)] line-clamp-2 mt-0.5">
                               {tpl.default_description}
                             </p>
                           )}
@@ -379,7 +386,7 @@ export function TemplatesModal({
                           <button
                             type="button"
                             onClick={() => loadTemplateIntoEditor(tpl)}
-                            className="p-1.5 rounded-lg hover:bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--fg)]"
+                            className="p-1.5 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
                             title="Edit template"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
@@ -388,7 +395,7 @@ export function TemplatesModal({
                             type="button"
                             disabled={deletingId === tpl.id}
                             onClick={() => handleDeleteTemplate(tpl)}
-                            className="p-1.5 rounded-lg hover:bg-[var(--surface)] text-[var(--muted)] hover:text-red-500 disabled:opacity-50"
+                            className="p-1.5 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50"
                             title="Delete template"
                           >
                             {deletingId === tpl.id ? (
@@ -405,11 +412,9 @@ export function TemplatesModal({
                           {tplCategories.map((cat) => (
                             <span
                               key={cat.id}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                              className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--fg)]"
                               style={{
-                                backgroundColor: `${cat.color}22`,
-                                color: cat.color,
-                                border: `1px solid ${cat.color}44`,
+                                backgroundColor: `color-mix(in srgb, ${cat.color} 24%, var(--surface))`,
                               }}
                             >
                               <FolderKanban className="h-2.5 w-2.5" />
@@ -419,10 +424,9 @@ export function TemplatesModal({
                           {tplLabels.map((lb) => (
                             <span
                               key={lb.id}
-                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              className="rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--fg)]"
                               style={{
-                                backgroundColor: `${lb.color}22`,
-                                color: lb.color,
+                                backgroundColor: `color-mix(in srgb, ${lb.color} 24%, var(--surface))`,
                               }}
                             >
                               {lb.name}
@@ -431,8 +435,8 @@ export function TemplatesModal({
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border)]/70">
-                        <div className="flex items-center gap-3 text-[11px] text-[var(--muted)]">
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t-2 border-[var(--border-subtle)]">
+                        <div className="flex items-center gap-3 font-mono text-[11px] font-bold text-[var(--muted)]">
                           <span className="inline-flex items-center gap-1">
                             <Copy className="h-3 w-3" />
                             {tpl.default_copy_fields?.length ?? 0} fields
@@ -446,7 +450,7 @@ export function TemplatesModal({
                         <button
                           type="button"
                           onClick={() => onUseTemplate(tpl.id)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-1 text-xs font-semibold text-[var(--primary-fg)] hover:opacity-90"
+                          className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--primary)] px-2.5 py-1 text-xs text-[var(--primary-fg)]"
                         >
                           <Plus className="h-3 w-3" />
                           Create Card
@@ -462,15 +466,15 @@ export function TemplatesModal({
           {/* Right: Create or Edit template form */}
           <form
             onSubmit={handleSaveTemplate}
-            className="lg:col-span-7 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]/60 p-4 space-y-4"
+            className="lg:col-span-7 nb-well p-4 space-y-4"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b-2 border-[var(--border)]">
+              <h3 className="font-display text-sm font-extrabold">
                 {editingId ? "Edit Template Card" : "Create New Template Card"}
               </h3>
               {!editingId && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-[var(--muted)] inline-flex items-center gap-1">
+                  <span className="text-[11px] font-bold text-[var(--muted)] inline-flex items-center gap-1">
                     <Sparkles className="h-3 w-3" /> Presets:
                   </span>
                   {TEMPLATE_PRESETS.map((p) => (
@@ -478,7 +482,7 @@ export function TemplatesModal({
                       key={p.id}
                       type="button"
                       onClick={() => applyPreset(p.id)}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+                      className="nb-btn-sm bg-[var(--surface)] px-2 py-1 text-[11px]"
                     >
                       {p.label}
                     </button>
@@ -487,20 +491,22 @@ export function TemplatesModal({
               )}
             </div>
 
-            <div className="space-y-2 text-xs">
-              <label className="block font-semibold text-[var(--muted)]">Template Name</label>
+            <div className="space-y-1.5 text-xs">
+              <label className="block text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                Template Name
+              </label>
               <input
                 type="text"
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g., YouTube Video, Instagram Carousel, Sponsored Post"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+                className="nb-input w-full px-3 py-2 text-sm"
               />
             </div>
 
-            <div className="space-y-2 text-xs">
-              <label className="block font-semibold text-[var(--muted)]">
+            <div className="space-y-1.5 text-xs">
+              <label className="block text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Default Description / Brief Notes
               </label>
               <textarea
@@ -508,16 +514,19 @@ export function TemplatesModal({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Optional default notes copied into every card created from this template"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                className="nb-input w-full px-3 py-2"
               />
             </div>
 
             {/* Categories selector + quick inline create */}
             <div className="space-y-2 text-xs">
-              <div className="font-semibold text-[var(--muted)]">Default Categories</div>
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                Default Categories
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {categories.map((cat) => {
                   const selected = selectedCategoryIds.includes(cat.id);
+                  const activeInk = getContrastTextColor(cat.color);
                   return (
                     <button
                       key={cat.id}
@@ -529,20 +538,22 @@ export function TemplatesModal({
                             : [...prev, cat.id]
                         )
                       }
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium border transition-colors ${
+                      className={`inline-flex items-center gap-1.5 rounded-[var(--radius-base)] px-2.5 py-1 text-xs border-2 border-[var(--border)] transition font-bold ${
                         selected
-                          ? "ring-2 ring-[var(--primary)]/40 font-semibold"
-                          : "opacity-75 hover:opacity-100"
+                          ? "shadow-[var(--shadow-sm)]"
+                          : "opacity-80 hover:opacity-100 text-[var(--fg)]"
                       }`}
-                      style={{
-                        backgroundColor: `${cat.color}22`,
-                        color: cat.color,
-                        borderColor: `${cat.color}55`,
-                      }}
+                      style={
+                        selected
+                          ? { backgroundColor: cat.color, color: activeInk }
+                          : {
+                              backgroundColor: `color-mix(in srgb, ${cat.color} 18%, var(--surface))`,
+                            }
+                      }
                     >
                       <span
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: cat.color }}
+                        className="h-2 w-2 rounded-[2px] border border-black"
+                        style={{ backgroundColor: selected ? activeInk : cat.color }}
                       />
                       {cat.name}
                     </button>
@@ -566,19 +577,19 @@ export function TemplatesModal({
                     }
                   }}
                   placeholder="+ Quick new category..."
-                  className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                  className="nb-input flex-1 px-2.5 py-1.5 text-xs"
                 />
                 <input
                   type="color"
                   value={newCatColor}
                   onChange={(e) => setNewCatColor(e.target.value)}
-                  className="h-8 w-10 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5"
+                  className="nb-input h-8 w-10 p-0.5 cursor-pointer"
                 />
                 <button
                   type="button"
                   disabled={creatingCat || !newCatName.trim()}
                   onClick={handleAddCategory}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                  className="nb-btn-sm bg-[var(--surface)] px-2.5 py-1 text-xs disabled:opacity-50"
                 >
                   {creatingCat ? "Adding..." : "Add Category"}
                 </button>
@@ -587,10 +598,13 @@ export function TemplatesModal({
 
             {labels.length > 0 && (
               <div className="space-y-1.5 text-xs">
-                <div className="font-semibold text-[var(--muted)]">Default Labels</div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                  Default Labels
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {labels.map((lb) => {
                     const selected = selectedLabelIds.includes(lb.id);
+                    const activeInk = getContrastTextColor(lb.color);
                     return (
                       <button
                         key={lb.id}
@@ -602,14 +616,18 @@ export function TemplatesModal({
                               : [...prev, lb.id]
                           )
                         }
-                        className={`rounded-lg px-2.5 py-1 text-xs border ${
-                          selected ? "ring-2 ring-[var(--primary)]/40 font-semibold" : "opacity-75"
+                        className={`rounded-[var(--radius-base)] px-2.5 py-1 text-xs border-2 border-[var(--border)] font-bold ${
+                          selected
+                            ? "shadow-[var(--shadow-sm)]"
+                            : "opacity-80 text-[var(--fg)]"
                         }`}
-                        style={{
-                          backgroundColor: `${lb.color}22`,
-                          color: lb.color,
-                          borderColor: `${lb.color}55`,
-                        }}
+                        style={
+                          selected
+                            ? { backgroundColor: lb.color, color: activeInk }
+                            : {
+                                backgroundColor: `color-mix(in srgb, ${lb.color} 18%, var(--surface))`,
+                              }
+                        }
                       >
                         {lb.name}
                       </button>
@@ -621,7 +639,7 @@ export function TemplatesModal({
 
             {/* Structured Copy Fields Builder */}
             <div className="space-y-2 text-xs">
-              <div className="font-semibold text-[var(--muted)]">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Default 1-Click Copy Fields ({copyFields.length})
               </div>
               {copyFields.length > 0 && (
@@ -629,11 +647,11 @@ export function TemplatesModal({
                   {copyFields.map((cf, idx) => (
                     <div
                       key={`${cf.field_key}-${idx}`}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
+                      className="flex items-center justify-between gap-2 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
                     >
                       <div className="min-w-0">
-                        <span className="font-semibold">{cf.label}</span>
-                        <span className="ml-2 text-[10px] text-[var(--muted)]">
+                        <span className="font-bold">{cf.label}</span>
+                        <span className="ml-2 font-mono text-[10px] text-[var(--muted)]">
                           {cf.field_type}
                           {cf.char_limit ? ` · max ${cf.char_limit}` : ""}
                           {cf.default_value ? ` · "${cf.default_value.slice(0, 30)}"` : ""}
@@ -644,7 +662,7 @@ export function TemplatesModal({
                         onClick={() =>
                           setCopyFields((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        className="text-[var(--muted)] hover:text-red-500 p-1"
+                        className="text-[var(--muted)] hover:text-[var(--danger)] p-1"
                         title="Remove field"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -660,12 +678,12 @@ export function TemplatesModal({
                   value={newFieldLabel}
                   onChange={(e) => setNewFieldLabel(e.target.value)}
                   placeholder="Field label (e.g., Thumbnail Text)"
-                  className="sm:col-span-5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
+                  className="nb-input sm:col-span-5 px-2.5 py-1.5"
                 />
                 <select
                   value={newFieldType}
                   onChange={(e) => setNewFieldType(e.target.value as CopyFieldType)}
-                  className="sm:col-span-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"
+                  className="nb-input sm:col-span-3 px-2 py-1.5 font-semibold"
                 >
                   <option value="short_text">short_text</option>
                   <option value="multiline">multiline</option>
@@ -678,13 +696,13 @@ export function TemplatesModal({
                   value={newFieldLimit}
                   onChange={(e) => setNewFieldLimit(e.target.value)}
                   placeholder="Max chars"
-                  className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"
+                  className="nb-input sm:col-span-2 px-2 py-1.5"
                 />
                 <button
                   type="button"
                   onClick={handleAddCopyFieldRow}
                   disabled={!newFieldLabel.trim()}
-                  className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-medium hover:border-[var(--primary)] disabled:opacity-50"
+                  className="nb-btn-sm sm:col-span-2 bg-[var(--surface)] px-2.5 py-1.5 disabled:opacity-50"
                 >
                   + Field
                 </button>
@@ -694,13 +712,13 @@ export function TemplatesModal({
                 value={newFieldDefault}
                 onChange={(e) => setNewFieldDefault(e.target.value)}
                 placeholder="Optional boilerplate text for this field (leave empty if AI fills it per ticket)"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px]"
+                className="nb-input w-full px-2.5 py-1.5 text-[11px]"
               />
             </div>
 
             {/* Checklist Builder */}
             <div className="space-y-1.5 text-xs">
-              <div className="font-semibold text-[var(--muted)]">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
                 Default Checklist (one step per line)
               </div>
               <input
@@ -708,23 +726,23 @@ export function TemplatesModal({
                 value={checklistTitle}
                 onChange={(e) => setChecklistTitle(e.target.value)}
                 placeholder="Checklist title"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5"
+                className="nb-input w-full px-2.5 py-1.5"
               />
               <textarea
                 rows={3}
                 value={checklistItemsRaw}
                 onChange={(e) => setChecklistItemsRaw(e.target.value)}
                 placeholder={"Record A-roll\nEdit captions\nPublish thumbnail"}
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                className="nb-input w-full px-3 py-2"
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border)]">
+            <div className="flex items-center justify-end gap-2 pt-3 border-t-2 border-[var(--border)]">
               {editingId && (
                 <button
                   type="button"
                   onClick={resetForm}
-                  className="rounded-xl border border-[var(--border)] px-3.5 py-2 text-xs font-medium"
+                  className="nb-btn-sm bg-[var(--surface)] px-3.5 py-2 text-xs"
                 >
                   Cancel Edit
                 </button>
@@ -732,7 +750,7 @@ export function TemplatesModal({
               <button
                 type="submit"
                 disabled={saving || !name.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-[var(--primary-fg)] disabled:opacity-50"
+                className="nb-btn-sm inline-flex items-center gap-1.5 bg-[var(--primary)] px-4 py-2 text-xs text-[var(--primary-fg)] disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {saving

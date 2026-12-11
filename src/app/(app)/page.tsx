@@ -27,13 +27,18 @@ export default async function HomePage({
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg)]">
+    <div className="min-h-screen flex items-center justify-center p-4 nb-canvas">
       <form
         action={handleCreateFirstGroup}
-        className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 space-y-4"
+        className="nb-panel w-full max-w-md p-6 space-y-4"
       >
-        <h1 className="text-lg font-semibold">Create Your First Group</h1>
-        <p className="text-xs text-[var(--muted)]">
+        <div className="nb-badge inline-block bg-[var(--primary)] text-[var(--primary-fg)] px-2 py-0.5 text-[10px] uppercase tracking-wider">
+          Welcome
+        </div>
+        <h1 className="font-display text-xl font-extrabold tracking-tight">
+          Create Your First Group
+        </h1>
+        <p className="text-xs font-medium text-[var(--muted)] leading-relaxed">
           You don&apos;t belong to a group yet. Create a workspace group to start organizing your YouTube &amp; Instagram pipeline.
         </p>
         <input
@@ -41,11 +46,11 @@ export default async function HomePage({
           name="name"
           required
           placeholder="e.g., YouTube & Instagram Studio"
-          className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm"
+          className="nb-input w-full px-3 py-2.5 text-sm"
         />
         <button
           type="submit"
-          className="w-full rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] py-2.5 text-sm font-semibold"
+          className="nb-btn w-full bg-[var(--primary)] text-[var(--primary-fg)] py-2.5 text-sm"
         >
           Create Group &amp; Empty Board
         </button>

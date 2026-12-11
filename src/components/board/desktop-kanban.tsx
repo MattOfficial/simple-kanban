@@ -70,10 +70,10 @@ const COLUMN_COLORS = ["slate", "indigo", "amber", "emerald", "rose", "cyan"];
 const COLOR_DOT: Record<string, string> = {
   slate: "bg-slate-400",
   indigo: "bg-indigo-500",
-  amber: "bg-amber-500",
-  emerald: "bg-emerald-500",
-  rose: "bg-rose-500",
-  cyan: "bg-cyan-500",
+  amber: "bg-amber-400",
+  emerald: "bg-emerald-400",
+  rose: "bg-rose-400",
+  cyan: "bg-cyan-400",
 };
 
 function SortableCardItem({
@@ -129,7 +129,9 @@ function DroppableZone({
   return (
     <div
       ref={setNodeRef}
-      className={`${className} ${isOver ? "ring-2 ring-[var(--primary)]/70" : ""}`}
+      className={`${className} ${
+        isOver ? "ring-4 ring-[var(--primary)] bg-[var(--primary-soft)]" : ""
+      }`}
     >
       {children}
     </div>
@@ -199,7 +201,7 @@ export function DesktopKanban({
 
     return (
       <SortableContext items={visibleSortableItems} strategy={verticalListSortingStrategy}>
-        <div className="space-y-2 min-h-[24px]">
+        <div className="space-y-2.5 min-h-[24px]">
           {activeCards.map((card) => (
             <SortableCardItem
               key={card.id}
@@ -217,26 +219,26 @@ export function DesktopKanban({
           ))}
 
           {finishedCards.length > 0 && (
-            <div className={activeCards.length > 0 ? "pt-1.5 space-y-1.5" : "space-y-1.5"}>
+            <div className={activeCards.length > 0 ? "pt-1.5 space-y-2" : "space-y-2"}>
               {(!col.is_done_column || isFolded) && (
                 <button
                   type="button"
                   onClick={() => toggleFinishedSection(sectionKey)}
-                  className="w-full flex items-center justify-between gap-1.5 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface)]/60 px-2.5 py-1.5 text-[11px] font-medium text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)]/60 transition"
+                  className="w-full flex items-center justify-between gap-1.5 rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--fg)] hover:bg-[var(--primary-soft)] transition"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     {isFolded ? (
-                      <ChevronRight className="h-3 w-3" />
+                      <ChevronRight className="h-3.5 w-3.5" />
                     ) : (
-                      <ChevronDown className="h-3 w-3" />
+                      <ChevronDown className="h-3.5 w-3.5" />
                     )}
-                    <CheckCircle2 className="h-3 w-3 text-[var(--success)]" />
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
                     <span>
                       {finishedCards.length} finished ticket
                       {finishedCards.length === 1 ? "" : "s"}
                     </span>
                   </span>
-                  <span className="text-[10px]">{isFolded ? "Show" : "Hide"}</span>
+                  <span className="font-mono text-[10px] uppercase">{isFolded ? "Show" : "Hide"}</span>
                 </button>
               )}
 
@@ -373,7 +375,7 @@ export function DesktopKanban({
   function renderInlineAdder(zoneKey: string, colId: string, laneId: string | null) {
     if (addingCardKey === zoneKey) {
       return (
-        <div className="rounded-xl border border-[var(--primary)] bg-[var(--surface)] p-2 space-y-2">
+        <div className="nb-card-sm p-2.5 space-y-2">
           <input
             type="text"
             autoFocus
@@ -388,13 +390,13 @@ export function DesktopKanban({
               }
             }}
             placeholder="Ticket title..."
-            className="w-full rounded-lg bg-[var(--surface-2)] px-2.5 py-1.5 text-xs focus:outline-none"
+            className="nb-input w-full px-2.5 py-1.5 text-xs"
           />
           <div className="flex justify-end gap-1.5">
             <button
               type="button"
               onClick={() => setAddingCardKey(null)}
-              className="px-2 py-1 text-xs text-[var(--muted)]"
+              className="nb-btn-sm px-2.5 py-1 bg-[var(--surface-2)] text-xs"
             >
               Cancel
             </button>
@@ -402,7 +404,7 @@ export function DesktopKanban({
               type="button"
               disabled={busyAction}
               onClick={() => void submitInlineCard(colId, laneId)}
-              className="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold disabled:opacity-50"
+              className="nb-btn-sm px-3 py-1 bg-[var(--primary)] text-[var(--primary-fg)] text-xs disabled:opacity-50"
             >
               Add
             </button>
@@ -418,7 +420,7 @@ export function DesktopKanban({
           setAddingCardKey(zoneKey);
           setNewCardTitle("");
         }}
-        className="w-full flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] transition"
+        className="w-full flex items-center justify-center gap-1.5 rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)]/70 px-2.5 py-2 text-xs font-bold text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] transition"
       >
         <Plus className="h-3.5 w-3.5" /> Add Ticket
       </button>
@@ -432,61 +434,65 @@ export function DesktopKanban({
     return (
       <div className="space-y-4">
         {lanes.map((lane) => (
-          <section
-            key={lane.key}
-            className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]/60 p-3.5 space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold inline-flex items-center gap-2">
+          <section key={lane.key} className="nb-card overflow-hidden">
+            <div className="px-4 py-2.5 border-b-2 border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between">
+              <h3 className="font-display text-sm font-extrabold inline-flex items-center gap-2">
                 {lane.color && (
                   <span
-                    className="h-2.5 w-2.5 rounded-full"
+                    className="h-3 w-3 rounded-[3px] border-2 border-[var(--border)]"
                     style={{ backgroundColor: lane.color }}
                   />
                 )}
-                {lane.title}{" "}
-                <span className="text-xs font-normal text-[var(--muted)]">
-                  ({lane.cards.length})
+                <span>{lane.title}</span>
+                <span className="nb-badge bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[11px]">
+                  {lane.cards.length}
                 </span>
               </h3>
             </div>
-            {lane.cards.length === 0 ? (
-              <div className="text-xs text-[var(--muted)] py-2">{emptyText}</div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3">
-                {[...lane.cards]
-                  .sort((a, b) => {
-                    const aFin = isCardFinished(a, columnMap.get(a.column_id)) ? 1 : 0;
-                    const bFin = isCardFinished(b, columnMap.get(b.column_id)) ? 1 : 0;
-                    return aFin - bFin;
-                  })
-                  .map((card) => {
-                    const col = columnMap.get(card.column_id);
-                    const finished = isCardFinished(card, col);
-                    return (
-                      <div key={card.id} className="space-y-1">
-                        {col && (
-                          <div className="text-[11px] font-medium text-[var(--muted)] px-1">
-                            {col.name}
-                          </div>
-                        )}
-                        <CardSummary
-                          card={card}
-                          column={col}
-                          swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
-                          isFinished={finished}
-                          onOpenCard={onOpenCard}
-                          onToggleFinished={
-                            onToggleCardFinished
-                              ? (c, next) => void onToggleCardFinished(c, next)
-                              : undefined
-                          }
-                        />
-                      </div>
-                    );
-                  })}
-              </div>
-            )}
+            <div className="p-3.5">
+              {lane.cards.length === 0 ? (
+                <div className="text-xs font-medium text-[var(--muted)] py-2">{emptyText}</div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                  {[...lane.cards]
+                    .sort((a, b) => {
+                      const aFin = isCardFinished(a, columnMap.get(a.column_id)) ? 1 : 0;
+                      const bFin = isCardFinished(b, columnMap.get(b.column_id)) ? 1 : 0;
+                      return aFin - bFin;
+                    })
+                    .map((card) => {
+                      const col = columnMap.get(card.column_id);
+                      const finished = isCardFinished(card, col);
+                      return (
+                        <div key={card.id} className="space-y-1.5">
+                          {col && (
+                            <div className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)]">
+                              <span
+                                className={`h-2 w-2 rounded-[2px] border border-black ${
+                                  COLOR_DOT[col.color] || "bg-slate-400"
+                                }`}
+                              />
+                              {col.name}
+                            </div>
+                          )}
+                          <CardSummary
+                            card={card}
+                            column={col}
+                            swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
+                            isFinished={finished}
+                            onOpenCard={onOpenCard}
+                            onToggleFinished={
+                              onToggleCardFinished
+                                ? (c, next) => void onToggleCardFinished(c, next)
+                                : undefined
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
           </section>
         ))}
       </div>
@@ -552,9 +558,9 @@ export function DesktopKanban({
         onDragEnd={(e) => void handleDragEnd(e)}
       >
         <div className="space-y-4 overflow-x-auto pb-4">
-          <div className="flex items-center justify-between">
-            <div className="text-xs text-[var(--muted)]">
-              2D Swimlane Grid — drag cards between columns or swimlanes
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-bold uppercase tracking-wider text-[var(--muted)]">
+              2D Swimlane Grid — drag tickets between columns or swimlanes
             </div>
             {addingLane ? (
               <form onSubmit={submitNewSwimlane} className="flex items-center gap-1.5">
@@ -564,18 +570,18 @@ export function DesktopKanban({
                   value={newLaneName}
                   onChange={(e) => setNewLaneName(e.target.value)}
                   placeholder="Swimlane name (e.g., IG Reels)"
-                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs"
+                  className="nb-input px-2.5 py-1 text-xs"
                 />
                 <button
                   type="submit"
-                  className="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold"
+                  className="nb-btn-sm px-2.5 py-1 bg-[var(--primary)] text-[var(--primary-fg)] text-xs"
                 >
                   Save
                 </button>
                 <button
                   type="button"
                   onClick={() => setAddingLane(false)}
-                  className="px-2 py-1 text-xs text-[var(--muted)]"
+                  className="nb-btn-sm px-2.5 py-1 bg-[var(--surface)] text-xs"
                 >
                   Cancel
                 </button>
@@ -584,7 +590,7 @@ export function DesktopKanban({
               <button
                 type="button"
                 onClick={() => setAddingLane(true)}
-                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:border-[var(--primary)]"
+                className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface)] px-3 py-1.5 text-xs"
               >
                 <Plus className="h-3.5 w-3.5" /> Add Swimlane
               </button>
@@ -597,31 +603,30 @@ export function DesktopKanban({
             const laneCount = cards.filter((c) => (c.swimlane_id ?? null) === lane.id).length;
 
             return (
-              <div
-                key={laneKey}
-                className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]/50 p-3 space-y-2.5 min-w-max"
-              >
+              <div key={laneKey} className="nb-card p-3 space-y-3 min-w-max">
                 <div className="flex items-center justify-between">
                   <button
                     type="button"
                     onClick={() =>
                       setCollapsedLanes((prev) => ({ ...prev, [laneKey]: !prev[laneKey] }))
                     }
-                    className="flex items-center gap-2 text-sm font-semibold"
+                    className="flex items-center gap-2 font-display text-sm font-extrabold"
                   >
                     {isCollapsed ? (
-                      <ChevronRight className="h-4 w-4 text-[var(--muted)]" />
+                      <ChevronRight className="h-4 w-4" />
                     ) : (
-                      <ChevronDown className="h-4 w-4 text-[var(--muted)]" />
+                      <ChevronDown className="h-4 w-4" />
                     )}
                     <span>{lane.name}</span>
-                    <span className="text-xs font-normal text-[var(--muted)]">({laneCount})</span>
+                    <span className="nb-badge bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[11px]">
+                      {laneCount}
+                    </span>
                   </button>
                   {lane.id && (
                     <button
                       type="button"
                       onClick={() => void onDeleteSwimlane(lane.id!)}
-                      className="text-xs text-[var(--muted)] hover:text-[var(--danger)] p-1"
+                      className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)]"
                       title="Delete Swimlane"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -630,7 +635,7 @@ export function DesktopKanban({
                 </div>
 
                 {!isCollapsed && (
-                  <div className="flex gap-3 items-start">
+                  <div className="flex gap-3.5 items-start">
                     {columns.map((col) => {
                       const cellCards = cards.filter(
                         (c) => c.column_id === col.id && (c.swimlane_id ?? null) === lane.id
@@ -640,19 +645,24 @@ export function DesktopKanban({
                         <DroppableZone
                           key={zoneId}
                           id={zoneId}
-                          className="w-72 shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-2.5 space-y-2"
+                          className="w-76 shrink-0 nb-well p-2.5 space-y-2.5"
                         >
-                          <div className="flex items-center justify-between text-xs font-semibold px-1">
+                          <div className="flex items-center justify-between text-xs font-extrabold px-1 pb-1.5 border-b-2 border-[var(--border-subtle)]">
                             <span className="inline-flex items-center gap-1.5">
-                              <span>{col.name}</span>
+                              <span
+                                className={`h-2.5 w-2.5 rounded-[2px] border border-black ${
+                                  COLOR_DOT[col.color] || "bg-slate-400"
+                                }`}
+                              />
+                              <span className="uppercase tracking-wide">{col.name}</span>
                               {col.is_done_column && (
-                                <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--success)]/15 text-[var(--success)] px-1.5 py-0.5 text-[10px] font-semibold">
+                                <span className="inline-flex items-center gap-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--success)] text-black px-1.5 py-0.5 text-[10px] font-extrabold">
                                   <CheckCircle2 className="h-2.5 w-2.5" />
                                   Done
                                 </span>
                               )}
                             </span>
-                            <span className="text-[var(--muted)]">{cellCards.length}</span>
+                            <span className="font-mono text-[var(--muted)]">{cellCards.length}</span>
                           </div>
                           {renderZoneCardList(
                             zoneId,
@@ -673,7 +683,7 @@ export function DesktopKanban({
 
         <DragOverlay>
           {activeCard ? (
-            <div className="w-72 opacity-90">
+            <div className="w-76 rotate-[1.5deg] opacity-95">
               <CardSummary card={activeCard} onOpenCard={() => {}} />
             </div>
           ) : null}
@@ -690,7 +700,7 @@ export function DesktopKanban({
       onDragStart={handleDragStart}
       onDragEnd={(e) => void handleDragEnd(e)}
     >
-      <div className="flex gap-3.5 overflow-x-auto pb-4 items-start">
+      <div className="flex gap-4 overflow-x-auto pb-4 items-start">
         {columns.map((col) => {
           const colCards = cards.filter((c) => c.column_id === col.id);
           const zoneId = `zone::${col.id}::none`;
@@ -701,12 +711,12 @@ export function DesktopKanban({
             <DroppableZone
               key={col.id}
               id={zoneId}
-              className={`w-76 shrink-0 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]/80 p-3 space-y-2.5 ${
+              className={`w-80 shrink-0 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] shadow-[var(--shadow)] overflow-hidden ${
                 isSavingCol ? "opacity-80" : ""
               }`}
             >
-              {/* Column Header */}
-              <div className="flex items-center justify-between gap-2 px-1">
+              {/* Column Header Strip */}
+              <div className="px-3 py-2.5 border-b-2 border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2">
                 {editingColId === col.id ? (
                   <form
                     onSubmit={async (e) => {
@@ -716,18 +726,18 @@ export function DesktopKanban({
                       }
                       setEditingColId(null);
                     }}
-                    className="flex items-center gap-1 flex-1"
+                    className="flex items-center gap-1.5 flex-1"
                   >
                     <input
                       type="text"
                       autoFocus
                       value={editColName}
                       onChange={(e) => setEditColName(e.target.value)}
-                      className="w-full rounded-lg border border-[var(--primary)] bg-[var(--surface)] px-2 py-1 text-xs"
+                      className="nb-input w-full px-2 py-1 text-xs"
                     />
                     <button
                       type="submit"
-                      className="p-1 rounded bg-[var(--primary)] text-[var(--primary-fg)]"
+                      className="nb-btn-sm p-1 bg-[var(--primary)] text-[var(--primary-fg)]"
                     >
                       <Check className="h-3.5 w-3.5" />
                     </button>
@@ -739,22 +749,22 @@ export function DesktopKanban({
                       setEditingColId(col.id);
                       setEditColName(col.name);
                     }}
-                    className="flex items-center gap-2 min-w-0 text-left"
+                    className="flex items-center gap-2 min-w-0 text-left group"
                     title="Click to rename column"
                   >
                     <span
-                      className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                      className={`h-3 w-3 rounded-[3px] border-2 border-[var(--border)] shrink-0 ${
                         COLOR_DOT[col.color] || "bg-slate-400"
                       }`}
                     />
-                    <span className="text-xs font-semibold uppercase tracking-wide truncate">
+                    <span className="font-display text-xs font-extrabold uppercase tracking-wide truncate group-hover:underline">
                       {col.name}
                     </span>
                     <span
-                      className={`px-1.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                      className={`px-1.5 py-0.5 rounded-[4px] border border-[var(--border)] font-mono text-[11px] font-extrabold ${
                         overWip
-                          ? "bg-[var(--danger)]/20 text-[var(--danger)]"
-                          : "bg-[var(--surface)] text-[var(--muted)]"
+                          ? "bg-[var(--danger)] text-black"
+                          : "bg-[var(--surface-2)] text-[var(--fg)]"
                       }`}
                     >
                       {colCards.length}
@@ -774,7 +784,7 @@ export function DesktopKanban({
                             ? "Show finished tickets"
                             : "Collapse all finished tickets in this column"
                         }
-                        className="p-1 rounded hover:bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--fg)]"
+                        className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
                       >
                         {foldedFinishedSections[zoneId] ? (
                           <ChevronsUpDown className="h-3.5 w-3.5" />
@@ -787,7 +797,7 @@ export function DesktopKanban({
                           type="button"
                           onClick={() => void onArchiveFinishedColumn(col.id)}
                           title="Archive all finished tickets in this column now"
-                          className="p-1 rounded hover:bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--primary)]"
+                          className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--primary)]"
                         >
                           <Archive className="h-3.5 w-3.5" />
                         </button>
@@ -804,10 +814,10 @@ export function DesktopKanban({
                         ? "Finished/Done column (auto-collapses cards & archives in 7d) — click to unmark"
                         : "Mark as Finished/Done column (collapses cards & auto-archives in 7 days)"
                     }
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10px] font-semibold transition ${
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] border text-[10px] font-extrabold transition ${
                       col.is_done_column
-                        ? "bg-[var(--success)]/15 text-[var(--success)] hover:bg-[var(--success)]/25"
-                        : "text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)]"
+                        ? "border-[var(--border)] bg-[var(--success)] text-black"
+                        : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--border)] hover:bg-[var(--surface-2)]"
                     }`}
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
@@ -817,39 +827,38 @@ export function DesktopKanban({
                     type="button"
                     onClick={() => void onDeleteColumn(col.id)}
                     title="Delete column"
-                    className="p-1 rounded text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--surface)]"
+                    className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--surface-2)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
 
-              {isSavingCol ? (
-                <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)]/50 p-3 space-y-2 animate-pulse">
-                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--primary)] font-medium">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    Saving column...
+              {/* Column Cards Body */}
+              <div className="p-3 space-y-2.5">
+                {isSavingCol ? (
+                  <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] p-3 space-y-2 animate-pulse">
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--primary)] font-bold">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Saving column...
+                    </div>
+                    <div className="h-10 rounded-[var(--radius-base)] bg-[var(--surface-2)]" />
                   </div>
-                  <div className="h-10 rounded-lg bg-[var(--surface-2)]" />
-                </div>
-              ) : (
-                <>
-                  {renderZoneCardList(zoneId, colCards, col, null)}
-
-                  {renderInlineAdder(zoneId, col.id, null)}
-                </>
-              )}
+                ) : (
+                  <>
+                    {renderZoneCardList(zoneId, colCards, col, null)}
+                    {renderInlineAdder(zoneId, col.id, null)}
+                  </>
+                )}
+              </div>
             </DroppableZone>
           );
         })}
 
         {/* Add Column Card */}
-        <div className="w-72 shrink-0">
+        <div className="w-76 shrink-0">
           {addingCol ? (
-            <form
-              onSubmit={submitNewColumn}
-              className="rounded-2xl border border-[var(--primary)] bg-[var(--surface)] p-3 space-y-2.5"
-            >
+            <form onSubmit={submitNewColumn} className="nb-card p-3 space-y-3">
               <input
                 type="text"
                 autoFocus
@@ -863,21 +872,26 @@ export function DesktopKanban({
                   }
                 }}
                 placeholder="Column name (e.g., Insta Reels)"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
+                className="nb-input w-full px-3 py-2 text-xs"
               />
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2">
                 {COLUMN_COLORS.map((clr) => (
                   <button
                     key={clr}
                     type="button"
                     onClick={() => setNewColColor(clr)}
-                    className={`h-5 w-5 rounded-full ${COLOR_DOT[clr]} ${
-                      newColColor === clr ? "ring-2 ring-offset-2 ring-[var(--primary)]" : ""
+                    aria-label={`Color ${clr}`}
+                    className={`h-5 w-5 rounded-[4px] border-2 border-[var(--border)] ${
+                      COLOR_DOT[clr]
+                    } ${
+                      newColColor === clr
+                        ? "ring-2 ring-[var(--fg)] ring-offset-2 ring-offset-[var(--surface)]"
+                        : "opacity-80 hover:opacity-100"
                     }`}
                   />
                 ))}
               </div>
-              <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+              <label className="flex items-center gap-2 text-xs font-medium text-[var(--fg)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={newColDone}
@@ -885,6 +899,7 @@ export function DesktopKanban({
                     setNewColDoneTouched(true);
                     setNewColDone(e.target.checked);
                   }}
+                  className="h-4 w-4 accent-[var(--primary)]"
                 />
                 Mark as completed/published column
               </label>
@@ -892,13 +907,13 @@ export function DesktopKanban({
                 <button
                   type="button"
                   onClick={() => setAddingCol(false)}
-                  className="px-2.5 py-1 text-xs text-[var(--muted)]"
+                  className="nb-btn-sm px-2.5 py-1 bg-[var(--surface-2)] text-xs"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-3 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold"
+                  className="nb-btn-sm px-3 py-1 bg-[var(--primary)] text-[var(--primary-fg)] text-xs"
                 >
                   Add Column
                 </button>
@@ -908,7 +923,7 @@ export function DesktopKanban({
             <button
               type="button"
               onClick={() => setAddingCol(true)}
-              className="w-full rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)]/40 px-4 py-3 text-xs font-medium text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--primary)] flex items-center justify-center gap-1.5 transition"
+              className="nb-btn-lift w-full border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-xs font-extrabold uppercase tracking-wider text-[var(--muted)] hover:text-[var(--fg)] flex items-center justify-center gap-1.5"
             >
               <Plus className="h-4 w-4" /> Add Column
             </button>
@@ -918,7 +933,7 @@ export function DesktopKanban({
 
       <DragOverlay>
         {activeCard ? (
-          <div className="w-76 opacity-90">
+          <div className="w-80 rotate-[1.5deg] opacity-95">
             <CardSummary card={activeCard} onOpenCard={() => {}} />
           </div>
         ) : null}

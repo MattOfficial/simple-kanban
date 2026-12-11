@@ -162,10 +162,12 @@ export function GroupCalendarClient({
       notifications={notifications}
     >
       <div className="p-3 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-semibold">Group Schedule Calendar</h1>
-            <p className="text-xs text-[var(--muted)]">
+            <h1 className="font-display text-xl font-extrabold tracking-tight">
+              Group Schedule Calendar
+            </h1>
+            <p className="text-xs font-medium text-[var(--muted)]">
               All scheduled tickets across {activeGroup.name}.
             </p>
           </div>
@@ -173,10 +175,10 @@ export function GroupCalendarClient({
             <button
               type="button"
               onClick={() => setAssigneeFilter("all")}
-              className={`px-2.5 py-1 rounded-full text-xs border ${
+              className={`px-3 py-1.5 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] font-bold transition ${
                 assigneeFilter === "all"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                  : "bg-[var(--surface)] border-[var(--border)]"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "bg-[var(--surface)] text-[var(--fg)] hover:bg-[var(--surface-2)]"
               }`}
             >
               All
@@ -184,10 +186,10 @@ export function GroupCalendarClient({
             <button
               type="button"
               onClick={() => setAssigneeFilter("me")}
-              className={`px-2.5 py-1 rounded-full text-xs border ${
+              className={`px-3 py-1.5 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] font-bold transition ${
                 assigneeFilter === "me"
-                  ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                  : "bg-[var(--surface)] border-[var(--border)]"
+                  ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                  : "bg-[var(--surface)] text-[var(--fg)] hover:bg-[var(--surface-2)]"
               }`}
             >
               My Queue
@@ -197,10 +199,10 @@ export function GroupCalendarClient({
                 key={m.user_id}
                 type="button"
                 onClick={() => setAssigneeFilter(m.user_id)}
-                className={`px-2.5 py-1 rounded-full text-xs border ${
+                className={`px-3 py-1.5 rounded-[var(--radius-base)] text-xs border-2 border-[var(--border)] font-bold transition ${
                   assigneeFilter === m.user_id
-                    ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold"
-                    : "bg-[var(--surface)] border-[var(--border)]"
+                    ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                    : "bg-[var(--surface)] text-[var(--fg)] hover:bg-[var(--surface-2)]"
                 }`}
               >
                 {m.profile?.display_name || m.profile?.email}

@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { THEME_PRESETS } from "@/lib/themes";
+import {
+  DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
+  THEME_PRESETS,
+  getEffectiveThemeMode,
+  getPreferredThemeForMode,
+} from "@/lib/themes";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -48,7 +54,12 @@ import {
   isCardDueForAutoArchive,
   isCardFinished,
 } from "@/lib/finished-tickets";
-import { getCardTintStyle, getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
+import {
+  getCardTintStyle,
+  getContrastTextColor,
+  getUserCardColor,
+  USER_COLOR_PALETTE,
+} from "@/lib/member-colors";
 import {
   assertUniqueBoardName,
   createCardTemplate,
@@ -975,11 +986,28 @@ describe("Self-Documenting Remote MCP Server", () => {
     ).toBe("#ec4899");
   });
 
-  it("defines CSS theme rules for every preset in THEME_PRESETS", () => {
+  it("defines CSS theme rules and neobrutalism tokens for every day/night preset in THEME_PRESETS", () => {
     const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    const darkPresets = THEME_PRESETS.filter((p) => p.mode === "dark");
+    const lightPresets = THEME_PRESETS.filter((p) => p.mode === "light");
+    expect(darkPresets.length).toBeGreaterThanOrEqual(5);
+    expect(lightPresets.length).toBeGreaterThanOrEqual(4);
+
     for (const preset of THEME_PRESETS) {
       expect(css).toContain(`[data-theme="${preset.id}"]`);
     }
+    expect(css).toContain("--shadow:");
+    expect(css).toContain("--radius-base:");
+    expect(css).toContain(".nb-card");
+    expect(css).toContain(".nb-btn");
+
+    expect(getEffectiveThemeMode(DEFAULT_LIGHT_THEME_ID)).toBe("light");
+    expect(getEffectiveThemeMode(DEFAULT_DARK_THEME_ID)).toBe("dark");
+    expect(getPreferredThemeForMode("light")).toBe(DEFAULT_LIGHT_THEME_ID);
+    expect(getPreferredThemeForMode("dark")).toBe(DEFAULT_DARK_THEME_ID);
+    expect(getContrastTextColor("#ffdc58")).toBe("#000000");
+    expect(getContrastTextColor("#1e2230")).toBe("#ffffff");
+    expect(getContrastTextColor("#4f46e5")).toBe("#ffffff");
   });
 
   it("computes finished state and 7-day auto-archive countdown boundaries", () => {
