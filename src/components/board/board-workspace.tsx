@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   Kanban,
   LayoutTemplate,
   List as ListIcon,
@@ -41,6 +42,11 @@ import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { useToast } from "@/components/ui/toast";
 import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
+import {
+  detectImageOrientation,
+  parseHostedImageInput,
+  resolveCardCover,
+} from "@/lib/hosted-image";
 import { getContrastTextColor } from "@/lib/member-colors";
 import { formatScheduledBadge } from "@/lib/utils";
 import type {
@@ -56,6 +62,30 @@ import type {
 
 type ViewMode = "board" | "calendar" | "list";
 type SortMode = "manual" | "assignee_az" | "me_first" | "scheduled" | "updated";
+
+const BOARD_PREVIEWS_STORAGE_KEY = "sk-board-show-previews";
+const BOARD_PREVIEWS_EVENT = "sk-board-previews-change";
+
+function subscribeBoardPreviews(callback: () => void) {
+  window.addEventListener("storage", callback);
+  window.addEventListener(BOARD_PREVIEWS_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(BOARD_PREVIEWS_EVENT, callback);
+  };
+}
+
+function getBoardPreviewsSnapshot(): boolean {
+  try {
+    return window.localStorage.getItem(BOARD_PREVIEWS_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function getBoardPreviewsServerSnapshot(): boolean {
+  return true;
+}
 
 interface BoardWorkspaceProps {
   profile: Profile;
@@ -88,6 +118,11 @@ export function BoardWorkspace({
   const [openCardId, setOpenCardId] = useState<string | null>(() => searchParams.get("card"));
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [hideFinished, setHideFinished] = useState(false);
+  const showCardPreviews = useSyncExternalStore(
+    subscribeBoardPreviews,
+    getBoardPreviewsSnapshot,
+    getBoardPreviewsServerSnapshot
+  );
   const [autoArchiveNoticeCount, setAutoArchiveNoticeCount] = useState(
     initialData.autoArchivedCount ?? 0
   );
@@ -100,6 +135,13 @@ export function BoardWorkspace({
   const [creatingCard, setCreatingCard] = useState(false);
   const [newCardTitle, setNewCardTitle] = useState("");
   const [newCardDescription, setNewCardDescription] = useState("");
+  const [newCardCoverInput, setNewCardCoverInput] = useState("");
+  const [newCardShowPreview, setNewCardShowPreview] = useState(true);
+  const [detectedNewCoverDims, setDetectedNewCoverDims] = useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [newCardColId, setNewCardColId] = useState(initialData.columns[0]?.id ?? "");
   const [newCardLaneId, setNewCardLaneId] = useState<string>("");
   const [newCardTemplateId, setNewCardTemplateId] = useState<string>("");
@@ -389,6 +431,9 @@ export function BoardWorkspace({
     setNewCardColId(data.columns[0]?.id ?? "");
     setNewCardLaneId("");
     setNewCardDescription("");
+    setNewCardCoverInput("");
+    setNewCardShowPreview(true);
+    setDetectedNewCoverDims(null);
     setNewCardCategoryIds([]);
     setNewCardAssignees([]);
     setNewCardDate("");
@@ -525,6 +570,10 @@ export function BoardWorkspace({
       scheduled_at: null,
       has_specific_time: false,
       cover_attachment_id: null,
+      cover_image_url: null,
+      cover_image_width: null,
+      cover_image_height: null,
+      show_cover_preview: true,
       is_archived: false,
       completed_at: columnMap.get(columnId)?.is_done_column ? new Date().toISOString() : null,
       archived_at: null,
@@ -572,6 +621,21 @@ export function BoardWorkspace({
     }
   }
 
+  const parsedNewCardCover = useMemo(
+    () => parseHostedImageInput(newCardCoverInput),
+    [newCardCoverInput]
+  );
+
+  function handleToggleBoardPreviews() {
+    const next = !showCardPreviews;
+    try {
+      window.localStorage.setItem(BOARD_PREVIEWS_STORAGE_KEY, next ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+    window.dispatchEvent(new Event(BOARD_PREVIEWS_EVENT));
+  }
+
   async function handleCreateCardModal(e: React.FormEvent) {
     e.preventDefault();
     const targetCol = newCardColId || data.columns[0]?.id;
@@ -582,7 +646,31 @@ export function BoardWorkspace({
       return;
     }
 
+    const rawCoverTrimmed = newCardCoverInput.trim();
+    if (rawCoverTrimmed && !parsedNewCardCover) {
+      showToast(
+        "Invalid hosted image URL — paste an http(s) URL or Markdown image link.",
+        "error"
+      );
+      return;
+    }
+
     createCardLockRef.current = true;
+    setCreatingCard(true);
+    markLocalMutation();
+
+    const capturedCoverUrl = parsedNewCardCover?.url ?? null;
+    const capturedCoverWidth =
+      parsedNewCardCover?.width ??
+      (capturedCoverUrl && detectedNewCoverDims?.url === capturedCoverUrl
+        ? detectedNewCoverDims.width
+        : null);
+    const capturedCoverHeight =
+      parsedNewCardCover?.height ??
+      (capturedCoverUrl && detectedNewCoverDims?.url === capturedCoverUrl
+        ? detectedNewCoverDims.height
+        : null);
+    const capturedShowPreview = newCardShowPreview;
     setCreatingCard(true);
     markLocalMutation();
 
@@ -622,6 +710,10 @@ export function BoardWorkspace({
       scheduled_at: scheduledIso,
       has_specific_time: false,
       cover_attachment_id: null,
+      cover_image_url: capturedCoverUrl,
+      cover_image_width: capturedCoverWidth,
+      cover_image_height: capturedCoverHeight,
+      show_cover_preview: capturedShowPreview,
       is_archived: false,
       completed_at: columnMap.get(targetCol)?.is_done_column ? new Date().toISOString() : null,
       archived_at: null,
@@ -640,13 +732,16 @@ export function BoardWorkspace({
       links: [],
       attachments: [],
       comments: [],
-      cover_url: null,
+      cover_url: capturedCoverUrl,
     };
 
     setData((prev) => ({ ...prev, cards: [...prev.cards, optimisticCard] }));
     setCreateCardOpen(false);
     setNewCardTitle("");
     setNewCardDescription("");
+    setNewCardCoverInput("");
+    setNewCardShowPreview(true);
+    setDetectedNewCoverDims(null);
     setNewCardTemplateId("");
     setNewCardCategoryIds([]);
     setNewCardAssignees([]);
@@ -664,6 +759,10 @@ export function BoardWorkspace({
           categoryIds: capturedCategoryIds,
           assigneeIds: capturedAssignees,
           scheduledAt: scheduledIso,
+          coverImageUrl: capturedCoverUrl,
+          coverImageWidth: capturedCoverWidth,
+          coverImageHeight: capturedCoverHeight,
+          showCoverPreview: capturedShowPreview,
         })
       );
       markLocalMutation();
@@ -991,13 +1090,17 @@ export function BoardWorkspace({
                 ...att,
                 signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
               }));
-              const coverAtt = c.cover_attachment_id
-                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
-                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              const resolvedCover = resolveCardCover({
+                attachments: nextAttachments,
+                coverAttachmentId: c.cover_attachment_id,
+                coverImageUrl: c.cover_image_url,
+                coverImageWidth: c.cover_image_width,
+                coverImageHeight: c.cover_image_height,
+              });
               return {
                 ...c,
                 attachments: nextAttachments,
-                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+                cover_url: c.cover_url ?? resolvedCover.url,
               };
             }),
           }));
@@ -1243,6 +1346,30 @@ export function BoardWorkspace({
                   </button>
                 </div>
               )}
+
+              {viewMode === "board" && (
+                <button
+                  type="button"
+                  onClick={handleToggleBoardPreviews}
+                  title={
+                    showCardPreviews
+                      ? "Hide image previews on board cards"
+                      : "Show image previews on board cards"
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-[var(--radius-base)] border-2 border-[var(--border)] px-2.5 py-1.5 text-xs font-extrabold transition ${
+                    showCardPreviews
+                      ? "bg-[var(--primary)] text-[var(--primary-fg)] shadow-[var(--shadow-sm)]"
+                      : "bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {showCardPreviews ? (
+                    <ImageIcon className="h-3.5 w-3.5" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  )}
+                  <span>{showCardPreviews ? "Previews On" : "Previews Off"}</span>
+                </button>
+              )}
             </div>
 
             {/* Assignee Filter Chips */}
@@ -1482,6 +1609,7 @@ export function BoardWorkspace({
                 members={data.members}
                 agents={data.agents}
                 groupBy={groupBy}
+                showCardPreviews={showCardPreviews}
                 onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
@@ -1509,6 +1637,7 @@ export function BoardWorkspace({
                 swimlanes={data.swimlanes}
                 cards={visibleCards}
                 templateCount={data.templates.length}
+                showCardPreviews={showCardPreviews}
                 onOpenCard={handleOpenCard}
                 onMoveCard={handleMoveCard}
                 onQuickAddCard={handleQuickAddCard}
@@ -1721,6 +1850,105 @@ export function BoardWorkspace({
                   placeholder="Optional brief notes or context..."
                   className="nb-input w-full px-3 py-2"
                 />
+              </div>
+
+              <div className="nb-well p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-extrabold uppercase tracking-wider text-[10px] text-[var(--muted)] flex items-center gap-1.5">
+                    <ImageIcon className="h-3.5 w-3.5" /> Hosted Image Preview Link (Optional)
+                  </label>
+                  {parsedNewCardCover && (
+                    <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                      {(() => {
+                        const w =
+                          parsedNewCardCover.width ??
+                          (detectedNewCoverDims?.url === parsedNewCardCover.url
+                            ? detectedNewCoverDims.width
+                            : null);
+                        const h =
+                          parsedNewCardCover.height ??
+                          (detectedNewCoverDims?.url === parsedNewCardCover.url
+                            ? detectedNewCoverDims.height
+                            : null);
+                        const orient = detectImageOrientation(w, h);
+                        if (orient && w && h) return `${orient} · ${w}×${h}`;
+                        if (orient) return orient;
+                        return "detected on load";
+                      })()}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  value={newCardCoverInput}
+                  onChange={(e) => setNewCardCoverInput(e.target.value)}
+                  placeholder="Paste URL or [cover.png (230×337)](https://...)"
+                  className="nb-input w-full px-3 py-2 text-xs font-mono"
+                />
+
+                {newCardCoverInput.trim() && !parsedNewCardCover && (
+                  <p className="text-[11px] font-bold text-[var(--danger)]">
+                    Enter a valid http(s) image URL or Markdown link like{" "}
+                    <span className="font-mono">[name (230×337)](https://...)</span>.
+                  </p>
+                )}
+
+                {parsedNewCardCover && (
+                  <div className="space-y-2 pt-1">
+                    {(() => {
+                      const previewW =
+                        parsedNewCardCover.width ??
+                        (detectedNewCoverDims?.url === parsedNewCardCover.url
+                          ? detectedNewCoverDims.width
+                          : null);
+                      const previewH =
+                        parsedNewCardCover.height ??
+                        (detectedNewCoverDims?.url === parsedNewCardCover.url
+                          ? detectedNewCoverDims.height
+                          : null);
+                      const previewOrient = detectImageOrientation(previewW, previewH);
+                      return (
+                        <div className="flex items-center justify-center rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] p-2">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={parsedNewCardCover.url}
+                            alt={parsedNewCardCover.label ?? "Image preview"}
+                            onLoad={(e) => {
+                              const { naturalWidth, naturalHeight } = e.currentTarget;
+                              if (naturalWidth > 0 && naturalHeight > 0) {
+                                setDetectedNewCoverDims({
+                                  url: parsedNewCardCover.url,
+                                  width: naturalWidth,
+                                  height: naturalHeight,
+                                });
+                              }
+                            }}
+                            className={
+                              previewOrient === "portrait"
+                                ? "max-h-36 w-auto rounded-[3px] border border-[var(--border)] object-contain"
+                                : previewOrient === "landscape"
+                                ? "max-h-28 w-full rounded-[3px] object-cover"
+                                : "max-h-32 w-auto max-w-full rounded-[3px] object-contain"
+                            }
+                          />
+                        </div>
+                      );
+                    })()}
+                    <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={newCardShowPreview}
+                        onChange={(e) => setNewCardShowPreview(e.target.checked)}
+                        className="h-4 w-4 accent-[var(--primary)]"
+                      />
+                      <span>Show preview on board card</span>
+                      <span className="text-[10px] font-medium text-[var(--muted)]">
+                        (Board only · hidden on Calendar)
+                      </span>
+                    </label>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">

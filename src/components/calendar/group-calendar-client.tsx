@@ -126,6 +126,10 @@ export function GroupCalendarClient({
                 links: c.links.length > 0 ? c.links : fullCard.links,
                 attachments: c.attachments.length > 0 ? c.attachments : fullCard.attachments,
                 comments: c.comments.length > 0 ? c.comments : fullCard.comments,
+                cover_image_url: c.cover_image_url ?? fullCard.cover_image_url ?? null,
+                cover_image_width: c.cover_image_width ?? fullCard.cover_image_width ?? null,
+                cover_image_height: c.cover_image_height ?? fullCard.cover_image_height ?? null,
+                show_cover_preview: fullCard.show_cover_preview ?? c.show_cover_preview ?? true,
                 cover_url: c.cover_url ?? fullCard.cover_url ?? null,
               };
             })

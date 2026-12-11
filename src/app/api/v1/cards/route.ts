@@ -50,6 +50,10 @@ export async function POST(request: NextRequest) {
       categories?: string[];
       templateId?: string | null;
       isCompleted?: boolean;
+      coverImageUrl?: string | null;
+      coverImageWidth?: number | null;
+      coverImageHeight?: number | null;
+      showCoverPreview?: boolean;
       copyFields?: Array<{
         field_key: string;
         label: string;
@@ -122,6 +126,10 @@ export async function POST(request: NextRequest) {
       categoryIds,
       templateId: body.templateId ?? null,
       isCompleted: body.isCompleted,
+      coverImageUrl: body.coverImageUrl,
+      coverImageWidth: body.coverImageWidth,
+      coverImageHeight: body.coverImageHeight,
+      showCoverPreview: body.showCoverPreview,
       copyFields: body.copyFields,
       checklists: body.checklists,
       links: body.links,

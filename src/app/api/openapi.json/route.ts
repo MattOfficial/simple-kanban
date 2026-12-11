@@ -114,6 +114,8 @@ export async function GET() {
                     scheduledAt: { type: "string" },
                     hasSpecificTime: { type: "boolean" },
                     isCompleted: { type: "boolean" },
+                    coverImageUrl: { type: "string", description: "Hosted image URL or Markdown image link" },
+                    showCoverPreview: { type: "boolean" },
                     copyFields: {
                       type: "array",
                       items: {

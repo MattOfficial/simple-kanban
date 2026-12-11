@@ -27,6 +27,7 @@ interface MobileKanbanProps {
   swimlanes: Swimlane[];
   cards: CardFull[];
   templateCount?: number;
+  showCardPreviews?: boolean;
   onOpenCard: (cardId: string) => void;
   onMoveCard: (
     cardId: string,
@@ -47,6 +48,7 @@ export function MobileKanban({
   swimlanes,
   cards,
   templateCount = 0,
+  showCardPreviews = true,
   onOpenCard,
   onMoveCard,
   onQuickAddCard,
@@ -237,6 +239,7 @@ export function MobileKanban({
                   swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                   isMobile
                   isFinished={false}
+                  showImagePreview={showCardPreviews}
                   onOpenCard={onOpenCard}
                   onOpenMobileMove={openMoveSheet}
                   onToggleFinished={
@@ -279,6 +282,7 @@ export function MobileKanban({
                         swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                         isMobile
                         isFinished
+                        showImagePreview={showCardPreviews}
                         onOpenCard={onOpenCard}
                         onOpenMobileMove={openMoveSheet}
                         onToggleFinished={
@@ -395,6 +399,7 @@ export function MobileKanban({
                         swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                         isMobile
                         isFinished={false}
+                        showImagePreview={showCardPreviews}
                         onOpenCard={onOpenCard}
                         onOpenMobileMove={openMoveSheet}
                       />
@@ -408,6 +413,7 @@ export function MobileKanban({
                           swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                           isMobile
                           isFinished
+                          showImagePreview={showCardPreviews}
                           onOpenCard={onOpenCard}
                           onOpenMobileMove={openMoveSheet}
                         />

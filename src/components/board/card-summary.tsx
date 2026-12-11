@@ -11,12 +11,14 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Image as ImageIcon,
   Link2,
   Loader2,
   Paperclip,
 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
 import { getAutoArchiveInfo } from "@/lib/finished-tickets";
+import { detectImageOrientation } from "@/lib/hosted-image";
 import { getCardTintStyle, getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
 import { formatScheduledBadge, getInitials } from "@/lib/utils";
 import type { CardFull, Column, Swimlane } from "@/types/database";
@@ -27,6 +29,7 @@ interface CardSummaryProps {
   swimlane?: Swimlane | null;
   isMobile?: boolean;
   isFinished?: boolean;
+  showImagePreview?: boolean;
   onOpenCard: (cardId: string) => void;
   onOpenMobileMove?: (card: CardFull) => void;
   onToggleFinished?: (card: CardFull, nextFinished: boolean) => void;
@@ -38,6 +41,7 @@ export function CardSummary({
   swimlane,
   isMobile = false,
   isFinished = false,
+  showImagePreview = true,
   onOpenCard,
   onOpenMobileMove,
   onToggleFinished,
@@ -45,6 +49,21 @@ export function CardSummary({
   const { showToast } = useToast();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [loadedImageDims, setLoadedImageDims] = useState<{
+    src: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [failedPreviewSrc, setFailedPreviewSrc] = useState<string | null>(null);
+
+  const previewSrc =
+    showImagePreview && card.show_cover_preview !== false ? card.cover_url ?? null : null;
+  const activeDims =
+    previewSrc && loadedImageDims?.src === previewSrc
+      ? { width: loadedImageDims.width, height: loadedImageDims.height }
+      : { width: card.cover_image_width ?? null, height: card.cover_image_height ?? null };
+  const previewOrientation = detectImageOrientation(activeDims.width, activeDims.height);
+  const previewFailed = Boolean(previewSrc && failedPreviewSrc === previewSrc);
 
   const totalChecklistItems = card.checklists.reduce((sum, cl) => sum + cl.items.length, 0);
   const doneChecklistItems = card.checklists.reduce(
@@ -206,16 +225,84 @@ export function CardSummary({
         </div>
       )}
 
-      {/* Cover Image */}
-      {card.cover_url && (
-        <div className="overflow-hidden rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] h-28">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={card.cover_url}
-            alt={card.title}
-            className="h-full w-full object-cover"
-          />
-        </div>
+      {/* Cover Image Preview (Board only, adapts portrait vs landscape) */}
+      {previewSrc && (
+        previewFailed ? (
+          <div className="flex items-center gap-1.5 rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-[11px] font-bold text-[var(--muted)]">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Image preview unavailable</span>
+          </div>
+        ) : previewOrientation === "portrait" ? (
+          <div className="flex items-center justify-center overflow-hidden rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] p-1.5">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={previewSrc}
+              alt={card.title}
+              loading="lazy"
+              draggable={false}
+              onLoad={(e) => {
+                const { naturalWidth, naturalHeight } = e.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  setLoadedImageDims({
+                    src: previewSrc,
+                    width: naturalWidth,
+                    height: naturalHeight,
+                  });
+                }
+              }}
+              onError={() => setFailedPreviewSrc(previewSrc)}
+              className="max-h-56 w-auto max-w-full rounded-[3px] border border-[var(--border)] object-contain shadow-[var(--shadow-sm)]"
+            />
+          </div>
+        ) : previewOrientation === "landscape" ? (
+          <div className="overflow-hidden rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] aspect-video max-h-36">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={previewSrc}
+              alt={card.title}
+              loading="lazy"
+              draggable={false}
+              onLoad={(e) => {
+                const { naturalWidth, naturalHeight } = e.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  setLoadedImageDims({
+                    src: previewSrc,
+                    width: naturalWidth,
+                    height: naturalHeight,
+                  });
+                }
+              }}
+              onError={() => setFailedPreviewSrc(previewSrc)}
+              className="h-full w-full object-cover"
+            />
+          </div>
+        ) : (
+          <div className="flex items-center justify-center overflow-hidden rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] max-h-44">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={previewSrc}
+              alt={card.title}
+              loading="lazy"
+              draggable={false}
+              onLoad={(e) => {
+                const { naturalWidth, naturalHeight } = e.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  setLoadedImageDims({
+                    src: previewSrc,
+                    width: naturalWidth,
+                    height: naturalHeight,
+                  });
+                }
+              }}
+              onError={() => setFailedPreviewSrc(previewSrc)}
+              className={
+                previewOrientation === "square"
+                  ? "max-h-44 w-auto object-contain"
+                  : "max-h-44 w-auto max-w-full object-contain"
+              }
+            />
+          </div>
+        )
       )}
 
       {/* Top Categories, Labels + Mobile Quick Move / Quick Finish */}

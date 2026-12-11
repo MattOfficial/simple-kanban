@@ -63,6 +63,7 @@ interface DesktopKanbanProps {
   onDeleteSwimlane: (swimlaneId: string) => Promise<void>;
   onToggleCardFinished?: (card: CardFull, nextFinished: boolean) => Promise<void>;
   onArchiveFinishedColumn?: (columnId: string) => Promise<void>;
+  showCardPreviews?: boolean;
 }
 
 const COLUMN_COLORS = ["slate", "indigo", "amber", "emerald", "rose", "cyan"];
@@ -81,6 +82,7 @@ function SortableCardItem({
   column,
   swimlane,
   isFinished,
+  showImagePreview = true,
   onOpenCard,
   onToggleFinished,
 }: {
@@ -88,6 +90,7 @@ function SortableCardItem({
   column?: Column;
   swimlane?: Swimlane | null;
   isFinished?: boolean;
+  showImagePreview?: boolean;
   onOpenCard: (id: string) => void;
   onToggleFinished?: (card: CardFull, nextFinished: boolean) => void;
 }) {
@@ -109,6 +112,7 @@ function SortableCardItem({
         column={column}
         swimlane={swimlane}
         isFinished={isFinished}
+        showImagePreview={showImagePreview}
         onOpenCard={onOpenCard}
         onToggleFinished={onToggleFinished}
       />
@@ -156,6 +160,7 @@ export function DesktopKanban({
   onDeleteSwimlane,
   onToggleCardFinished,
   onArchiveFinishedColumn,
+  showCardPreviews = true,
 }: DesktopKanbanProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -209,6 +214,7 @@ export function DesktopKanban({
               column={col}
               swimlane={swimlane}
               isFinished={false}
+              showImagePreview={showCardPreviews}
               onOpenCard={onOpenCard}
               onToggleFinished={
                 onToggleCardFinished
@@ -250,6 +256,7 @@ export function DesktopKanban({
                     column={col}
                     swimlane={swimlane}
                     isFinished
+                    showImagePreview={showCardPreviews}
                     onOpenCard={onOpenCard}
                     onToggleFinished={
                       onToggleCardFinished
@@ -480,6 +487,7 @@ export function DesktopKanban({
                             column={col}
                             swimlane={card.swimlane_id ? swimlaneMap.get(card.swimlane_id) : null}
                             isFinished={finished}
+                            showImagePreview={showCardPreviews}
                             onOpenCard={onOpenCard}
                             onToggleFinished={
                               onToggleCardFinished
@@ -684,7 +692,11 @@ export function DesktopKanban({
         <DragOverlay>
           {activeCard ? (
             <div className="w-76 rotate-[1.5deg] opacity-95">
-              <CardSummary card={activeCard} onOpenCard={() => {}} />
+              <CardSummary
+                card={activeCard}
+                showImagePreview={showCardPreviews}
+                onOpenCard={() => {}}
+              />
             </div>
           ) : null}
         </DragOverlay>
@@ -934,7 +946,11 @@ export function DesktopKanban({
       <DragOverlay>
         {activeCard ? (
           <div className="w-80 rotate-[1.5deg] opacity-95">
-            <CardSummary card={activeCard} onOpenCard={() => {}} />
+            <CardSummary
+              card={activeCard}
+              showImagePreview={showCardPreviews}
+              onOpenCard={() => {}}
+            />
           </div>
         ) : null}
       </DragOverlay>

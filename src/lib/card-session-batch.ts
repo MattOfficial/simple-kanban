@@ -49,6 +49,8 @@ export interface CardSessionSnapshot {
   completedAt: string | null;
   isArchived: boolean;
   coverAttachmentId: string | null;
+  coverImageUrl: string | null;
+  showCoverPreview: boolean;
   assigneeIds: string[];
   assignedAgentId: string | null;
   labels: Map<string, string>;
@@ -101,6 +103,8 @@ export function createCardSessionSnapshot(
     completedAt: card.completed_at,
     isArchived: card.is_archived,
     coverAttachmentId: card.cover_attachment_id,
+    coverImageUrl: card.cover_image_url ?? null,
+    showCoverPreview: card.show_cover_preview ?? true,
     assigneeIds: card.assignees.map((a) => a.id),
     assignedAgentId: card.assigned_agent_id,
     labels: new Map(card.labels.map((l) => [l.id, l.name])),
@@ -356,8 +360,10 @@ export function computeCardSessionChanges(
   if (removedAttachments.length > 0) changes.removedAttachmentNames = removedAttachments;
 
   if (
-    initial.coverAttachmentId !== current.cover_attachment_id &&
-    !(initial.coverAttachmentId && removedAttIds.has(initial.coverAttachmentId) && !current.cover_attachment_id)
+    (initial.coverAttachmentId !== current.cover_attachment_id &&
+      !(initial.coverAttachmentId && removedAttIds.has(initial.coverAttachmentId) && !current.cover_attachment_id)) ||
+    initial.coverImageUrl !== (current.cover_image_url ?? null) ||
+    initial.showCoverPreview !== (current.show_cover_preview ?? true)
   ) {
     changes.coverChanged = true;
   }

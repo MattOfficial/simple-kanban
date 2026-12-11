@@ -202,6 +202,10 @@ export interface CardFull {
   scheduled_at: string | null;
   has_specific_time: boolean;
   cover_attachment_id: string | null;
+  cover_image_url: string | null;
+  cover_image_width: number | null;
+  cover_image_height: number | null;
+  show_cover_preview: boolean;
   is_archived: boolean;
   completed_at: string | null;
   archived_at: string | null;

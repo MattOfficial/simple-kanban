@@ -13,6 +13,8 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderKanban,
   Image as ImageIcon,
   LayoutTemplate,
@@ -59,6 +61,11 @@ import {
   type CardSessionSnapshot,
 } from "@/lib/card-session-batch";
 import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
+import {
+  detectImageOrientation,
+  parseHostedImageInput,
+  resolveCardCover,
+} from "@/lib/hosted-image";
 import { getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
 import { formatBytes, getInitials } from "@/lib/utils";
 import type {
@@ -254,13 +261,17 @@ export function CardDetailModal({
       return att;
     });
     if (changed) {
-      const coverAtt = curr.cover_attachment_id
-        ? nextAttachments.find((a) => a.id === curr.cover_attachment_id)
-        : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+      const resolvedCover = resolveCardCover({
+        attachments: nextAttachments,
+        coverAttachmentId: curr.cover_attachment_id,
+        coverImageUrl: curr.cover_image_url,
+        coverImageWidth: curr.cover_image_width,
+        coverImageHeight: curr.cover_image_height,
+      });
       next = {
         ...next,
         attachments: nextAttachments,
-        cover_url: next.cover_url ?? coverAtt?.signed_url ?? null,
+        cover_url: next.cover_url ?? resolvedCover.url,
       };
     }
 
@@ -275,6 +286,18 @@ export function CardDetailModal({
         links: touched.links ? next.links : cardProp.links,
         attachments: touched.attachments ? next.attachments : cardProp.attachments,
         comments: touched.comments ? next.comments : cardProp.comments,
+        cover_image_url: touched.cover
+          ? next.cover_image_url
+          : next.cover_image_url ?? cardProp.cover_image_url ?? null,
+        cover_image_width: touched.cover
+          ? next.cover_image_width
+          : next.cover_image_width ?? cardProp.cover_image_width ?? null,
+        cover_image_height: touched.cover
+          ? next.cover_image_height
+          : next.cover_image_height ?? cardProp.cover_image_height ?? null,
+        show_cover_preview: touched.cover
+          ? next.show_cover_preview
+          : cardProp.show_cover_preview ?? next.show_cover_preview ?? true,
         cover_url: touched.cover ? next.cover_url : next.cover_url ?? cardProp.cover_url ?? null,
       };
       changed = true;
@@ -489,6 +512,14 @@ export function CardDetailModal({
   const [linkLabel, setLinkLabel] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
 
+  const [editingCoverImage, setEditingCoverImage] = useState(false);
+  const [coverImageInputDraft, setCoverImageInputDraft] = useState(card.cover_image_url ?? "");
+  const [detectedCoverDims, setDetectedCoverDims] = useState<{
+    src: string;
+    width: number;
+    height: number;
+  } | null>(null);
+
   const [commentBody, setCommentBody] = useState("");
 
   const [scheduledDate, setScheduledDate] = useState(
@@ -512,6 +543,7 @@ export function CardDetailModal({
           showAddCopyField ||
           addingChecklist ||
           addingLink ||
+          editingCoverImage ||
           showMoveBoardForm ||
           showSaveTemplateForm
       ),
@@ -522,6 +554,7 @@ export function CardDetailModal({
         setShowAddCopyField(false);
         setAddingChecklist(false);
         setAddingLink(false);
+        setEditingCoverImage(false);
         setShowMoveBoardForm(false);
         setShowSaveTemplateForm(false);
       },
@@ -600,6 +633,108 @@ export function CardDetailModal({
         patchCard((curr) => ({ ...curr, description: prevDesc }));
       }
       showToast(err instanceof Error ? err.message : "Failed to save notes", "error");
+    }
+  }
+
+  async function handleSaveHostedImage(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    const trimmed = coverImageInputDraft.trim();
+    const parsed = trimmed ? parseHostedImageInput(trimmed) : null;
+    if (trimmed && !parsed) {
+      showToast(
+        "Invalid hosted image URL — paste an http(s) URL or Markdown image link.",
+        "error"
+      );
+      return;
+    }
+
+    setEditingCoverImage(false);
+    const prevSnapshot = latestCardRef.current;
+    const seq = ++fieldSeqRef.current.cover;
+    localTouchedCollectionsRef.current.cover = true;
+
+    const nextUrl = parsed?.url ?? null;
+    const nextWidth =
+      parsed?.width ??
+      (nextUrl && detectedCoverDims?.src === nextUrl ? detectedCoverDims.width : null);
+    const nextHeight =
+      parsed?.height ??
+      (nextUrl && detectedCoverDims?.src === nextUrl ? detectedCoverDims.height : null);
+    const nextAttachmentCoverId = nextUrl ? null : prevSnapshot.cover_attachment_id;
+    const resolvedNext = resolveCardCover({
+      attachments: prevSnapshot.attachments,
+      coverAttachmentId: nextAttachmentCoverId,
+      coverImageUrl: nextUrl,
+      coverImageWidth: nextWidth,
+      coverImageHeight: nextHeight,
+    });
+
+    patchCard((curr) => ({
+      ...curr,
+      cover_attachment_id: nextAttachmentCoverId,
+      cover_image_url: nextUrl,
+      cover_image_width: nextWidth,
+      cover_image_height: nextHeight,
+      cover_url: resolvedNext.url,
+    }));
+
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          {
+            coverAttachmentId: nextAttachmentCoverId,
+            coverImageUrl: nextUrl,
+            coverImageWidth: nextWidth,
+            coverImageHeight: nextHeight,
+          },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+      showToast(nextUrl ? "Saved hosted image preview" : "Removed hosted image preview");
+    } catch (err) {
+      if (fieldSeqRef.current.cover === seq) {
+        patchCard((curr) => ({
+          ...curr,
+          cover_attachment_id: prevSnapshot.cover_attachment_id,
+          cover_image_url: prevSnapshot.cover_image_url,
+          cover_image_width: prevSnapshot.cover_image_width,
+          cover_image_height: prevSnapshot.cover_image_height,
+          cover_url: prevSnapshot.cover_url,
+        }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to save hosted image", "error");
+    }
+  }
+
+  async function handleToggleShowCoverPreview() {
+    const prevShow = latestCardRef.current.show_cover_preview ?? true;
+    const nextShow = !prevShow;
+    const seq = ++fieldSeqRef.current.cover;
+    localTouchedCollectionsRef.current.cover = true;
+    patchCard((curr) => ({ ...curr, show_cover_preview: nextShow }));
+    try {
+      const updated = await runQueuedMutation(() =>
+        updateCardAction(
+          groupId,
+          boardId,
+          card.id,
+          { showCoverPreview: nextShow },
+          { notify: false }
+        )
+      );
+      patchCard((curr) => ({ ...curr, updated_at: updated.updated_at }));
+    } catch (err) {
+      if (fieldSeqRef.current.cover === seq) {
+        patchCard((curr) => ({ ...curr, show_cover_preview: prevShow }));
+      }
+      showToast(
+        err instanceof Error ? err.message : "Failed to update preview visibility",
+        "error"
+      );
     }
   }
 
@@ -977,13 +1112,21 @@ export function CardDetailModal({
         })
       );
       localAddedIdsRef.current.attachmentIds.add(att.id);
-      patchCard((curr) => ({
-        ...curr,
-        attachments: [...curr.attachments, att],
-        cover_url:
-          curr.cover_url ??
-          (att.mime_type.startsWith("image/") ? att.signed_url ?? null : null),
-      }));
+      patchCard((curr) => {
+        const nextAttachments = [...curr.attachments, att];
+        const resolved = resolveCardCover({
+          attachments: nextAttachments,
+          coverAttachmentId: curr.cover_attachment_id,
+          coverImageUrl: curr.cover_image_url,
+          coverImageWidth: curr.cover_image_width,
+          coverImageHeight: curr.cover_image_height,
+        });
+        return {
+          ...curr,
+          attachments: nextAttachments,
+          cover_url: curr.cover_url ?? resolved.url,
+        };
+      });
       showToast(`Uploaded ${file.name}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Upload failed", "error");
@@ -1456,6 +1599,286 @@ export function CardDetailModal({
         <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-[1fr_330px]">
           {/* Left Main Content */}
           <div className="p-4 sm:p-5 space-y-6 border-b-2 lg:border-b-0 lg:border-r-2 border-[var(--border)]">
+            {/* Hosted Image Preview (Board card preview, adaptive portrait/landscape) */}
+            <section className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--muted)] flex items-center gap-1.5">
+                    <ImageIcon className="h-3.5 w-3.5" /> Image Preview Link
+                  </h3>
+                  {card.cover_image_url && (() => {
+                    const liveW =
+                      detectedCoverDims?.src === card.cover_image_url
+                        ? detectedCoverDims.width
+                        : card.cover_image_width;
+                    const liveH =
+                      detectedCoverDims?.src === card.cover_image_url
+                        ? detectedCoverDims.height
+                        : card.cover_image_height;
+                    const orient = detectImageOrientation(liveW, liveH);
+                    if (!orient) return null;
+                    return (
+                      <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                        {orient}
+                        {liveW && liveH ? ` · ${liveW}×${liveH}` : ""}
+                      </span>
+                    );
+                  })()}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(card.cover_image_url || card.cover_url) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleShowCoverPreview()}
+                      title="Board only — never shown in Calendar view"
+                      className={`nb-btn-sm inline-flex items-center gap-1 px-2.5 py-1 text-xs ${
+                        card.show_cover_preview !== false
+                          ? "bg-[var(--primary)] text-[var(--primary-fg)]"
+                          : "bg-[var(--surface-2)] text-[var(--muted)]"
+                      }`}
+                    >
+                      {card.show_cover_preview !== false ? (
+                        <>
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Shown on board</span>
+                        </>
+                      ) : (
+                        <>
+                          <EyeOff className="h-3.5 w-3.5" />
+                          <span>Hidden on board</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {!editingCoverImage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCoverImageInputDraft(card.cover_image_url ?? "");
+                        setEditingCoverImage(true);
+                      }}
+                      className="nb-btn-sm inline-flex items-center gap-1 bg-[var(--surface-2)] px-2.5 py-1 text-xs"
+                    >
+                      {card.cover_image_url ? (
+                        <>
+                          <Pencil className="h-3 w-3" /> Edit Link
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="h-3.5 w-3.5" /> Add Image Link
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {editingCoverImage && (
+                <form onSubmit={handleSaveHostedImage} className="nb-well p-3 space-y-2.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={coverImageInputDraft}
+                    onChange={(e) => setCoverImageInputDraft(e.target.value)}
+                    placeholder="Paste URL or [cover.png (230×337)](https://...)"
+                    className="nb-input w-full px-3 py-2 text-xs font-mono"
+                  />
+                  {(() => {
+                    const trimmedDraft = coverImageInputDraft.trim();
+                    const parsedDraft = trimmedDraft ? parseHostedImageInput(trimmedDraft) : null;
+                    if (trimmedDraft && !parsedDraft) {
+                      return (
+                        <p className="text-[11px] font-bold text-[var(--danger)]">
+                          Enter a valid http(s) URL or Markdown image link like{" "}
+                          <span className="font-mono">[name (230×337)](https://...)</span>.
+                        </p>
+                      );
+                    }
+                    if (!parsedDraft) return null;
+                    const draftW =
+                      parsedDraft.width ??
+                      (detectedCoverDims?.src === parsedDraft.url ? detectedCoverDims.width : null);
+                    const draftH =
+                      parsedDraft.height ??
+                      (detectedCoverDims?.src === parsedDraft.url ? detectedCoverDims.height : null);
+                    const draftOrient = detectImageOrientation(draftW, draftH);
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-center rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] p-2">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={parsedDraft.url}
+                            alt={parsedDraft.label ?? card.title}
+                            onLoad={(e) => {
+                              const { naturalWidth, naturalHeight } = e.currentTarget;
+                              if (naturalWidth > 0 && naturalHeight > 0) {
+                                setDetectedCoverDims({
+                                  src: parsedDraft.url,
+                                  width: naturalWidth,
+                                  height: naturalHeight,
+                                });
+                              }
+                            }}
+                            className={
+                              draftOrient === "portrait"
+                                ? "max-h-44 w-auto rounded-[3px] border border-[var(--border)] object-contain"
+                                : draftOrient === "landscape"
+                                ? "max-h-36 w-full rounded-[3px] object-cover"
+                                : "max-h-40 w-auto max-w-full rounded-[3px] object-contain"
+                            }
+                          />
+                        </div>
+                        <div className="text-[10px] font-mono font-bold text-[var(--muted)] truncate">
+                          Resolved: {parsedDraft.url}
+                          {draftOrient ? ` · ${draftOrient}` : ""}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  <div className="flex flex-wrap justify-between items-center gap-2 pt-1">
+                    {card.cover_image_url ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCoverImageInputDraft("");
+                          void (async () => {
+                            setEditingCoverImage(false);
+                            const prevSnapshot = latestCardRef.current;
+                            const seq = ++fieldSeqRef.current.cover;
+                            localTouchedCollectionsRef.current.cover = true;
+                            const resolved = resolveCardCover({
+                              attachments: prevSnapshot.attachments,
+                              coverAttachmentId: prevSnapshot.cover_attachment_id,
+                              coverImageUrl: null,
+                              coverImageWidth: null,
+                              coverImageHeight: null,
+                            });
+                            patchCard((curr) => ({
+                              ...curr,
+                              cover_image_url: null,
+                              cover_image_width: null,
+                              cover_image_height: null,
+                              cover_url: resolved.url,
+                            }));
+                            try {
+                              await runQueuedMutation(() =>
+                                updateCardAction(
+                                  groupId,
+                                  boardId,
+                                  card.id,
+                                  {
+                                    coverImageUrl: null,
+                                    coverImageWidth: null,
+                                    coverImageHeight: null,
+                                  },
+                                  { notify: false }
+                                )
+                              );
+                              showToast("Removed hosted image link");
+                            } catch (err) {
+                              if (fieldSeqRef.current.cover === seq) {
+                                patchCard((curr) => ({
+                                  ...curr,
+                                  cover_image_url: prevSnapshot.cover_image_url,
+                                  cover_image_width: prevSnapshot.cover_image_width,
+                                  cover_image_height: prevSnapshot.cover_image_height,
+                                  cover_url: prevSnapshot.cover_url,
+                                }));
+                              }
+                              showToast(
+                                err instanceof Error ? err.message : "Failed to remove hosted image",
+                                "error"
+                              );
+                            }
+                          })();
+                        }}
+                        className="nb-btn-sm px-2.5 py-1 bg-[var(--surface)] text-xs text-[var(--danger)]"
+                      >
+                        Clear Image
+                      </button>
+                    ) : (
+                      <span className="text-[11px] font-medium text-[var(--muted)]">
+                        Supports direct URLs or Markdown links.
+                      </span>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setEditingCoverImage(false)}
+                        className="nb-btn-sm px-2.5 py-1 bg-[var(--surface-2)] text-xs"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="nb-btn-sm px-3 py-1 bg-[var(--primary)] text-[var(--primary-fg)] text-xs"
+                      >
+                        Save Link
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
+              {!editingCoverImage && card.cover_image_url && (() => {
+                const liveW =
+                  detectedCoverDims?.src === card.cover_image_url
+                    ? detectedCoverDims.width
+                    : card.cover_image_width;
+                const liveH =
+                  detectedCoverDims?.src === card.cover_image_url
+                    ? detectedCoverDims.height
+                    : card.cover_image_height;
+                const orient = detectImageOrientation(liveW, liveH);
+                return (
+                  <div className="nb-well p-2.5 space-y-2">
+                    <div className="flex items-center justify-center rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] p-2">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={card.cover_image_url}
+                        alt={card.title}
+                        onLoad={(e) => {
+                          const { naturalWidth, naturalHeight } = e.currentTarget;
+                          if (naturalWidth > 0 && naturalHeight > 0) {
+                            setDetectedCoverDims({
+                              src: card.cover_image_url!,
+                              width: naturalWidth,
+                              height: naturalHeight,
+                            });
+                          }
+                        }}
+                        className={
+                          orient === "portrait"
+                            ? "max-h-64 w-auto rounded-[3px] border border-[var(--border)] object-contain shadow-[var(--shadow-sm)]"
+                            : orient === "landscape"
+                            ? "max-h-52 w-full rounded-[3px] object-cover"
+                            : "max-h-56 w-auto max-w-full rounded-[3px] object-contain"
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <a
+                        href={card.cover_image_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-mono font-bold text-[var(--primary)] hover:underline min-w-0 truncate"
+                      >
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{card.cover_image_url}</span>
+                      </a>
+                      <span className="shrink-0 font-bold text-[var(--muted)]">
+                        {card.show_cover_preview === false
+                          ? "Hidden on board card"
+                          : "Board only (hidden on Calendar)"}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+            </section>
+
             {/* Dedicated 1-Click Copy Fields */}
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2121,11 +2544,20 @@ export function CardDetailModal({
                                   const prevCoverId = latestCardRef.current.cover_attachment_id;
                                   const prevCoverUrl = latestCardRef.current.cover_url;
                                   localTouchedCollectionsRef.current.cover = true;
-                                  patchCard((curr) => ({
-                                    ...curr,
-                                    cover_attachment_id: nextCover,
-                                    cover_url: nextCover ? att.signed_url ?? null : null,
-                                  }));
+                                  patchCard((curr) => {
+                                    const resolved = resolveCardCover({
+                                      attachments: curr.attachments,
+                                      coverAttachmentId: nextCover,
+                                      coverImageUrl: curr.cover_image_url,
+                                      coverImageWidth: curr.cover_image_width,
+                                      coverImageHeight: curr.cover_image_height,
+                                    });
+                                    return {
+                                      ...curr,
+                                      cover_attachment_id: nextCover,
+                                      cover_url: resolved.url,
+                                    };
+                                  });
                                   try {
                                     const updated = await runQueuedMutation(() =>
                                       updateCardAction(
@@ -2185,13 +2617,23 @@ export function CardDetailModal({
                                 const prevCoverId = latestCardRef.current.cover_attachment_id;
                                 const prevCoverUrl = latestCardRef.current.cover_url;
                                 localTouchedCollectionsRef.current.attachments = true;
-                                patchCard((curr) => ({
-                                  ...curr,
-                                  attachments: curr.attachments.filter((x) => x.id !== att.id),
-                                  ...(isCover
-                                    ? { cover_attachment_id: null, cover_url: null }
-                                    : {}),
-                                }));
+                                patchCard((curr) => {
+                                  const nextAttachments = curr.attachments.filter((x) => x.id !== att.id);
+                                  const nextCoverAttachmentId = isCover ? null : curr.cover_attachment_id;
+                                  const resolved = resolveCardCover({
+                                    attachments: nextAttachments,
+                                    coverAttachmentId: nextCoverAttachmentId,
+                                    coverImageUrl: curr.cover_image_url,
+                                    coverImageWidth: curr.cover_image_width,
+                                    coverImageHeight: curr.cover_image_height,
+                                  });
+                                  return {
+                                    ...curr,
+                                    attachments: nextAttachments,
+                                    cover_attachment_id: nextCoverAttachmentId,
+                                    cover_url: resolved.url,
+                                  };
+                                });
                                 try {
                                   await runQueuedMutation(() =>
                                     deleteAttachmentAction(

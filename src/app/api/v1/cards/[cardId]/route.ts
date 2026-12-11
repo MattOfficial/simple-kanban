@@ -39,6 +39,11 @@ export async function PATCH(
       priority?: CardPriority;
       scheduledAt?: string | null;
       hasSpecificTime?: boolean;
+      coverAttachmentId?: string | null;
+      coverImageUrl?: string | null;
+      coverImageWidth?: number | null;
+      coverImageHeight?: number | null;
+      showCoverPreview?: boolean;
       isCompleted?: boolean;
       isArchived?: boolean;
     };

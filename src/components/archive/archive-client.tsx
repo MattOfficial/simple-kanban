@@ -27,6 +27,7 @@ import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { AppShell } from "@/components/navigation/app-shell";
 import { useToast } from "@/components/ui/toast";
 import { getCardTintStyle, getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
+import { resolveCardCover } from "@/lib/hosted-image";
 import { formatBytes, formatScheduledBadge, getInitials } from "@/lib/utils";
 import type {
   AgentIdentity,
@@ -201,13 +202,17 @@ export function ArchiveClient({
                 ...att,
                 signed_url: signedById.get(att.id) ?? att.signed_url ?? null,
               }));
-              const coverAtt = c.cover_attachment_id
-                ? nextAttachments.find((a) => a.id === c.cover_attachment_id)
-                : nextAttachments.find((a) => a.mime_type.startsWith("image/"));
+              const resolvedCover = resolveCardCover({
+                attachments: nextAttachments,
+                coverAttachmentId: c.cover_attachment_id,
+                coverImageUrl: c.cover_image_url,
+                coverImageWidth: c.cover_image_width,
+                coverImageHeight: c.cover_image_height,
+              });
               return {
                 ...c,
                 attachments: nextAttachments,
-                cover_url: c.cover_url ?? coverAtt?.signed_url ?? null,
+                cover_url: c.cover_url ?? resolvedCover.url,
               };
             })
           );
@@ -551,7 +556,7 @@ export function ArchiveClient({
                           )}
                         </div>
                       </div>
-                      {card.cover_url && (
+                      {card.cover_url && card.show_cover_preview !== false && (
                         <div className="h-12 w-16 rounded-[4px] overflow-hidden border-2 border-[var(--border)] bg-[var(--surface-2)] shrink-0">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
