@@ -420,28 +420,22 @@ export function AppShell({
         </div>
 
         {/* User Footer */}
-        <div className="p-3 border-t-2 border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              style={{
-                backgroundColor: userAccentColor,
-                color: getContrastTextColor(userAccentColor),
-              }}
-              className="h-8 w-8 rounded-[var(--radius-base)] border-2 border-[var(--border)] shadow-[var(--shadow-sm)] flex items-center justify-center text-xs font-extrabold shrink-0"
-            >
-              {getInitials(profile.display_name)}
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-extrabold truncate">{profile.display_name}</div>
-              <div className="text-[10px] font-medium text-[var(--muted)] truncate">
-                {profile.email}
-              </div>
+        <div className="p-3 border-t-2 border-[var(--border)] bg-[var(--surface-2)] flex items-center gap-2.5 min-w-0">
+          <div
+            style={{
+              backgroundColor: userAccentColor,
+              color: getContrastTextColor(userAccentColor),
+            }}
+            className="h-8 w-8 rounded-[var(--radius-base)] border-2 border-[var(--border)] shadow-[var(--shadow-sm)] flex items-center justify-center text-xs font-extrabold shrink-0"
+          >
+            {getInitials(profile.display_name)}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-extrabold truncate">{profile.display_name}</div>
+            <div className="text-[10px] font-medium text-[var(--muted)] truncate">
+              {profile.email}
             </div>
           </div>
-          <SignOutButton
-            iconOnly
-            className="nb-btn-sm p-1.5 bg-[var(--surface)] text-[var(--fg)] disabled:opacity-50"
-          />
         </div>
       </aside>
 
