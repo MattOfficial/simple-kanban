@@ -4,6 +4,15 @@ import { buildFallbackProfile } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeTelegramUsername, slugify } from "@/lib/utils";
 import { resolveCardCover } from "@/lib/hosted-image";
+import {
+  buildEmptyWorkflowCardFields,
+  computeIsCardOverdue,
+  INSTAGRAM_REEL_TEMPLATE_NAME,
+  INSTAGRAM_REEL_TEMPLATE_PRESET,
+  normalizeMentions,
+  redactSecretsForMcp,
+  validateInstagramCaption,
+} from "@/lib/publishing";
 import { isCardDueForAutoArchive } from "@/lib/finished-tickets";
 import {
   autoArchiveExpiredCardRows,
@@ -18,6 +27,7 @@ import {
 import type {
   AgentIdentity,
   ArchiveWorkspaceData,
+  ArtifactMetadata,
   Board,
   BoardWorkspaceData,
   CardAttachment,
@@ -25,6 +35,7 @@ import type {
   CardFull,
   CardLink,
   CardTemplate,
+  CardWorkflowStatus,
   Category,
   Checklist,
   ChecklistItem,
@@ -35,6 +46,8 @@ import type {
   Label,
   NotificationItem,
   Profile,
+  SiblingCardSummary,
+  SlimCardSummary,
   Swimlane,
 } from "@/types/database";
 
@@ -90,6 +103,183 @@ async function signSelectedAttachmentUrls(
     });
   }
   return signedUrlMap;
+}
+
+async function loadSiblingCardsMap(
+  db: SupabaseClient,
+  rawCards: Record<string, unknown>[]
+): Promise<Map<string, SiblingCardSummary[]>> {
+  const slugs = [
+    ...new Set(
+      rawCards
+        .map((c) => (typeof c.excerpt_slug === "string" ? c.excerpt_slug.trim() : ""))
+        .filter(Boolean)
+    ),
+  ];
+  const map = new Map<string, SiblingCardSummary[]>();
+  if (slugs.length === 0) return map;
+
+  const { data: siblingRows } = await db
+    .from("cards")
+    .select(
+      "id, title, board_id, column_id, swimlane_id, platform, status, published_url, excerpt_slug"
+    )
+    .in("excerpt_slug", slugs)
+    .eq("is_archived", false);
+
+  for (const row of siblingRows ?? []) {
+    const slug = typeof row.excerpt_slug === "string" ? row.excerpt_slug : null;
+    if (!slug) continue;
+    const list = map.get(slug) ?? [];
+    list.push({
+      id: String(row.id),
+      title: String(row.title ?? ""),
+      board_id: String(row.board_id),
+      column_id: String(row.column_id),
+      swimlane_id: (row.swimlane_id as string | null) ?? null,
+      platform: (row.platform as string | null) ?? null,
+      status: ((row.status as CardWorkflowStatus) ?? "draft"),
+      published_url: (row.published_url as string | null) ?? null,
+      excerpt_slug: slug,
+    });
+    map.set(slug, list);
+  }
+  return map;
+}
+
+function buildHydratedCard(params: {
+  raw: Record<string, unknown>;
+  assignees: Profile[];
+  labels: Label[];
+  categories: Category[];
+  copyFields: CopyField[];
+  checklists: Checklist[];
+  links: CardLink[];
+  attachments: CardAttachment[];
+  comments: CardComment[];
+  agentMap: Map<string, AgentIdentity>;
+  siblingMap: Map<string, SiblingCardSummary[]>;
+  signCoverUrlsOnly?: boolean;
+}): CardFull {
+  const c = params.raw;
+  const cid = String(c.id);
+  const coverAttachmentId = (c.cover_attachment_id as string | null) ?? null;
+  const coverImageUrl = (c.cover_image_url as string | null | undefined) ?? null;
+  const storedCoverUrl = (c.cover_url as string | null | undefined) ?? null;
+  const coverImageWidth = (c.cover_image_width as number | null | undefined) ?? null;
+  const coverImageHeight = (c.cover_image_height as number | null | undefined) ?? null;
+  const showCoverPreview =
+    c.show_cover_preview === undefined || c.show_cover_preview === null
+      ? true
+      : Boolean(c.show_cover_preview);
+
+  const resolvedCover = resolveCardCover({
+    attachments: params.attachments,
+    coverAttachmentId,
+    coverImageUrl,
+    coverUrl: storedCoverUrl,
+    coverImageWidth,
+    coverImageHeight,
+  });
+
+  const defaults = buildEmptyWorkflowCardFields();
+  const status = ((c.status as CardWorkflowStatus | null | undefined) ?? defaults.status);
+  const publishAt = (c.publish_at as string | null | undefined) ?? null;
+  const isArchived = Boolean(c.is_archived);
+  const completedAt = (c.completed_at as string | null | undefined) ?? null;
+  const hashtags = Array.isArray(c.hashtags) ? (c.hashtags as string[]) : [];
+  const rawMentions = Array.isArray(c.mentions) ? (c.mentions as string[]) : [];
+  let mentions = rawMentions;
+  try {
+    if (rawMentions.length > 0) mentions = normalizeMentions(rawMentions);
+  } catch {
+    mentions = rawMentions;
+  }
+
+  const excerptSlug = (c.excerpt_slug as string | null | undefined) ?? null;
+  const siblings = excerptSlug
+    ? (params.siblingMap.get(excerptSlug) ?? []).filter((s) => s.id !== cid)
+    : [];
+
+  const igCaptionField = params.copyFields.find((f) => f.field_key === "ig_caption");
+  const finalCaption = (c.final_caption as string | null | undefined) ?? null;
+  const captionText = igCaptionField?.content ?? finalCaption ?? null;
+  const captionValidation =
+    captionText !== null && captionText !== ""
+      ? validateInstagramCaption({ caption: captionText, hashtags, mentions })
+      : undefined;
+
+  const effectiveCoverUrl =
+    params.signCoverUrlsOnly === false ? storedCoverUrl : resolvedCover.url ?? storedCoverUrl;
+
+  return {
+    ...defaults,
+    ...(c as unknown as CardFull),
+    status,
+    cover_image_url: coverImageUrl,
+    cover_image_width: coverImageWidth,
+    cover_image_height: coverImageHeight,
+    show_cover_preview: showCoverPreview,
+    cover_metadata: (c.cover_metadata as ArtifactMetadata | null | undefined) ?? null,
+    video_url: (c.video_url as string | null | undefined) ?? null,
+    video_metadata: (c.video_metadata as ArtifactMetadata | null | undefined) ?? null,
+    transcript_url: (c.transcript_url as string | null | undefined) ?? null,
+    transcript_text: (c.transcript_text as string | null | undefined) ?? null,
+    transcript_metadata: (c.transcript_metadata as ArtifactMetadata | null | undefined) ?? null,
+    source_youtube_url: (c.source_youtube_url as string | null | undefined) ?? null,
+    source_youtube_metadata:
+      (c.source_youtube_metadata as ArtifactMetadata | null | undefined) ?? null,
+    publish_at: publishAt,
+    publish_at_is_hard_deadline: Boolean(c.publish_at_is_hard_deadline),
+    is_overdue: computeIsCardOverdue({
+      publish_at: publishAt,
+      status,
+      is_archived: isArchived,
+      completed_at: completedAt,
+    }),
+    approval_requested_at: (c.approval_requested_at as string | null | undefined) ?? null,
+    approved_at: (c.approved_at as string | null | undefined) ?? null,
+    approved_by: (c.approved_by as string | null | undefined) ?? null,
+    approval_note: (c.approval_note as string | null | undefined) ?? null,
+    claimed_by_agent_id: (c.claimed_by_agent_id as string | null | undefined) ?? null,
+    claimed_at: (c.claimed_at as string | null | undefined) ?? null,
+    claim_expires_at: (c.claim_expires_at as string | null | undefined) ?? null,
+    claimed_by_agent: c.claimed_by_agent_id
+      ? params.agentMap.get(String(c.claimed_by_agent_id)) ?? null
+      : null,
+    published_url: (c.published_url as string | null | undefined) ?? null,
+    published_at: (c.published_at as string | null | undefined) ?? null,
+    platform: (c.platform as string | null | undefined) ?? null,
+    platform_account: (c.platform_account as string | null | undefined) ?? null,
+    excerpt_slug: excerptSlug,
+    music_title: (c.music_title as string | null | undefined) ?? null,
+    music_artist: (c.music_artist as string | null | undefined) ?? null,
+    music_source_url: (c.music_source_url as string | null | undefined) ?? null,
+    music_licence: (c.music_licence as string | null | undefined) ?? null,
+    music_checked_at: (c.music_checked_at as string | null | undefined) ?? null,
+    music_mood: (c.music_mood as string | null | undefined) ?? null,
+    music_avoid: (c.music_avoid as string | null | undefined) ?? null,
+    final_caption: finalCaption,
+    hashtags,
+    mentions,
+    sibling_cards: siblings,
+    ...(captionValidation ? { caption_validation: captionValidation } : {}),
+    assignees: params.assignees,
+    assigned_agent: c.assigned_agent_id
+      ? params.agentMap.get(String(c.assigned_agent_id)) ?? null
+      : null,
+    created_by_agent: c.created_by_agent_id
+      ? params.agentMap.get(String(c.created_by_agent_id)) ?? null
+      : null,
+    labels: params.labels,
+    categories: params.categories,
+    copy_fields: params.copyFields,
+    checklists: params.checklists,
+    links: params.links,
+    attachments: params.attachments,
+    comments: params.comments,
+    cover_url: effectiveCoverUrl,
+  };
 }
 
 export async function hydrateCardsForBoard(
@@ -152,7 +342,10 @@ export async function hydrateCardsForBoard(
 
   // Generate short-lived signed URLs for attachments
   const attachmentRows = (attachmentsRes.data ?? []) as CardAttachment[];
-  const signedUrlMap = await signSelectedAttachmentUrls(db, attachmentRows);
+  const [signedUrlMap, siblingMap] = await Promise.all([
+    signSelectedAttachmentUrls(db, attachmentRows),
+    loadSiblingCardsMap(db, rawCards),
+  ]);
 
   return rawCards.map((c) => {
     const cid = String(c.id);
@@ -197,44 +390,19 @@ export async function hydrateCardsForBoard(
       agentMap
     );
 
-    const coverAttachmentId = (c.cover_attachment_id as string | null) ?? null;
-    const coverImageUrl = (c.cover_image_url as string | null | undefined) ?? null;
-    const coverImageWidth = (c.cover_image_width as number | null | undefined) ?? null;
-    const coverImageHeight = (c.cover_image_height as number | null | undefined) ?? null;
-    const showCoverPreview =
-      c.show_cover_preview === undefined || c.show_cover_preview === null
-        ? true
-        : Boolean(c.show_cover_preview);
-    const resolvedCover = resolveCardCover({
-      attachments,
-      coverAttachmentId,
-      coverImageUrl,
-      coverImageWidth,
-      coverImageHeight,
-    });
-
-    return {
-      ...(c as unknown as CardFull),
-      cover_image_url: coverImageUrl,
-      cover_image_width: coverImageWidth,
-      cover_image_height: coverImageHeight,
-      show_cover_preview: showCoverPreview,
+    return buildHydratedCard({
+      raw: c,
       assignees: cardAssignees,
-      assigned_agent: c.assigned_agent_id
-        ? agentMap.get(String(c.assigned_agent_id)) ?? null
-        : null,
-      created_by_agent: c.created_by_agent_id
-        ? agentMap.get(String(c.created_by_agent_id)) ?? null
-        : null,
       labels: cardLabels,
       categories: cardCategories,
-      copy_fields: copyFields,
+      copyFields,
       checklists,
       links,
       attachments,
       comments,
-      cover_url: resolvedCover.url,
-    };
+      agentMap,
+      siblingMap,
+    });
   });
 }
 
@@ -349,18 +517,24 @@ async function hydrateEmbeddedCardRows(
     }
   }
 
-  const signedUrlMap = new Map<string, string>();
-  if (attachmentsToSign.length > 0) {
-    const paths = attachmentsToSign.map((a) => a.storage_path);
-    const { data: signed } = await db.storage.from("card-assets").createSignedUrls(paths, 3600);
-    if (signed) {
-      signed.forEach((item, idx) => {
-        if (item.signedUrl && attachmentsToSign[idx]) {
-          signedUrlMap.set(attachmentsToSign[idx].id, item.signedUrl);
+  const [siblingMap, signedUrlMap] = await Promise.all([
+    loadSiblingCardsMap(db, rawRows),
+    (async () => {
+      const map = new Map<string, string>();
+      if (attachmentsToSign.length > 0) {
+        const paths = attachmentsToSign.map((a) => a.storage_path);
+        const { data: signed } = await db.storage.from("card-assets").createSignedUrls(paths, 3600);
+        if (signed) {
+          signed.forEach((item, idx) => {
+            if (item.signedUrl && attachmentsToSign[idx]) {
+              map.set(attachmentsToSign[idx].id, item.signedUrl);
+            }
+          });
         }
-      });
-    }
-  }
+      }
+      return map;
+    })(),
+  ]);
 
   return rawRows.map((raw) => {
     const {
@@ -425,44 +599,20 @@ async function hydrateEmbeddedCardRows(
         return { ...cm, author_name: pr ? pr.display_name : "Member", is_agent: false };
       });
 
-    const coverAttachmentId = (cardBase.cover_attachment_id as string | null) ?? null;
-    const coverImageUrl = (cardBase.cover_image_url as string | null | undefined) ?? null;
-    const coverImageWidth = (cardBase.cover_image_width as number | null | undefined) ?? null;
-    const coverImageHeight = (cardBase.cover_image_height as number | null | undefined) ?? null;
-    const showCoverPreview =
-      cardBase.show_cover_preview === undefined || cardBase.show_cover_preview === null
-        ? true
-        : Boolean(cardBase.show_cover_preview);
-    const resolvedCover = resolveCardCover({
-      attachments,
-      coverAttachmentId,
-      coverImageUrl,
-      coverImageWidth,
-      coverImageHeight,
-    });
-
-    return {
-      ...(cardBase as unknown as CardFull),
-      cover_image_url: coverImageUrl,
-      cover_image_width: coverImageWidth,
-      cover_image_height: coverImageHeight,
-      show_cover_preview: showCoverPreview,
+    return buildHydratedCard({
+      raw: cardBase,
       assignees,
-      assigned_agent: cardBase.assigned_agent_id
-        ? agentMap.get(String(cardBase.assigned_agent_id)) ?? null
-        : null,
-      created_by_agent: cardBase.created_by_agent_id
-        ? agentMap.get(String(cardBase.created_by_agent_id)) ?? null
-        : null,
       labels: cardLabels,
       categories: cardCategories,
-      copy_fields: copyFields,
+      copyFields,
       checklists,
       links,
       attachments,
       comments,
-      cover_url: options?.signCoverUrlsOnly === false ? null : resolvedCover.url,
-    };
+      agentMap,
+      siblingMap,
+      signCoverUrlsOnly: options?.signCoverUrlsOnly,
+    });
   });
 }
 
@@ -1076,28 +1226,93 @@ export async function getWorkspaceContextForGroup(
   ]);
 
   const boardList = (boards ?? []) as Board[];
+  const sanitizedBoards = boardList.map((b) => redactSecretsForMcp(b) as Omit<Board, "calendar_ics_token">);
   const targetBoard =
     (boardId ? boardList.find((b) => b.id === boardId) : boardList[0]) ?? null;
+  const sanitizedActiveBoard = targetBoard
+    ? (redactSecretsForMcp(targetBoard) as Omit<Board, "calendar_ics_token">)
+    : null;
 
   let columns: Column[] = [];
   let swimlanes: Swimlane[] = [];
   let templates: CardTemplate[] = [];
+  let overdueCards: SlimCardSummary[] = [];
+  let readyForMusicCount = 0;
 
   if (targetBoard) {
-    const [colsRes, lanesRes, tplRes] = await Promise.all([
+    const [colsRes, lanesRes, tplRes, boardCardsRes] = await Promise.all([
       db.from("columns").select("*").eq("board_id", targetBoard.id).order("position"),
       db.from("swimlanes").select("*").eq("board_id", targetBoard.id).order("position"),
       db.from("card_templates").select("*").eq("board_id", targetBoard.id).order("created_at"),
+      db
+        .from("cards")
+        .select(
+          "id, title, status, column_id, swimlane_id, publish_at, publish_at_is_hard_deadline, assigned_agent_id, claimed_by_agent_id, claim_expires_at, excerpt_slug, updated_at, is_archived, completed_at, video_url, cover_url, cover_image_url, transcript_url, transcript_text, source_youtube_url, video_metadata, cover_metadata, source_youtube_metadata"
+        )
+        .eq("board_id", targetBoard.id)
+        .eq("is_archived", false),
     ]);
     columns = (colsRes.data ?? []) as Column[];
     swimlanes = (lanesRes.data ?? []) as Swimlane[];
     templates = (tplRes.data ?? []) as CardTemplate[];
+
+    const colMap = new Map(columns.map((c) => [c.id, c]));
+    const laneMap = new Map(swimlanes.map((l) => [l.id, l]));
+    const agentMap = new Map(directory.agents.map((a) => [a.id, a]));
+    const activeRows = (boardCardsRes.data ?? []) as Record<string, unknown>[];
+    readyForMusicCount = activeRows.filter((r) => r.status === "ready_for_music").length;
+    overdueCards = activeRows
+      .filter((r) =>
+        computeIsCardOverdue({
+          publish_at: (r.publish_at as string | null) ?? null,
+          status: (r.status as string | null) ?? "draft",
+          is_archived: Boolean(r.is_archived),
+          completed_at: (r.completed_at as string | null) ?? null,
+        })
+      )
+      .map((r) => {
+        const col = colMap.get(String(r.column_id)) ?? null;
+        const lane = r.swimlane_id ? laneMap.get(String(r.swimlane_id)) ?? null : null;
+        const ag = r.assigned_agent_id ? agentMap.get(String(r.assigned_agent_id)) ?? null : null;
+        const hasVideo = Boolean(r.video_url);
+        const hasCover = Boolean(r.cover_url || r.cover_image_url);
+        const hasSourceYt = Boolean(r.source_youtube_url);
+        const vMeta = r.video_metadata as ArtifactMetadata | null | undefined;
+        const cMeta = r.cover_metadata as ArtifactMetadata | null | undefined;
+        const sMeta = r.source_youtube_metadata as ArtifactMetadata | null | undefined;
+        return {
+          id: String(r.id),
+          title: String(r.title ?? ""),
+          status: ((r.status as CardWorkflowStatus) ?? "draft"),
+          column: col ? { id: col.id, name: col.name } : null,
+          swimlane: lane ? { id: lane.id, name: lane.name } : null,
+          publish_at: (r.publish_at as string | null) ?? null,
+          publish_at_is_hard_deadline: Boolean(r.publish_at_is_hard_deadline),
+          is_overdue: true,
+          assigned_agent: ag ? { id: ag.id, name: ag.name } : null,
+          claimed_by_agent_id: (r.claimed_by_agent_id as string | null) ?? null,
+          claim_expires_at: (r.claim_expires_at as string | null) ?? null,
+          excerpt_slug: (r.excerpt_slug as string | null) ?? null,
+          updated_at: String(r.updated_at ?? ""),
+          artifacts: {
+            has_video: hasVideo,
+            has_cover: hasCover,
+            has_transcript: Boolean(r.transcript_url || r.transcript_text),
+            has_source_youtube: hasSourceYt,
+            has_ig_caption: false,
+            all_required_present: false,
+            all_required_validated: Boolean(
+              hasVideo && hasCover && hasSourceYt && vMeta?.reachable && cMeta?.reachable && sMeta?.reachable
+            ),
+          },
+        };
+      });
   }
 
-  return {
+  return redactSecretsForMcp({
     group: group as Group,
-    boards: boardList,
-    active_board: targetBoard,
+    boards: sanitizedBoards,
+    active_board: sanitizedActiveBoard,
     columns,
     swimlanes,
     members: directory.members.map((m) => ({
@@ -1114,7 +1329,9 @@ export async function getWorkspaceContextForGroup(
     labels: directory.labels,
     categories: directory.categories,
     templates,
-  };
+    ready_for_music_count: readyForMusicCount,
+    overdue_cards: overdueCards,
+  });
 }
 
 export async function assertUniqueBoardName(
@@ -1865,6 +2082,7 @@ export async function createCardTemplate(
     defaultCategoryIds?: string[];
     defaultCopyFields?: unknown[];
     defaultChecklists?: unknown[];
+    defaultFields?: Record<string, unknown>;
   }
 ): Promise<CardTemplate> {
   await assertBoardInGroup(db, input.boardId, groupId);
@@ -1885,17 +2103,22 @@ export async function createCardTemplate(
     throw new Error(`A template named "${trimmedName}" already exists on this board.`);
   }
 
+  const insertData: Record<string, unknown> = {
+    board_id: input.boardId,
+    name: trimmedName,
+    default_description: input.defaultDescription ?? "",
+    default_label_ids: input.defaultLabelIds ?? [],
+    default_category_ids: input.defaultCategoryIds ?? [],
+    default_copy_fields: input.defaultCopyFields ?? [],
+    default_checklists: input.defaultChecklists ?? [],
+  };
+  if (input.defaultFields !== undefined) {
+    insertData.default_fields = input.defaultFields;
+  }
+
   const { data, error } = await db
     .from("card_templates")
-    .insert({
-      board_id: input.boardId,
-      name: trimmedName,
-      default_description: input.defaultDescription ?? "",
-      default_label_ids: input.defaultLabelIds ?? [],
-      default_category_ids: input.defaultCategoryIds ?? [],
-      default_copy_fields: input.defaultCopyFields ?? [],
-      default_checklists: input.defaultChecklists ?? [],
-    })
+    .insert(insertData)
     .select("*")
     .single();
 
@@ -1906,6 +2129,32 @@ export async function createCardTemplate(
     throw new Error(error?.message ?? "Failed to create template");
   }
   return data as CardTemplate;
+}
+
+export async function ensureInstagramReelTemplate(
+  db: SupabaseClient,
+  groupId: string,
+  boardId: string
+): Promise<CardTemplate> {
+  await assertBoardInGroup(db, boardId, groupId);
+  const { data: existing } = await db
+    .from("card_templates")
+    .select("*")
+    .eq("board_id", boardId);
+
+  const matched = ((existing ?? []) as CardTemplate[]).find(
+    (t) => t.name.trim().toLowerCase() === INSTAGRAM_REEL_TEMPLATE_NAME.toLowerCase()
+  );
+  if (matched) return matched;
+
+  return createCardTemplate(db, groupId, {
+    boardId,
+    name: INSTAGRAM_REEL_TEMPLATE_PRESET.name,
+    defaultDescription: INSTAGRAM_REEL_TEMPLATE_PRESET.default_description,
+    defaultCopyFields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_copy_fields,
+    defaultChecklists: INSTAGRAM_REEL_TEMPLATE_PRESET.default_checklists,
+    defaultFields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_fields,
+  });
 }
 
 export async function updateCardTemplate(

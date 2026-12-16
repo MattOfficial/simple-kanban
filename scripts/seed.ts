@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
+import { INSTAGRAM_REEL_TEMPLATE_PRESET } from "../src/lib/publishing";
 
 function loadLocalEnv() {
   for (const fname of [".env.local", ".env"]) {
@@ -186,7 +187,19 @@ async function main() {
       .select("*")
       .single();
     if (error || !board) throw new Error(error?.message ?? "Failed to create board");
-    console.log(`Created empty starter board: ${board.name} (0 columns, ready to configure)`);
+
+    await admin.from("card_templates").insert({
+      board_id: board.id,
+      name: INSTAGRAM_REEL_TEMPLATE_PRESET.name,
+      default_description: INSTAGRAM_REEL_TEMPLATE_PRESET.default_description,
+      default_label_ids: [],
+      default_category_ids: [],
+      default_copy_fields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_copy_fields,
+      default_checklists: INSTAGRAM_REEL_TEMPLATE_PRESET.default_checklists,
+      default_fields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_fields,
+    });
+
+    console.log(`Created empty starter board: ${board.name} (0 columns, Instagram Reel template ready)`);
   }
 
   console.log("Seed completed successfully.");

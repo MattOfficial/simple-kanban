@@ -667,10 +667,16 @@ export async function deleteCardLinkAction(groupId: string, _boardId: string, li
 }
 
 export async function registerAttachmentAction(
-  _groupId: string,
+  groupId: string,
   _boardId: string,
   cardId: string,
-  input: { storagePath: string; fileName: string; mimeType: string; sizeBytes: number }
+  input: {
+    storagePath: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    setAsCover?: boolean;
+  }
 ) {
   const { supabase, user } = await requireUserActor();
   const { data, error } = await supabase
@@ -691,7 +697,32 @@ export async function registerAttachmentAction(
     .from("card-assets")
     .createSignedUrl(input.storagePath, 3600);
 
-  return { ...data, signed_url: signed?.signedUrl ?? null };
+  let coverUrl: string | null = null;
+  let coverAttachmentId: string | null = null;
+  if (input.mimeType.startsWith("image/")) {
+    const { data: cardRow } = await supabase
+      .from("cards")
+      .select("cover_attachment_id, cover_image_url, cover_url")
+      .eq("id", cardId)
+      .maybeSingle();
+
+    const shouldPopulateCover =
+      input.setAsCover ||
+      (cardRow && !cardRow.cover_attachment_id && !cardRow.cover_image_url && !cardRow.cover_url);
+
+    if (shouldPopulateCover) {
+      const synced = await cardService.syncCoverFromAttachment(supabase, groupId, cardId, data.id);
+      coverUrl = synced.coverUrl;
+      coverAttachmentId = data.id;
+    }
+  }
+
+  return {
+    ...data,
+    signed_url: signed?.signedUrl ?? null,
+    auto_cover_url: coverUrl,
+    auto_cover_attachment_id: coverAttachmentId,
+  };
 }
 
 export async function deleteAttachmentAction(

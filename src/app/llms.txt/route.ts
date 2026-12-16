@@ -15,8 +15,9 @@ export async function GET() {
 2. Fresh boards start with ZERO default columns or swimlanes. If the board is empty and the user asks you to set up their workflow, create columns and swimlanes using \`create_column\` and \`create_swimlane\`.
 3. Put user-copyable social content (titles, hooks, captions, hashtags, descriptions) inside \`copy_fields\` so team members can copy them with 1 tap on mobile and desktop.
 4. When creating or updating cards, include \`scheduled_at\` (ISO datetime) whenever a publish date is known so it appears on the Calendar view.
-5. Check \`search_cards\` with \`assignee\` set to your agent name to find tickets assigned directly to your AI queue.
-6. Tickets in columns with \`is_done_column=true\` or marked \`is_completed=true\` are finished and automatically archive after 7 days (still searchable via \`include_archived=true\`).
+5. Check \`search_cards\` with \`ready_only=true\`, \`slim=true\`, \`updated_since\`, or \`get_card_changes\` to find cards ready for autonomous publishing without scanning the full board.
+6. Claim a card with \`claim_card\` before processing, verify artifact URLs via \`validate_artifacts\`, and use \`record_publish\` with a stable \`idempotency_key\` when writing back \`published_url\` and music licence details.
+7. Tickets in columns with \`is_done_column=true\` or marked \`is_completed=true\` are finished and automatically archive after 7 days (still searchable via \`include_archived=true\`).
 `;
 
   return new NextResponse(guide, {

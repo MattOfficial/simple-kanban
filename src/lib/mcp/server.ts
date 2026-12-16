@@ -2,34 +2,63 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { agentHasRole, type AuthenticatedAgent } from "@/lib/auth/agent-auth";
+import {
+  normalizeHashtags,
+  normalizeMentions,
+  redactSecretsForMcp,
+  validateInstagramCaption,
+} from "@/lib/publishing";
+import { artifactMetadataSchema, workflowStatusSchema } from "@/lib/validation/schemas";
 import type { ActorContext } from "@/lib/services/context";
 import * as workspaceService from "@/lib/services/workspace-service";
 import * as cardService from "@/lib/services/card-service";
 
 function jsonResult(data: unknown) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(redactSecretsForMcp(data), null, 2),
+      },
+    ],
   };
 }
 
-function errorResult(message: string) {
+function errorResult(message: string, details?: Record<string, unknown>) {
   return {
     isError: true,
-    content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(redactSecretsForMcp({ error: message, ...(details ?? {}) })),
+      },
+    ],
   };
+}
+
+function formatToolError(err: unknown, fallback: string) {
+  if (err instanceof cardService.WorkflowValidationError) {
+    return errorResult(err.message, err.details);
+  }
+  return errorResult(err instanceof Error ? err.message : fallback);
 }
 
 const SERVER_INSTRUCTIONS = `You are connected to Simple Kanban, a YouTube & Instagram creator workflow board.
 Follow these rules:
-1. Always call get_workspace_context first so you know existing boards, columns, custom swimlanes, team members, AI agents, labels, categories, and card templates.
+1. Always call get_workspace_context first so you know existing boards, columns, custom swimlanes, team members, AI agents, labels, categories, card templates, and any overdue cards.
 2. Fresh boards start with ZERO default columns or swimlanes. If the board is empty and the user asks you to set up or organize their board, use create_column and create_swimlane first.
-3. Store user-copyable social content (titles, hooks, captions, hashtags, descriptions, pinned comments) inside copy_fields using clear field_key values (e.g., yt_title, yt_description, hook, caption, hashtags) so teammates can copy them in 1 tap on phone or desktop.
-4. Use categories (via create_category and create_card/update_card categories) and card templates (list_templates, create_template, or create_card template) to organize and standardize recurring content formats.
-5. Set scheduled_at (ISO datetime) whenever a publish date is known so the ticket appears on the Calendar view.
-6. To check tickets assigned to your own AI queue, call search_cards with assignee set to your agent name.
-7. Tickets moved to a column with is_done_column=true (or updated with is_completed=true) are marked finished and automatically archive 7 days after completion (searchable with include_archived=true).`;
+3. Store user-copyable social content (titles, hooks, ig_caption, hashtags, transcript, music_mood) inside copy_fields so teammates can copy them in 1 tap on phone or desktop. Keep hashtags separate from ig_caption and aim for <= 2,000 characters in ig_caption (2,200 max) to leave room for music attribution.
+4. For autonomous Instagram Reel publishing, use the "Instagram Reel" template, fill video_url, cover_url, source_youtube_url, transcript, and ig_caption, validate reachability with validate_artifacts, and transition status to ready_for_music.
+5. Before processing a ready reel, call claim_card to acquire an exclusive lease lock (and release_card if aborted). Use search_cards with slim=true, ready_only=true, status, or updated_since (and get_card_changes) to poll efficiently.
+6. Set publish_at (RFC 3339 with timezone offset) and publish_at_is_hard_deadline when scheduling slots. Set scheduled_at whenever a calendar date is known.
+7. After publishing, call record_publish with a deterministic idempotency_key so retries cannot create duplicate links, comments, or copy fields, and duplicate excerpts/published URLs are blocked.
+8. Tickets moved to a column with is_done_column=true (or updated with is_completed=true) are marked finished and automatically archive 7 days after completion (searchable with include_archived=true).`;
 
-export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAgent) {
+export function createKanbanMcpServer(
+  db: SupabaseClient,
+  auth: AuthenticatedAgent,
+  options?: { fetchImpl?: typeof fetch }
+) {
   const server = new McpServer(
     { name: "simple-kanban", version: "1.0.0" },
     { instructions: SERVER_INSTRUCTIONS }
@@ -408,44 +437,109 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     }
   );
 
+  server.registerTool(
+    "ensure_instagram_reel_template",
+    {
+      description:
+        "Ensure the built-in Instagram Reel card template (with ig_caption, hashtags, transcript, music_mood copy fields and 7-step publishing checklist) exists on the board.",
+      inputSchema: {
+        board_id: z.string().uuid().optional(),
+      },
+    },
+    async ({ board_id }) => {
+      try {
+        requireWrite();
+        const boardId = await resolveBoardId(board_id);
+        const tpl = await workspaceService.ensureInstagramReelTemplate(db, auth.groupId, boardId);
+        return jsonResult(tpl);
+      } catch (err) {
+        return formatToolError(err, "Failed to ensure Instagram Reel template");
+      }
+    }
+  );
+
   // 3. Card Search & Inspection
   server.registerTool(
     "search_cards",
     {
       description:
-        "Search tickets across title, description, and copy fields. Filter by column, swimlane, assignee (human email/name or AI agent name or 'unassigned'), label, category, or scheduled date range.",
+        "Search tickets across title, description, and copy fields. Supports workflow status, assigned_agent, ready_only, overdue_only, updated_since cursor, and slim mode.",
       inputSchema: {
         board_id: z.string().uuid().optional(),
         query: z.string().optional(),
         column: z.string().optional().describe("Column UUID or exact name"),
         swimlane: z.string().optional().describe("Swimlane UUID or exact name"),
         assignee: z.string().optional().describe("Email, display name, AI agent name, or 'unassigned'"),
+        assigned_agent: z.string().optional().describe("Filter by AI agent name, UUID, or 'unassigned'"),
         label: z.string().optional(),
         category: z.string().optional().describe("Category UUID or exact name"),
+        status: z
+          .union([workflowStatusSchema, z.array(workflowStatusSchema)])
+          .optional()
+          .describe("Workflow status or list of statuses"),
+        ready_only: z
+          .boolean()
+          .optional()
+          .describe("Only cards in status=ready_for_music"),
+        unclaimed_only: z
+          .boolean()
+          .optional()
+          .describe("Exclude cards currently locked by an unexpired claim"),
+        overdue_only: z
+          .boolean()
+          .optional()
+          .describe("Only unpublished cards whose publish_at timestamp has passed"),
+        updated_since: z
+          .string()
+          .optional()
+          .describe("ISO timestamp cursor; returns cards with updated_at > updated_since"),
         scheduled_from: z.string().optional().describe("ISO date/datetime"),
         scheduled_to: z.string().optional().describe("ISO date/datetime"),
         include_archived: z.boolean().optional().default(false),
+        slim: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Return slim summaries (id, title, status, column, swimlane, publish_at, artifact presence)"),
         limit: z.number().int().min(1).max(100).optional().default(25),
       },
     },
     async (args) => {
       try {
-        const cards = await cardService.searchCards(db, auth.groupId, {
+        const searchParams: cardService.SearchCardsParams = {
           boardId: args.board_id,
           query: args.query,
           column: args.column,
           swimlane: args.swimlane,
           assignee: args.assignee,
+          assignedAgent: args.assigned_agent,
           label: args.label,
           category: args.category,
+          status: args.status,
+          readyOnly: args.ready_only,
+          unclaimedOnly: args.unclaimed_only,
+          overdueOnly: args.overdue_only,
+          updatedSince: args.updated_since,
           scheduledFrom: args.scheduled_from,
           scheduledTo: args.scheduled_to,
           includeArchived: args.include_archived,
           limit: args.limit,
+        };
+        const cards = args.slim
+          ? await cardService.searchCards(db, auth.groupId, { ...searchParams, slim: true })
+          : await cardService.searchCards(db, auth.groupId, searchParams);
+        const maxUpdated = cards
+          .map((c) => c.updated_at)
+          .filter(Boolean)
+          .sort()
+          .pop();
+        return jsonResult({
+          count: cards.length,
+          next_cursor: maxUpdated ?? args.updated_since ?? null,
+          cards,
         });
-        return jsonResult({ count: cards.length, cards });
       } catch (err) {
-        return errorResult(err instanceof Error ? err.message : "Search failed");
+        return formatToolError(err, "Search failed");
       }
     }
   );
@@ -472,7 +566,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     "create_card",
     {
       description:
-        "Create a rich ticket with column, optional swimlane, template, categories, labels, assignees, copyable fields (title/hook/caption/hashtags), checklists, links, and scheduled publish date.",
+        "Create a rich ticket with column, optional swimlane, template, categories, labels, assignees, structured artifacts, workflow status, publish deadline, copy fields, checklists, and links.",
       inputSchema: {
         board_id: z.string().uuid().optional(),
         column: z.string().min(1).describe("Target column ID or exact name"),
@@ -480,13 +574,20 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
         title: z.string().min(1).max(200),
         description: z.string().optional().default(""),
         priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
+        status: workflowStatusSchema.optional(),
         scheduled_at: z.string().nullable().optional().describe("ISO datetime e.g. 2026-12-05T18:00:00Z"),
         has_specific_time: z.boolean().optional().default(false),
+        publish_at: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("RFC 3339 datetime with timezone offset e.g. 2026-12-18T18:00:00+05:30"),
+        publish_at_is_hard_deadline: z.boolean().optional(),
         assignees: z.array(z.string()).optional().describe("Emails, display names, or user IDs"),
         assigned_agent: z.string().optional().describe("Optional AI agent name or ID"),
         labels: z.array(z.string()).optional().describe("Label names or IDs"),
         categories: z.array(z.string()).optional().describe("Category names or IDs"),
-        template: z.string().optional().describe("Optional template name or ID"),
+        template: z.string().optional().describe("Optional template name or ID (e.g. 'Instagram Reel')"),
         is_completed: z.boolean().optional().describe("Mark ticket finished right away (auto-archives after 7 days)"),
         cover_image_url: z
           .string()
@@ -497,6 +598,24 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           .boolean()
           .optional()
           .describe("Whether to display the image preview on the board card (default true)"),
+        video_url: z.string().nullable().optional(),
+        video_metadata: artifactMetadataSchema.nullable().optional(),
+        cover_url: z.string().nullable().optional(),
+        cover_metadata: artifactMetadataSchema.nullable().optional(),
+        transcript_url: z.string().nullable().optional(),
+        transcript_text: z.string().nullable().optional(),
+        transcript_metadata: artifactMetadataSchema.nullable().optional(),
+        source_youtube_url: z.string().nullable().optional(),
+        source_youtube_metadata: artifactMetadataSchema.nullable().optional(),
+        excerpt_slug: z.string().nullable().optional(),
+        platform: z.string().nullable().optional(),
+        platform_account: z.string().nullable().optional(),
+        music_mood: z.string().nullable().optional(),
+        music_avoid: z.string().nullable().optional(),
+        ig_caption: z.string().nullable().optional(),
+        hashtags: z.union([z.array(z.string()), z.string()]).nullable().optional(),
+        mentions: z.union([z.array(z.string()), z.string()]).nullable().optional(),
+        validate_artifacts: z.boolean().optional(),
         copy_fields: z
           .array(
             z.object({
@@ -562,7 +681,8 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           const ag = ctx.agents.find(
             (x) => x.id === args.assigned_agent || x.name.toLowerCase() === lower
           );
-          if (ag) assignedAgentId = ag.id;
+          if (!ag) throw new Error(`Agent "${args.assigned_agent}" not found in this group.`);
+          assignedAgentId = ag.id;
         }
 
         const labelIds: string[] = [];
@@ -595,16 +715,39 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           title: args.title,
           description: args.description,
           priority: args.priority,
+          status: args.status,
           scheduledAt: args.scheduled_at,
           hasSpecificTime: args.has_specific_time,
+          publishAt: args.publish_at,
+          publishAtIsHardDeadline: args.publish_at_is_hard_deadline,
           assigneeIds,
           assignedAgentId,
           labelIds,
           categoryIds,
           templateId,
+          templateName: templateId ? null : args.template ?? null,
           isCompleted: args.is_completed,
           coverImageUrl: args.cover_image_url,
           showCoverPreview: args.show_cover_preview,
+          videoUrl: args.video_url,
+          videoMetadata: args.video_metadata,
+          coverUrl: args.cover_url,
+          coverMetadata: args.cover_metadata,
+          transcriptUrl: args.transcript_url,
+          transcriptText: args.transcript_text,
+          transcriptMetadata: args.transcript_metadata,
+          sourceYoutubeUrl: args.source_youtube_url,
+          sourceYoutubeMetadata: args.source_youtube_metadata,
+          excerptSlug: args.excerpt_slug,
+          platform: args.platform,
+          platformAccount: args.platform_account,
+          musicMood: args.music_mood,
+          musicAvoid: args.music_avoid,
+          igCaption: args.ig_caption,
+          hashtags: args.hashtags,
+          mentions: args.mentions,
+          validateArtifacts: args.validate_artifacts,
+          fetchImpl: options?.fetchImpl,
           copyFields: args.copy_fields,
           checklists: args.checklists,
           links: args.links,
@@ -612,7 +755,7 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
 
         return jsonResult(card);
       } catch (err) {
-        return errorResult(err instanceof Error ? err.message : "Failed to create card");
+        return formatToolError(err, "Failed to create card");
       }
     }
   );
@@ -621,14 +764,21 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
     "update_card",
     {
       description:
-        "Update a card's title, description, priority, schedule date, assignees, labels, categories, or archive status.",
+        "Update a card's title, description, priority, workflow status, assigned_agent, structured artifacts, publish deadline, music hints, hashtags/mentions, assignees, labels, categories, or archive status.",
       inputSchema: {
         card_id: z.string().uuid(),
         title: z.string().min(1).max(200).optional(),
         description: z.string().optional(),
         priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
+        status: workflowStatusSchema.optional(),
         scheduled_at: z.string().nullable().optional(),
         has_specific_time: z.boolean().optional(),
+        publish_at: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("RFC 3339 datetime with timezone offset"),
+        publish_at_is_hard_deadline: z.boolean().optional(),
         cover_image_url: z
           .string()
           .nullable()
@@ -638,9 +788,34 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           .boolean()
           .optional()
           .describe("Whether to display the image preview on the board card"),
+        video_url: z.string().nullable().optional(),
+        video_metadata: artifactMetadataSchema.nullable().optional(),
+        cover_url: z.string().nullable().optional(),
+        cover_metadata: artifactMetadataSchema.nullable().optional(),
+        transcript_url: z.string().nullable().optional(),
+        transcript_text: z.string().nullable().optional(),
+        transcript_metadata: artifactMetadataSchema.nullable().optional(),
+        source_youtube_url: z.string().nullable().optional(),
+        source_youtube_metadata: artifactMetadataSchema.nullable().optional(),
+        approval_note: z.string().nullable().optional(),
+        approved_by: z.string().nullable().optional(),
+        excerpt_slug: z.string().nullable().optional(),
+        platform: z.string().nullable().optional(),
+        platform_account: z.string().nullable().optional(),
+        music_mood: z.string().nullable().optional(),
+        music_avoid: z.string().nullable().optional(),
+        ig_caption: z.string().nullable().optional(),
+        hashtags: z.union([z.array(z.string()), z.string()]).nullable().optional(),
+        mentions: z.union([z.array(z.string()), z.string()]).nullable().optional(),
+        validate_artifacts: z.boolean().optional(),
         is_completed: z.boolean().optional().describe("Mark finished (true) or reopen (false)"),
         is_archived: z.boolean().optional(),
         assignees: z.array(z.string()).optional(),
+        assigned_agent: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("AI agent name or ID, or null to unassign"),
         labels: z.array(z.string()).optional(),
         categories: z.array(z.string()).optional().describe("Category names or IDs (replaces existing)"),
       },
@@ -662,6 +837,22 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
                 u.display_name.toLowerCase() === lower
             );
             if (m) assigneeIds.push(m.user_id);
+          }
+        }
+
+        let assignedAgentId: string | null | undefined;
+        if (args.assigned_agent !== undefined) {
+          if (args.assigned_agent === null || args.assigned_agent.trim() === "") {
+            assignedAgentId = null;
+          } else {
+            const lower = args.assigned_agent.trim().toLowerCase();
+            const ag = ctx.agents.find(
+              (x) => x.id === args.assigned_agent || x.name.toLowerCase() === lower
+            );
+            if (!ag) {
+              throw new Error(`Agent "${args.assigned_agent}" not found in this group.`);
+            }
+            assignedAgentId = ag.id;
           }
         }
 
@@ -689,19 +880,312 @@ export function createKanbanMcpServer(db: SupabaseClient, auth: AuthenticatedAge
           title: args.title,
           description: args.description,
           priority: args.priority,
+          status: args.status,
           scheduledAt: args.scheduled_at,
           hasSpecificTime: args.has_specific_time,
+          publishAt: args.publish_at,
+          publishAtIsHardDeadline: args.publish_at_is_hard_deadline,
           coverImageUrl: args.cover_image_url,
           showCoverPreview: args.show_cover_preview,
+          videoUrl: args.video_url,
+          videoMetadata: args.video_metadata,
+          coverUrl: args.cover_url,
+          coverMetadata: args.cover_metadata,
+          transcriptUrl: args.transcript_url,
+          transcriptText: args.transcript_text,
+          transcriptMetadata: args.transcript_metadata,
+          sourceYoutubeUrl: args.source_youtube_url,
+          sourceYoutubeMetadata: args.source_youtube_metadata,
+          approvalNote: args.approval_note,
+          approvedBy: args.approved_by,
+          excerptSlug: args.excerpt_slug,
+          platform: args.platform,
+          platformAccount: args.platform_account,
+          musicMood: args.music_mood,
+          musicAvoid: args.music_avoid,
+          igCaption: args.ig_caption,
+          hashtags: args.hashtags,
+          mentions: args.mentions,
+          validateArtifacts: args.validate_artifacts,
+          fetchImpl: options?.fetchImpl,
           isCompleted: args.is_completed,
           isArchived: args.is_archived,
           assigneeIds,
+          assignedAgentId,
           labelIds,
           categoryIds,
         });
         return jsonResult(card);
       } catch (err) {
-        return errorResult(err instanceof Error ? err.message : "Failed to update card");
+        return formatToolError(err, "Failed to update card");
+      }
+    }
+  );
+
+  server.registerTool(
+    "validate_artifacts",
+    {
+      description:
+        "Fetch video_url, cover_url, transcript_url, and source_youtube_url unauthenticated to verify reachability, MIME type, and file size, saving validation metadata onto the card.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+      },
+    },
+    async ({ card_id }) => {
+      try {
+        requireWrite();
+        const report = await cardService.validateCardArtifacts(db, auth.groupId, actor, card_id, {
+          fetchImpl: options?.fetchImpl,
+        });
+        return jsonResult({
+          card_id: report.card_id,
+          valid: report.valid,
+          missing_or_invalid: report.missing_or_invalid,
+          results: report.results,
+        });
+      } catch (err) {
+        return formatToolError(err, "Artifact validation failed");
+      }
+    }
+  );
+
+  server.registerTool(
+    "attach_cover",
+    {
+      description:
+        "Attach or host a cover image directly on a card from a base64 payload or hosted URL, automatically populating cover_url and cover_metadata.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+        url: z.string().optional().describe("External http(s) URL or Markdown image link"),
+        content_base64: z.string().optional().describe("Base64-encoded image bytes to host on card storage"),
+        file_name: z.string().optional().default("cover.png"),
+        mime_type: z.string().optional().default("image/png"),
+        width: z.number().int().positive().nullable().optional(),
+        height: z.number().int().positive().nullable().optional(),
+        show_cover_preview: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        requireWrite();
+        const card = await cardService.attachCardCover(db, auth.groupId, actor, args.card_id, {
+          url: args.url,
+          contentBase64: args.content_base64,
+          fileName: args.file_name,
+          mimeType: args.mime_type,
+          width: args.width,
+          height: args.height,
+          showCoverPreview: args.show_cover_preview,
+        });
+        return jsonResult(card);
+      } catch (err) {
+        return formatToolError(err, "Failed to attach cover");
+      }
+    }
+  );
+
+  server.registerTool(
+    "transition_card_status",
+    {
+      description:
+        "Advance a publishing card through the workflow state machine (draft -> waiting_on_assets -> ready_for_music -> awaiting_approval -> approved -> scheduled -> published / failed), enforcing artifact validation gates.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+        status: workflowStatusSchema,
+        approval_note: z.string().nullable().optional(),
+        approved_by: z.string().nullable().optional(),
+        publish_at: z.string().nullable().optional(),
+        publish_at_is_hard_deadline: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        requireWrite();
+        const card = await cardService.transitionCardStatus(db, auth.groupId, actor, args.card_id, {
+          status: args.status,
+          approvalNote: args.approval_note,
+          approvedBy: args.approved_by,
+          publishAt: args.publish_at,
+          publishAtIsHardDeadline: args.publish_at_is_hard_deadline,
+          fetchImpl: options?.fetchImpl,
+        });
+        return jsonResult(card);
+      } catch (err) {
+        return formatToolError(err, "Failed to transition status");
+      }
+    }
+  );
+
+  server.registerTool(
+    "claim_card",
+    {
+      description:
+        "Acquire an exclusive lease lock on a card so two agents never process the same reel concurrently. Assigns the card to the claiming agent and records claimed_at and claim_expires_at.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+        lease_seconds: z.number().int().min(30).max(86400).optional().default(1800),
+        agent: z.string().optional().describe("Optional agent name/ID (defaults to authenticated caller)"),
+      },
+    },
+    async (args) => {
+      try {
+        requireWrite();
+        let targetAgentId = auth.agent.id;
+        if (args.agent) {
+          const ctx = await workspaceService.getWorkspaceContextForGroup(db, auth.groupId);
+          const lower = args.agent.trim().toLowerCase();
+          const ag = ctx.agents.find((x) => x.id === args.agent || x.name.toLowerCase() === lower);
+          if (!ag) throw new Error(`Agent "${args.agent}" not found in this group.`);
+          targetAgentId = ag.id;
+        }
+        const card = await cardService.claimCard(db, auth.groupId, actor, args.card_id, {
+          agentId: targetAgentId,
+          leaseSeconds: args.lease_seconds,
+        });
+        return jsonResult(card);
+      } catch (err) {
+        return formatToolError(err, "Failed to claim card");
+      }
+    }
+  );
+
+  server.registerTool(
+    "release_card",
+    {
+      description: "Release an active claim lock on a card.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+        unassign: z.boolean().optional().default(false),
+        force: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        requireWrite();
+        const card = await cardService.releaseCard(db, auth.groupId, actor, args.card_id, {
+          unassign: args.unassign,
+          force: args.force,
+        });
+        return jsonResult(card);
+      } catch (err) {
+        return formatToolError(err, "Failed to release card");
+      }
+    }
+  );
+
+  server.registerTool(
+    "record_publish",
+    {
+      description:
+        "Idempotently write back published_url, music licence attribution, and final_caption, move the card to Published, and block duplicate published_url or (platform, source_youtube_url, excerpt_slug) publishes.",
+      inputSchema: {
+        card_id: z.string().uuid(),
+        idempotency_key: z.string().min(1).max(200),
+        published_url: z.string().url(),
+        published_at: z.string().optional().describe("RFC 3339 timestamp with timezone offset"),
+        platform: z.string().optional().default("instagram_reels"),
+        platform_account: z.string().optional(),
+        music_title: z.string().optional(),
+        music_artist: z.string().optional(),
+        music_source_url: z.string().url().optional(),
+        music_licence: z.string().optional(),
+        music_checked_at: z.string().optional(),
+        final_caption: z.string().optional(),
+        comment: z.string().optional(),
+        move_to_published: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        requireWrite();
+        const result = await cardService.recordPublish(db, auth.groupId, actor, args.card_id, {
+          idempotencyKey: args.idempotency_key,
+          publishedUrl: args.published_url,
+          publishedAt: args.published_at,
+          platform: args.platform,
+          platformAccount: args.platform_account,
+          musicTitle: args.music_title,
+          musicArtist: args.music_artist,
+          musicSourceUrl: args.music_source_url,
+          musicLicence: args.music_licence,
+          musicCheckedAt: args.music_checked_at,
+          finalCaption: args.final_caption,
+          comment: args.comment,
+          moveToPublished: args.move_to_published,
+        });
+        return jsonResult({
+          ...result.card,
+          idempotent_replay: result.idempotent_replay,
+        });
+      } catch (err) {
+        return formatToolError(err, "Failed to record publish");
+      }
+    }
+  );
+
+  server.registerTool(
+    "validate_caption",
+    {
+      description:
+        "Validate Instagram caption length (warns above 2,000 chars, fails above 2,200), check that hashtags are separated from caption body, and validate structured mention usernames.",
+      inputSchema: {
+        card_id: z.string().uuid().optional(),
+        ig_caption: z.string().optional(),
+        hashtags: z.union([z.array(z.string()), z.string()]).optional(),
+        mentions: z.union([z.array(z.string()), z.string()]).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        let caption = args.ig_caption ?? "";
+        let rawTags = args.hashtags;
+        let rawMentions = args.mentions;
+        if (args.card_id) {
+          const card = await cardService.getCardFull(db, auth.groupId, args.card_id);
+          if (args.ig_caption === undefined) {
+            caption =
+              card.copy_fields.find((cf) => cf.field_key === "ig_caption")?.content ??
+              card.final_caption ??
+              "";
+          }
+          if (rawTags === undefined) rawTags = card.hashtags;
+          if (rawMentions === undefined) rawMentions = card.mentions;
+        }
+        const hashtags = rawTags !== undefined ? normalizeHashtags(rawTags) : [];
+        const mentions = rawMentions !== undefined ? normalizeMentions(rawMentions) : [];
+        const validation = validateInstagramCaption({ caption, hashtags, mentions });
+        return jsonResult({ ...validation, hashtags, mentions });
+      } catch (err) {
+        return formatToolError(err, "Caption validation failed");
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_card_changes",
+    {
+      description:
+        "Poll recent card activity events and changed cards since a cursor timestamp (plus overdue unpublished cards) without scanning the entire board.",
+      inputSchema: {
+        since: z.string().optional().describe("ISO timestamp cursor"),
+        board_id: z.string().uuid().optional(),
+        status: workflowStatusSchema.optional(),
+        action: z.string().optional().describe("Filter activity action e.g. card.status_changed"),
+        limit: z.number().int().min(1).max(200).optional().default(50),
+      },
+    },
+    async (args) => {
+      try {
+        const changes = await cardService.getCardChanges(db, auth.groupId, {
+          since: args.since,
+          boardId: args.board_id,
+          status: args.status,
+          action: args.action,
+          limit: args.limit,
+        });
+        return jsonResult(changes);
+      } catch (err) {
+        return formatToolError(err, "Failed to load card changes");
       }
     }
   );
