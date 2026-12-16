@@ -5,14 +5,22 @@ import {
   DndContext,
   DragOverlay,
   PointerSensor,
+  closestCenter,
   closestCorners,
   useDroppable,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
-import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import {
+  SortableContext,
+  arrayMove,
+  horizontalListSortingStrategy,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
   Archive,
@@ -22,6 +30,7 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  GripVertical,
   Loader2,
   Plus,
   Trash2,
@@ -59,6 +68,7 @@ interface DesktopKanbanProps {
     patch: { name?: string; color?: string; isDoneColumn?: boolean }
   ) => Promise<void>;
   onDeleteColumn: (columnId: string) => Promise<void>;
+  onReorderColumns?: (orderedColumnIds: string[]) => Promise<void>;
   onAddSwimlane: (name: string, color: string) => Promise<void>;
   onDeleteSwimlane: (swimlaneId: string) => Promise<void>;
   onToggleCardFinished?: (card: CardFull, nextFinished: boolean) => Promise<void>;
@@ -120,6 +130,56 @@ function SortableCardItem({
   );
 }
 
+export function getColumnDragId(columnId: string, laneKey: string): string {
+  return `col::${columnId}::${laneKey}`;
+}
+
+export function parseColumnDragId(dragId: string): string | null {
+  if (!dragId.startsWith("col::")) return null;
+  const parts = dragId.split("::");
+  return parts[1] || null;
+}
+
+export function computeReorderedColumnIds(
+  columns: Pick<Column, "id">[],
+  activeDragId: string,
+  overDragId: string
+): string[] | null {
+  const draggedColId = parseColumnDragId(activeDragId);
+  const targetColId = parseColumnDragId(overDragId);
+  if (!draggedColId || !targetColId || draggedColId === targetColId) return null;
+
+  const oldIndex = columns.findIndex((c) => c.id === draggedColId);
+  const newIndex = columns.findIndex((c) => c.id === targetColId);
+  if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return null;
+
+  return arrayMove(columns, oldIndex, newIndex).map((c) => c.id);
+}
+
+const columnAndCardCollisionDetection: CollisionDetection = (args) => {
+  const activeType = args.active.data.current?.type;
+  if (activeType === "column") {
+    const activeLaneKey = args.active.data.current?.laneKey;
+    const columnContainers = args.droppableContainers.filter(
+      (container) =>
+        container.data.current?.type === "column" &&
+        container.data.current?.laneKey === activeLaneKey
+    );
+    return closestCenter({
+      ...args,
+      droppableContainers: columnContainers,
+    });
+  }
+
+  const cardAndZoneContainers = args.droppableContainers.filter(
+    (container) => container.data.current?.type !== "column"
+  );
+  return closestCorners({
+    ...args,
+    droppableContainers: cardAndZoneContainers,
+  });
+};
+
 function DroppableZone({
   id,
   children,
@@ -142,6 +202,116 @@ function DroppableZone({
   );
 }
 
+function SortableSwimlaneColumn({
+  col,
+  laneKey,
+  zoneId,
+  cellCount,
+  disabled,
+  children,
+}: {
+  col: Column;
+  laneKey: string;
+  zoneId: string;
+  cellCount: number;
+  disabled?: boolean;
+  children: React.ReactNode;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: getColumnDragId(col.id, laneKey),
+    data: { type: "column", column: col, laneKey },
+    disabled,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Translate.toString(transform),
+    transition,
+    opacity: isDragging ? 0.35 : 1,
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} className="w-76 shrink-0">
+      <DroppableZone id={zoneId} className="w-full nb-well p-2.5 space-y-2.5">
+        <div
+          {...(disabled ? {} : attributes)}
+          {...(disabled ? {} : listeners)}
+          title={disabled ? undefined : "Drag to reorder column"}
+          className={`flex items-center justify-between text-xs font-extrabold px-1 pb-1.5 border-b-2 border-[var(--border-subtle)] select-none ${
+            disabled ? "" : "cursor-grab active:cursor-grabbing"
+          }`}
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            {!disabled && (
+              <GripVertical className="h-3.5 w-3.5 text-[var(--muted)] shrink-0" />
+            )}
+            <span
+              className={`h-2.5 w-2.5 rounded-[2px] border border-black shrink-0 ${
+                COLOR_DOT[col.color] || "bg-slate-400"
+              }`}
+            />
+            <span className="uppercase tracking-wide truncate">{col.name}</span>
+            {col.is_done_column && (
+              <span className="inline-flex items-center gap-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--success)] text-black px-1.5 py-0.5 text-[10px] font-extrabold shrink-0">
+                <CheckCircle2 className="h-2.5 w-2.5" />
+                Done
+              </span>
+            )}
+          </span>
+          <span className="font-mono text-[var(--muted)] shrink-0">{cellCount}</span>
+        </div>
+        {children}
+      </DroppableZone>
+    </div>
+  );
+}
+
+function SortableClassicColumn({
+  col,
+  zoneId,
+  isSavingCol,
+  disabled,
+  renderHeader,
+  children,
+}: {
+  col: Column;
+  zoneId: string;
+  isSavingCol: boolean;
+  disabled?: boolean;
+  renderHeader: (dragHandle: {
+    attributes: ReturnType<typeof useSortable>["attributes"];
+    listeners: ReturnType<typeof useSortable>["listeners"];
+    canDrag: boolean;
+  }) => React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const canDrag = !disabled && !isSavingCol;
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: getColumnDragId(col.id, "none"),
+    data: { type: "column", column: col, laneKey: "none" },
+    disabled: !canDrag,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Translate.toString(transform),
+    transition,
+    opacity: isDragging ? 0.35 : 1,
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} className="w-80 shrink-0">
+      <DroppableZone
+        id={zoneId}
+        className={`w-full rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] shadow-[var(--shadow)] overflow-hidden ${
+          isSavingCol ? "opacity-80" : ""
+        }`}
+      >
+        {renderHeader({ attributes, listeners, canDrag })}
+        {children}
+      </DroppableZone>
+    </div>
+  );
+}
+
 export function DesktopKanban({
   columns,
   swimlanes,
@@ -156,6 +326,7 @@ export function DesktopKanban({
   onAddColumn,
   onUpdateColumn,
   onDeleteColumn,
+  onReorderColumns,
   onAddSwimlane,
   onDeleteSwimlane,
   onToggleCardFinished,
@@ -169,6 +340,8 @@ export function DesktopKanban({
   );
 
   const [activeCard, setActiveCard] = useState<CardFull | null>(null);
+  const [activeColumn, setActiveColumn] = useState<Column | null>(null);
+  const didDragRef = useRef(false);
   const [addingCardKey, setAddingCardKey] = useState<string | null>(null);
   const [newCardTitle, setNewCardTitle] = useState("");
   const [addingCol, setAddingCol] = useState(false);
@@ -275,19 +448,79 @@ export function DesktopKanban({
   const swimlaneMap = new Map(swimlanes.map((s) => [s.id, s]));
   const columnMap = new Map(columns.map((c) => [c.id, c]));
 
+  const hasPendingColumn = columns.some((c) => c.id.startsWith("temp-col-"));
+  const canReorderColumns = Boolean(onReorderColumns) && !hasPendingColumn;
+
+  function renderColumnDragOverlay(col: Column) {
+    return (
+      <div className="w-76 rotate-[1deg] opacity-95 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 shadow-[var(--shadow)]">
+        <div className="flex items-center justify-between gap-2 text-xs font-extrabold">
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <GripVertical className="h-3.5 w-3.5 text-[var(--muted)] shrink-0" />
+            <span
+              className={`h-2.5 w-2.5 rounded-[2px] border border-black shrink-0 ${
+                COLOR_DOT[col.color] || "bg-slate-400"
+              }`}
+            />
+            <span className="uppercase tracking-wide truncate">{col.name}</span>
+            {col.is_done_column && (
+              <span className="inline-flex items-center gap-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--success)] text-black px-1.5 py-0.5 text-[10px] font-extrabold shrink-0">
+                <CheckCircle2 className="h-2.5 w-2.5" />
+                Done
+              </span>
+            )}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   function handleDragStart(event: DragStartEvent) {
+    didDragRef.current = true;
+    const dragType = event.active.data.current?.type;
+    if (dragType === "column") {
+      const draggedCol = event.active.data.current?.column as Column | undefined;
+      setActiveCard(null);
+      setActiveColumn(draggedCol ?? null);
+      return;
+    }
     const found = cards.find((c) => c.id === String(event.active.id));
+    setActiveColumn(null);
     if (found) setActiveCard(found);
+  }
+
+  function handleDragCancel() {
+    setActiveCard(null);
+    setActiveColumn(null);
+    setTimeout(() => {
+      didDragRef.current = false;
+    }, 0);
   }
 
   async function handleDragEnd(event: DragEndEvent) {
     setActiveCard(null);
+    setActiveColumn(null);
+    setTimeout(() => {
+      didDragRef.current = false;
+    }, 0);
+
     const { active, over } = event;
     if (!over) return;
 
-    const cardId = String(active.id);
+    const activeId = String(active.id);
     const overId = String(over.id);
-    if (cardId === overId) return;
+    if (activeId === overId) return;
+
+    if (active.data.current?.type === "column") {
+      if (!onReorderColumns) return;
+      const nextOrder = computeReorderedColumnIds(columns, activeId, overId);
+      if (nextOrder) {
+        await onReorderColumns(nextOrder);
+      }
+      return;
+    }
+
+    const cardId = activeId;
 
     // Zone format: "zone::<columnId>::<swimlaneId|none>"
     if (overId.startsWith("zone::")) {
@@ -561,14 +794,15 @@ export function DesktopKanban({
     return (
       <DndContext
         sensors={sensors}
-        collisionDetection={closestCorners}
+        collisionDetection={columnAndCardCollisionDetection}
         onDragStart={handleDragStart}
+        onDragCancel={handleDragCancel}
         onDragEnd={(e) => void handleDragEnd(e)}
       >
         <div className="space-y-4 overflow-x-auto pb-4">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-bold uppercase tracking-wider text-[var(--muted)]">
-              2D Swimlane Grid — drag tickets between columns or swimlanes
+              2D Swimlane Grid — drag tickets between columns or swimlanes, or drag column headers to reorder
             </div>
             {addingLane ? (
               <form onSubmit={submitNewSwimlane} className="flex items-center gap-1.5">
@@ -643,46 +877,37 @@ export function DesktopKanban({
                 </div>
 
                 {!isCollapsed && (
-                  <div className="flex gap-3.5 items-start">
-                    {columns.map((col) => {
-                      const cellCards = cards.filter(
-                        (c) => c.column_id === col.id && (c.swimlane_id ?? null) === lane.id
-                      );
-                      const zoneId = `zone::${col.id}::${lane.id ?? "null"}`;
-                      return (
-                        <DroppableZone
-                          key={zoneId}
-                          id={zoneId}
-                          className="w-76 shrink-0 nb-well p-2.5 space-y-2.5"
-                        >
-                          <div className="flex items-center justify-between text-xs font-extrabold px-1 pb-1.5 border-b-2 border-[var(--border-subtle)]">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span
-                                className={`h-2.5 w-2.5 rounded-[2px] border border-black ${
-                                  COLOR_DOT[col.color] || "bg-slate-400"
-                                }`}
-                              />
-                              <span className="uppercase tracking-wide">{col.name}</span>
-                              {col.is_done_column && (
-                                <span className="inline-flex items-center gap-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--success)] text-black px-1.5 py-0.5 text-[10px] font-extrabold">
-                                  <CheckCircle2 className="h-2.5 w-2.5" />
-                                  Done
-                                </span>
-                              )}
-                            </span>
-                            <span className="font-mono text-[var(--muted)]">{cellCards.length}</span>
-                          </div>
-                          {renderZoneCardList(
-                            zoneId,
-                            cellCards,
-                            col,
-                            lane.id ? swimlaneMap.get(lane.id) ?? null : null
-                          )}
-                          {renderInlineAdder(zoneId, col.id, lane.id)}
-                        </DroppableZone>
-                      );
-                    })}
-                  </div>
+                  <SortableContext
+                    items={columns.map((c) => getColumnDragId(c.id, laneKey))}
+                    strategy={horizontalListSortingStrategy}
+                  >
+                    <div className="flex gap-3.5 items-start">
+                      {columns.map((col) => {
+                        const cellCards = cards.filter(
+                          (c) => c.column_id === col.id && (c.swimlane_id ?? null) === lane.id
+                        );
+                        const zoneId = `zone::${col.id}::${lane.id ?? "null"}`;
+                        return (
+                          <SortableSwimlaneColumn
+                            key={zoneId}
+                            col={col}
+                            laneKey={laneKey}
+                            zoneId={zoneId}
+                            cellCount={cellCards.length}
+                            disabled={!canReorderColumns}
+                          >
+                            {renderZoneCardList(
+                              zoneId,
+                              cellCards,
+                              col,
+                              lane.id ? swimlaneMap.get(lane.id) ?? null : null
+                            )}
+                            {renderInlineAdder(zoneId, col.id, lane.id)}
+                          </SortableSwimlaneColumn>
+                        );
+                      })}
+                    </div>
+                  </SortableContext>
                 )}
               </div>
             );
@@ -698,6 +923,8 @@ export function DesktopKanban({
                 onOpenCard={() => {}}
               />
             </div>
+          ) : activeColumn ? (
+            renderColumnDragOverlay(activeColumn)
           ) : null}
         </DragOverlay>
       </DndContext>
@@ -708,164 +935,188 @@ export function DesktopKanban({
   return (
     <DndContext
       sensors={sensors}
-      collisionDetection={closestCorners}
+      collisionDetection={columnAndCardCollisionDetection}
       onDragStart={handleDragStart}
+      onDragCancel={handleDragCancel}
       onDragEnd={(e) => void handleDragEnd(e)}
     >
       <div className="flex gap-4 overflow-x-auto pb-4 items-start">
-        {columns.map((col) => {
-          const colCards = cards.filter((c) => c.column_id === col.id);
-          const zoneId = `zone::${col.id}::none`;
-          const overWip = col.wip_limit ? colCards.length > col.wip_limit : false;
-          const isSavingCol = col.id.startsWith("temp-col-");
+        <SortableContext
+          items={columns.map((c) => getColumnDragId(c.id, "none"))}
+          strategy={horizontalListSortingStrategy}
+        >
+          {columns.map((col) => {
+            const colCards = cards.filter((c) => c.column_id === col.id);
+            const zoneId = `zone::${col.id}::none`;
+            const overWip = col.wip_limit ? colCards.length > col.wip_limit : false;
+            const isSavingCol = col.id.startsWith("temp-col-");
 
-          return (
-            <DroppableZone
-              key={col.id}
-              id={zoneId}
-              className={`w-80 shrink-0 rounded-[var(--radius-base)] border-2 border-[var(--border)] bg-[var(--surface-2)] shadow-[var(--shadow)] overflow-hidden ${
-                isSavingCol ? "opacity-80" : ""
-              }`}
-            >
-              {/* Column Header Strip */}
-              <div className="px-3 py-2.5 border-b-2 border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2">
-                {editingColId === col.id ? (
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      if (editColName.trim()) {
-                        await onUpdateColumn(col.id, { name: editColName.trim() });
-                      }
-                      setEditingColId(null);
-                    }}
-                    className="flex items-center gap-1.5 flex-1"
-                  >
-                    <input
-                      type="text"
-                      autoFocus
-                      value={editColName}
-                      onChange={(e) => setEditColName(e.target.value)}
-                      className="nb-input w-full px-2 py-1 text-xs"
-                    />
-                    <button
-                      type="submit"
-                      className="nb-btn-sm p-1 bg-[var(--primary)] text-[var(--primary-fg)]"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                    </button>
-                  </form>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingColId(col.id);
-                      setEditColName(col.name);
-                    }}
-                    className="flex items-center gap-2 min-w-0 text-left group"
-                    title="Click to rename column"
-                  >
-                    <span
-                      className={`h-3 w-3 rounded-[3px] border-2 border-[var(--border)] shrink-0 ${
-                        COLOR_DOT[col.color] || "bg-slate-400"
-                      }`}
-                    />
-                    <span className="font-display text-xs font-extrabold uppercase tracking-wide truncate group-hover:underline">
-                      {col.name}
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-[4px] border border-[var(--border)] font-mono text-[11px] font-extrabold ${
-                        overWip
-                          ? "bg-[var(--danger)] text-black"
-                          : "bg-[var(--surface-2)] text-[var(--fg)]"
-                      }`}
-                    >
-                      {colCards.length}
-                      {col.wip_limit ? `/${col.wip_limit}` : ""}
-                    </span>
-                  </button>
-                )}
-
-                <div className="flex items-center gap-1 shrink-0">
-                  {col.is_done_column && colCards.length > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => toggleFinishedSection(zoneId)}
-                        title={
-                          foldedFinishedSections[zoneId]
-                            ? "Show finished tickets"
-                            : "Collapse all finished tickets in this column"
-                        }
-                        className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
+            return (
+              <SortableClassicColumn
+                key={col.id}
+                col={col}
+                zoneId={zoneId}
+                isSavingCol={isSavingCol}
+                disabled={!canReorderColumns || editingColId === col.id}
+                renderHeader={({ attributes, listeners, canDrag }) => (
+                  <div className="px-3 py-2.5 border-b-2 border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2">
+                    {editingColId === col.id ? (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (editColName.trim()) {
+                            await onUpdateColumn(col.id, { name: editColName.trim() });
+                          }
+                          setEditingColId(null);
+                        }}
+                        className="flex items-center gap-1.5 flex-1"
                       >
-                        {foldedFinishedSections[zoneId] ? (
-                          <ChevronsUpDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronsDownUp className="h-3.5 w-3.5" />
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editColName}
+                          onChange={(e) => setEditColName(e.target.value)}
+                          className="nb-input w-full px-2 py-1 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          className="nb-btn-sm p-1 bg-[var(--primary)] text-[var(--primary-fg)]"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div
+                        {...(canDrag ? listeners : {})}
+                        title={canDrag ? "Drag to reorder or click name to rename" : undefined}
+                        className={`flex items-center gap-1.5 min-w-0 flex-1 select-none ${
+                          canDrag ? "cursor-grab active:cursor-grabbing" : ""
+                        }`}
+                      >
+                        {canDrag && (
+                          <span
+                            {...attributes}
+                            aria-label={`Reorder column ${col.name}`}
+                            className="inline-flex items-center text-[var(--muted)] shrink-0"
+                          >
+                            <GripVertical className="h-3.5 w-3.5" />
+                          </span>
                         )}
-                      </button>
-                      {onArchiveFinishedColumn && (
                         <button
                           type="button"
-                          onClick={() => void onArchiveFinishedColumn(col.id)}
-                          title="Archive all finished tickets in this column now"
-                          className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--primary)]"
+                          onClick={() => {
+                            if (didDragRef.current) return;
+                            setEditingColId(col.id);
+                            setEditColName(col.name);
+                          }}
+                          className="flex items-center gap-2 min-w-0 text-left group"
+                          title="Click to rename column"
                         >
-                          <Archive className="h-3.5 w-3.5" />
+                          <span
+                            className={`h-3 w-3 rounded-[3px] border-2 border-[var(--border)] shrink-0 ${
+                              COLOR_DOT[col.color] || "bg-slate-400"
+                            }`}
+                          />
+                          <span className="font-display text-xs font-extrabold uppercase tracking-wide truncate group-hover:underline">
+                            {col.name}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-[4px] border border-[var(--border)] font-mono text-[11px] font-extrabold ${
+                              overWip
+                                ? "bg-[var(--danger)] text-black"
+                                : "bg-[var(--surface-2)] text-[var(--fg)]"
+                            }`}
+                          >
+                            {colCards.length}
+                            {col.wip_limit ? `/${col.wip_limit}` : ""}
+                          </span>
                         </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {col.is_done_column && colCards.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => toggleFinishedSection(zoneId)}
+                            title={
+                              foldedFinishedSections[zoneId]
+                                ? "Show finished tickets"
+                                : "Collapse all finished tickets in this column"
+                            }
+                            className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--fg)]"
+                          >
+                            {foldedFinishedSections[zoneId] ? (
+                              <ChevronsUpDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronsDownUp className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          {onArchiveFinishedColumn && (
+                            <button
+                              type="button"
+                              onClick={() => void onArchiveFinishedColumn(col.id)}
+                              title="Archive all finished tickets in this column now"
+                              className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--primary)]"
+                            >
+                              <Archive className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onUpdateColumn(col.id, { isDoneColumn: !col.is_done_column })
+                        }
+                        title={
+                          col.is_done_column
+                            ? "Finished/Done column (auto-collapses cards & archives in 7d) — click to unmark"
+                            : "Mark as Finished/Done column (collapses cards & auto-archives in 7 days)"
+                        }
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] border text-[10px] font-extrabold transition ${
+                          col.is_done_column
+                            ? "border-[var(--border)] bg-[var(--success)] text-black"
+                            : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--border)] hover:bg-[var(--surface-2)]"
+                        }`}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {col.is_done_column && <span>Done</span>}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteColumn(col.id)}
+                        title="Delete column"
+                        className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--surface-2)]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              >
+                {/* Column Cards Body */}
+                <div className="p-3 space-y-2.5">
+                  {isSavingCol ? (
+                    <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] p-3 space-y-2 animate-pulse">
+                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--primary)] font-bold">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Saving column...
+                      </div>
+                      <div className="h-10 rounded-[var(--radius-base)] bg-[var(--surface-2)]" />
+                    </div>
+                  ) : (
+                    <>
+                      {renderZoneCardList(zoneId, colCards, col, null)}
+                      {renderInlineAdder(zoneId, col.id, null)}
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void onUpdateColumn(col.id, { isDoneColumn: !col.is_done_column })
-                    }
-                    title={
-                      col.is_done_column
-                        ? "Finished/Done column (auto-collapses cards & archives in 7d) — click to unmark"
-                        : "Mark as Finished/Done column (collapses cards & auto-archives in 7 days)"
-                    }
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] border text-[10px] font-extrabold transition ${
-                      col.is_done_column
-                        ? "border-[var(--border)] bg-[var(--success)] text-black"
-                        : "border-transparent text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--border)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    {col.is_done_column && <span>Done</span>}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void onDeleteColumn(col.id)}
-                    title="Delete column"
-                    className="p-1 rounded-[4px] border border-transparent hover:border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--surface-2)]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
                 </div>
-              </div>
-
-              {/* Column Cards Body */}
-              <div className="p-3 space-y-2.5">
-                {isSavingCol ? (
-                  <div className="rounded-[var(--radius-base)] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] p-3 space-y-2 animate-pulse">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--primary)] font-bold">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      Saving column...
-                    </div>
-                    <div className="h-10 rounded-[var(--radius-base)] bg-[var(--surface-2)]" />
-                  </div>
-                ) : (
-                  <>
-                    {renderZoneCardList(zoneId, colCards, col, null)}
-                    {renderInlineAdder(zoneId, col.id, null)}
-                  </>
-                )}
-              </div>
-            </DroppableZone>
-          );
-        })}
+              </SortableClassicColumn>
+            );
+          })}
+        </SortableContext>
 
         {/* Add Column Card */}
         <div className="w-76 shrink-0">
@@ -952,6 +1203,8 @@ export function DesktopKanban({
               onOpenCard={() => {}}
             />
           </div>
+        ) : activeColumn ? (
+          renderColumnDragOverlay(activeColumn)
         ) : null}
       </DragOverlay>
     </DndContext>

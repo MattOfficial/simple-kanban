@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
@@ -51,7 +51,7 @@ import { ThemeGallery } from "@/components/theme/theme-switcher";
 import { useToast } from "@/components/ui/toast";
 import { getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
 import type { DetectedTelegramChat, TelegramDiagnostics } from "@/lib/notifications/dispatch";
-import { formatBytes } from "@/lib/utils";
+import { formatBytes, getBrowserTimeZone } from "@/lib/utils";
 import type {
   AgentIdentity,
   AgentRole,
@@ -82,6 +82,53 @@ interface SettingsClientProps {
 }
 
 const ONE_GB_BYTES = 1024 * 1024 * 1024;
+
+const COMMON_TIMEZONES = [
+  "UTC",
+  "America/Los_Angeles",
+  "America/Denver",
+  "America/Chicago",
+  "America/New_York",
+  "America/Sao_Paulo",
+  "Europe/London",
+  "Europe/Paris",
+  "Europe/Berlin",
+  "Asia/Dubai",
+  "Asia/Kolkata",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Australia/Sydney",
+  "Pacific/Auckland",
+];
+
+const noopSubscribe = () => () => {};
+const getServerBrowserTimeZone = () => null;
+const getServerTimeZones = () => COMMON_TIMEZONES;
+
+let cachedClientTimeZones: string[] | null = null;
+function getClientTimeZones(): string[] {
+  if (cachedClientTimeZones) return cachedClientTimeZones;
+  const detected = getBrowserTimeZone();
+  try {
+    const intlWithSupported = Intl as unknown as {
+      supportedValuesOf?: (key: string) => string[];
+    };
+    const all = intlWithSupported.supportedValuesOf?.("timeZone");
+    if (Array.isArray(all) && all.length > 0) {
+      const merged = new Set(all);
+      if (detected) merged.add(detected);
+      cachedClientTimeZones = [...merged];
+      return cachedClientTimeZones;
+    }
+  } catch {
+    // Fall back to COMMON_TIMEZONES
+  }
+  cachedClientTimeZones =
+    detected && !COMMON_TIMEZONES.includes(detected)
+      ? [detected, ...COMMON_TIMEZONES]
+      : COMMON_TIMEZONES;
+  return cachedClientTimeZones;
+}
 
 export function SettingsClient({
   profile,
@@ -133,6 +180,20 @@ export function SettingsClient({
   const [telegramChatId, setTelegramChatId] = useState(profile.telegram_chat_id ?? "");
   const [telegramUsername, setTelegramUsername] = useState(profile.telegram_username ?? "");
   const [prefs, setPrefs] = useState<NotificationPrefs>(profile.notification_prefs);
+  const browserTimeZone = useSyncExternalStore(
+    noopSubscribe,
+    getBrowserTimeZone,
+    getServerBrowserTimeZone
+  );
+  const baseTimeZones = useSyncExternalStore(
+    noopSubscribe,
+    getClientTimeZones,
+    getServerTimeZones
+  );
+  const supportedTimeZones = useMemo(() => {
+    const saved = profile.notification_prefs?.timezone;
+    return saved && !baseTimeZones.includes(saved) ? [saved, ...baseTimeZones] : baseTimeZones;
+  }, [baseTimeZones, profile.notification_prefs?.timezone]);
   const [telegramLink, setTelegramLink] = useState<{ code: string; botUsername: string | null } | null>(
     null
   );
@@ -667,6 +728,40 @@ export function SettingsClient({
                     </p>
                   </div>
                 )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="profile-timezone"
+                  className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--muted)] block mb-1"
+                >
+                  Notification Time Zone
+                </label>
+                <select
+                  id="profile-timezone"
+                  value={prefs.timezone ?? ""}
+                  onChange={(e) =>
+                    setPrefs((p) => ({
+                      ...p,
+                      timezone: e.target.value || null,
+                    }))
+                  }
+                  className="nb-input w-full px-3 py-2 text-xs font-mono"
+                >
+                  <option value="">
+                    {browserTimeZone
+                      ? `Auto (Browser: ${browserTimeZone})`
+                      : "Auto (Use active browser time zone)"}
+                  </option>
+                  {supportedTimeZones.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[var(--muted)] mt-1 leading-relaxed">
+                  Used when formatting scheduled dates &amp; times in your personal Telegram, Gmail, and in-app alerts. Leave on Auto to match the browser where the schedule is set.
+                </p>
               </div>
             </div>
 

@@ -1559,6 +1559,68 @@ export async function deleteColumn(db: SupabaseClient, groupId: string, columnId
   if (error) throw new Error(error.message);
 }
 
+export async function reorderColumns(
+  db: SupabaseClient,
+  groupId: string,
+  boardId: string,
+  orderedColumnIds: string[]
+): Promise<Column[]> {
+  await assertBoardInGroup(db, boardId, groupId);
+
+  const { data: existingRows, error: fetchError } = await db
+    .from("columns")
+    .select("*")
+    .eq("board_id", boardId)
+    .order("position", { ascending: true });
+
+  if (fetchError) throw new Error(fetchError.message);
+  const existing = (existingRows ?? []) as Column[];
+  if (existing.length === 0) return [];
+
+  const existingById = new Map(existing.map((c) => [c.id, c]));
+  const seen = new Set<string>();
+  const ordered: Column[] = [];
+
+  for (const id of orderedColumnIds) {
+    const col = existingById.get(id);
+    if (col && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(col);
+    }
+  }
+  for (const col of existing) {
+    if (!seen.has(col.id)) {
+      seen.add(col.id);
+      ordered.push(col);
+    }
+  }
+
+  const updates: Array<{ col: Column; nextPos: number }> = [];
+  const result: Column[] = ordered.map((col, idx) => {
+    const nextPos = (idx + 1) * 1000;
+    if (Number(col.position) !== nextPos) {
+      updates.push({ col, nextPos });
+    }
+    return { ...col, position: nextPos };
+  });
+
+  if (updates.length > 0) {
+    const responses = await Promise.all(
+      updates.map(({ col, nextPos }) =>
+        db
+          .from("columns")
+          .update({ position: nextPos })
+          .eq("id", col.id)
+          .eq("board_id", boardId)
+      )
+    );
+    const failed = responses.find((r) => r.error);
+    if (failed?.error) throw new Error(failed.error.message);
+  }
+
+  return result;
+}
+
 export async function createSwimlane(
   db: SupabaseClient,
   groupId: string,

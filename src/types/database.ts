@@ -10,6 +10,7 @@ export interface NotificationPrefs {
   email_on_mention: boolean;
   daily_digest: boolean;
   card_color?: string | null;
+  timezone?: string | null;
 }
 
 export interface Profile {

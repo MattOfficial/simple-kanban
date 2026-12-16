@@ -57,13 +57,55 @@ export function toLocalDateKey(iso: string | null): string | null {
   return `${y}-${m}-${day}`;
 }
 
-export function formatScheduledBadge(iso: string | null, hasSpecificTime: boolean): string {
+export function isValidTimeZone(timeZone?: string | null): timeZone is string {
+  if (!timeZone || typeof timeZone !== "string") return false;
+  const trimmed = timeZone.trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeTimeZone(timeZone?: string | null): string | null {
+  if (!timeZone || typeof timeZone !== "string") return null;
+  const trimmed = timeZone.trim();
+  return isValidTimeZone(trimmed) ? trimmed : null;
+}
+
+export function getBrowserTimeZone(): string | null {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return normalizeTimeZone(tz);
+  } catch {
+    return null;
+  }
+}
+
+export function formatScheduledBadge(
+  iso: string | null,
+  hasSpecificTime: boolean,
+  timeZone?: string | null
+): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  const datePart = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const validTz = normalizeTimeZone(timeZone);
+  const datePart = d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(validTz ? { timeZone: validTz } : {}),
+  });
   if (!hasSpecificTime) return datePart;
-  const timePart = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const timePart = d
+    .toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      ...(validTz ? { timeZone: validTz } : {}),
+    })
+    .replace(/[\u202f\u00a0]/g, " ");
   return `${datePart} · ${timePart}`;
 }
 

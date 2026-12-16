@@ -1,3 +1,4 @@
+import { normalizeTimeZone } from "@/lib/utils";
 import type { CardFull, CardPriority, Column, Swimlane } from "@/types/database";
 
 export interface CardSessionChanges {
@@ -12,7 +13,11 @@ export interface CardSessionChanges {
   titleChange?: { from: string; to: string };
   descriptionChanged?: boolean;
   priorityChange?: { from: CardPriority; to: CardPriority };
-  scheduleChange?: { scheduledAt: string | null; hasSpecificTime: boolean };
+  scheduleChange?: {
+    scheduledAt: string | null;
+    hasSpecificTime: boolean;
+    timeZone?: string | null;
+  };
   addedLabelNames?: string[];
   removedLabelNames?: string[];
   addedCategoryNames?: string[];
@@ -172,6 +177,15 @@ export function rebaseHydratedCollectionsInSnapshot(
   }
 }
 
+function isSameTimestamp(a: string | null, b: string | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isNaN(ta) || Number.isNaN(tb)) return a === b;
+  return ta === tb;
+}
+
 export function computeCardSessionChanges(
   initial: CardSessionSnapshot,
   current: CardFull,
@@ -179,6 +193,7 @@ export function computeCardSessionChanges(
     columns: Column[];
     swimlanes: Swimlane[];
     movedBoard?: { toBoardName: string; toColumnName?: string } | null;
+    timeZone?: string | null;
   }
 ): CardSessionChanges {
   const changes: CardSessionChanges = {};
@@ -242,12 +257,14 @@ export function computeCardSessionChanges(
   }
 
   if (
-    initial.scheduledAt !== current.scheduled_at ||
+    !isSameTimestamp(initial.scheduledAt, current.scheduled_at) ||
     initial.hasSpecificTime !== current.has_specific_time
   ) {
+    const validTz = normalizeTimeZone(context.timeZone);
     changes.scheduleChange = {
       scheduledAt: current.scheduled_at,
       hasSpecificTime: current.has_specific_time,
+      ...(validTz ? { timeZone: validTz } : {}),
     };
   }
 

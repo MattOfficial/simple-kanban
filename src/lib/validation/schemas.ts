@@ -197,6 +197,7 @@ export const cardSessionChangesSchema = z.object({
     .object({
       scheduledAt: z.string().nullable(),
       hasSpecificTime: z.boolean(),
+      timeZone: z.string().max(100).nullable().optional(),
     })
     .optional(),
   addedLabelNames: stringListSchema,
