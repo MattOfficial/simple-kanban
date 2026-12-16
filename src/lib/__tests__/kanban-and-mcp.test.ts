@@ -76,8 +76,16 @@ import {
   deleteLabel,
   updateColumn,
 } from "@/lib/services/workspace-service";
-import { detectLinkProvider, formatBytes, normalizeTelegramUsername, slugify } from "@/lib/utils";
 import {
+  detectLinkProvider,
+  formatBytes,
+  formatScheduledBadge,
+  normalizeTelegramUsername,
+  normalizeTimeZone,
+  slugify,
+} from "@/lib/utils";
+import {
+  cardSessionFlushSchema,
   copyFieldInputSchema,
   createCardSchema,
   createColumnSchema,
@@ -1667,5 +1675,173 @@ describe("Self-Documenting Remote MCP Server", () => {
         coverImageUrl: "javascript:alert(1)",
       })
     ).rejects.toThrow(/Invalid hosted image URL/i);
+  });
+
+  it("formats scheduled date and time in the user's timezone for Telegram & in-app notifications", async () => {
+    // 23:00 IST on Dec 18 is stored as 17:30 UTC on Dec 18
+    const iso2300Ist = "2026-12-18T17:30:00.000Z";
+    expect(formatScheduledBadge(iso2300Ist, true, "UTC")).toBe("Dec 18 · 5:30 PM");
+    expect(formatScheduledBadge(iso2300Ist, true, "Asia/Kolkata")).toBe("Dec 18 · 11:00 PM");
+    expect(formatScheduledBadge(iso2300Ist, true, "America/New_York")).toBe("Dec 18 · 12:30 PM");
+
+    // Cross-midnight boundary: 2:00 AM IST on Dec 19 is 8:30 PM UTC on Dec 18
+    const iso0200IstNextDay = "2026-12-18T20:30:00.000Z";
+    expect(formatScheduledBadge(iso0200IstNextDay, true, "UTC")).toBe("Dec 18 · 8:30 PM");
+    expect(formatScheduledBadge(iso0200IstNextDay, true, "Asia/Kolkata")).toBe("Dec 19 · 2:00 AM");
+
+    // Date-only slot in UTC+13 (Pacific/Auckland)
+    expect(formatScheduledBadge("2026-12-17T23:00:00.000Z", false, "Pacific/Auckland")).toBe(
+      "Dec 18"
+    );
+
+    // Invalid timezone degrades safely without throwing
+    expect(normalizeTimeZone("Mars/Olympus")).toBeNull();
+    expect(normalizeTimeZone("  Asia/Kolkata ")).toBe("Asia/Kolkata");
+    expect(() => formatScheduledBadge(iso2300Ist, true, "Mars/Olympus")).not.toThrow();
+
+    // Schema preserves scheduleChange.timeZone
+    const parsedFlush = cardSessionFlushSchema.safeParse({
+      groupId: "11111111-1111-4111-8111-111111111111",
+      changes: {
+        scheduleChange: {
+          scheduledAt: iso2300Ist,
+          hasSpecificTime: true,
+          timeZone: "Asia/Kolkata",
+        },
+      },
+    });
+    expect(parsedFlush.success).toBe(true);
+    if (parsedFlush.success) {
+      expect(parsedFlush.data.changes.scheduleChange?.timeZone).toBe("Asia/Kolkata");
+    }
+
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+    const prevFetch = globalThis.fetch;
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_TOKEN";
+    process.env.NEXT_PUBLIC_APP_URL = "https://simple-kanban.vercel.app";
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const { client, tables, groupId, boardId } = createMockSupabase();
+      const mattId = "33333333-3333-4333-8333-333333333333";
+      const priyanshiId = "66666666-6666-4666-8666-666666666666";
+      const priyanshiProfile = tables.profiles.find((p) => p.id === priyanshiId)!;
+      tables.group_members.push({
+        group_id: groupId,
+        user_id: priyanshiId,
+        role: "member",
+        joined_at: "2026-12-01T00:00:00Z",
+        profile: priyanshiProfile,
+      });
+      await client
+        .from("groups")
+        .update({ telegram_group_chat_id: "-100123456789" })
+        .eq("id", groupId);
+
+      const actor = {
+        kind: "user" as const,
+        userId: mattId,
+        displayName: "Matt",
+      };
+
+      const colReady = await createColumn(client, groupId, actor, {
+        boardId,
+        name: "Ready to Schedule",
+      });
+      const card = await createCard(client, groupId, actor, {
+        boardId,
+        columnId: colReady.id,
+        title: "A Livid Lady's Guide",
+        assigneeIds: [mattId, priyanshiId],
+      });
+
+      const cols = tables.columns as unknown as Parameters<typeof createCardSessionSnapshot>[1];
+      const snapshot = createCardSessionSnapshot(card, cols, []);
+
+      // Equivalent instant in +00:00 vs .000Z format cancels out as net-zero change
+      const sameInstantChanges = computeCardSessionChanges(
+        {
+          ...snapshot,
+          scheduledAt: "2026-12-18T17:30:00+00:00",
+          hasSpecificTime: true,
+        },
+        {
+          ...card,
+          scheduled_at: iso2300Ist,
+          has_specific_time: true,
+        },
+        { columns: cols, swimlanes: [], timeZone: "Asia/Kolkata" }
+      );
+      expect(sameInstantChanges.scheduleChange).toBeUndefined();
+
+      // Updating schedule to 23:00 IST sends Asia/Kolkata timezone with scheduleChange
+      const changes = computeCardSessionChanges(
+        snapshot,
+        {
+          ...card,
+          scheduled_at: iso2300Ist,
+          has_specific_time: true,
+        },
+        { columns: cols, swimlanes: [], timeZone: "Asia/Kolkata" }
+      );
+      expect(changes.scheduleChange).toEqual({
+        scheduledAt: iso2300Ist,
+        hasSpecificTime: true,
+        timeZone: "Asia/Kolkata",
+      });
+
+      tables.notifications.length = 0;
+      sentPayloads.length = 0;
+
+      await dispatchCardBatchNotification(client, groupId, actor, card.id, changes);
+
+      const dm = sentPayloads.find((p) => p.chat_id === "987654321");
+      const groupMsg = sentPayloads.find((p) => p.chat_id === "-100123456789");
+      expect(String(groupMsg?.text)).toContain("Scheduled for Dec 18 · 11:00 PM");
+      expect(String(dm?.text)).toContain("Scheduled for Dec 18 · 11:00 PM");
+      expect(String(tables.notifications[0].body)).toContain("Scheduled for Dec 18 · 11:00 PM");
+
+      // Recipient with explicit personal timezone sees their own local time while group uses actor timezone
+      (priyanshiProfile.notification_prefs as Record<string, unknown>).timezone =
+        "America/New_York";
+      tables.notifications.length = 0;
+      sentPayloads.length = 0;
+
+      await dispatchCardBatchNotification(client, groupId, actor, card.id, changes);
+      const nyDm = sentPayloads.find((p) => p.chat_id === "987654321");
+      const istGroup = sentPayloads.find((p) => p.chat_id === "-100123456789");
+      expect(String(nyDm?.text)).toContain("Scheduled for Dec 18 · 12:30 PM");
+      expect(String(tables.notifications[0].body)).toContain("Scheduled for Dec 18 · 12:30 PM");
+      expect(String(istGroup?.text)).toContain("Scheduled for Dec 18 · 11:00 PM");
+
+      // Fallback when scheduleChange omits timeZone: uses actor's saved profile timezone
+      const mattMember = tables.group_members.find((m) => m.user_id === mattId)!;
+      (
+        (mattMember.profile as Record<string, unknown>).notification_prefs as Record<
+          string,
+          unknown
+        >
+      ).timezone = "Asia/Kolkata";
+      sentPayloads.length = 0;
+
+      await dispatchCardBatchNotification(client, groupId, actor, card.id, {
+        scheduleChange: { scheduledAt: iso2300Ist, hasSpecificTime: true },
+      });
+      const fallbackGroup = sentPayloads.find((p) => p.chat_id === "-100123456789");
+      expect(String(fallbackGroup?.text)).toContain("Scheduled for Dec 18 · 11:00 PM");
+    } finally {
+      process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+      globalThis.fetch = prevFetch;
+    }
   });
 });

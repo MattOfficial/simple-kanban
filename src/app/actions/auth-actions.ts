@@ -7,7 +7,7 @@ import { redirect } from "next/navigation";
 import { getVerifiedAuthUser } from "@/lib/auth/fast-auth";
 import { getNormalizedBotUsername } from "@/lib/notifications/dispatch";
 import { createClient } from "@/lib/supabase/server";
-import { normalizeTelegramUsername } from "@/lib/utils";
+import { normalizeTelegramUsername, normalizeTimeZone } from "@/lib/utils";
 import type { NotificationPrefs } from "@/types/database";
 
 export async function loginWithEmail(formData: FormData): Promise<{ error?: string }> {
@@ -61,7 +61,12 @@ export async function updateProfileAction(input: {
   if (input.telegramUsername !== undefined) {
     payload.telegram_username = normalizeTelegramUsername(input.telegramUsername);
   }
-  if (input.notificationPrefs !== undefined) payload.notification_prefs = input.notificationPrefs;
+  if (input.notificationPrefs !== undefined) {
+    payload.notification_prefs = {
+      ...input.notificationPrefs,
+      timezone: normalizeTimeZone(input.notificationPrefs.timezone),
+    };
+  }
 
   const { error } = await supabase.from("profiles").update(payload).eq("id", user.id);
   if (error) throw new Error(error.message);

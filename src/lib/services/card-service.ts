@@ -2,7 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { hasCardSessionChanges, type CardSessionChanges } from "@/lib/card-session-batch";
 import { dispatchNotifications, type NotifyPayload } from "@/lib/notifications/dispatch";
 import { parseHostedImageInput } from "@/lib/hosted-image";
-import { detectLinkProvider, formatScheduledBadge } from "@/lib/utils";
+import { detectLinkProvider, formatScheduledBadge, normalizeTimeZone } from "@/lib/utils";
 import {
   assertBoardInGroup,
   assertCardInGroup,
@@ -1238,7 +1238,11 @@ function summarizeList(items: string[], max = 3): string {
 function buildBatchChangeLines(
   changes: CardSessionChanges,
   resolveName: (uid: string) => string,
-  options?: { recipientUserId?: string; useGroupMentionsPlaceholder?: boolean }
+  options?: {
+    recipientUserId?: string;
+    useGroupMentionsPlaceholder?: boolean;
+    timeZone?: string | null;
+  }
 ): string[] {
   const lines: string[] = [];
   const addedIds = changes.addedAssigneeIds ?? [];
@@ -1303,9 +1307,13 @@ function buildBatchChangeLines(
 
   if (changes.scheduleChange) {
     if (changes.scheduleChange.scheduledAt) {
+      const effectiveTimeZone = normalizeTimeZone(
+        options?.timeZone ?? changes.scheduleChange.timeZone
+      );
       const formatted = formatScheduledBadge(
         changes.scheduleChange.scheduledAt,
-        changes.scheduleChange.hasSpecificTime
+        changes.scheduleChange.hasSpecificTime,
+        effectiveTimeZone
       );
       lines.push(`• Scheduled for ${formatted || changes.scheduleChange.scheduledAt}`);
     } else {
@@ -1409,11 +1417,26 @@ export async function dispatchCardBatchNotification(
   ]);
 
   const memberNameById = new Map<string, string>();
+  const memberTimeZoneById = new Map<string, string>();
+  let ownerFallbackTimeZone: string | null = null;
+  let firstMemberFallbackTimeZone: string | null = null;
   for (const m of directory.members) {
     const label = m.profile?.display_name || m.profile?.email || "Teammate";
     memberNameById.set(m.user_id, label);
+    const tz = normalizeTimeZone(m.profile?.notification_prefs?.timezone);
+    if (tz) {
+      memberTimeZoneById.set(m.user_id, tz);
+      if (m.role === "owner" && !ownerFallbackTimeZone) ownerFallbackTimeZone = tz;
+      if (!firstMemberFallbackTimeZone) firstMemberFallbackTimeZone = tz;
+    }
   }
   const resolveName = (uid: string) => memberNameById.get(uid) ?? "Teammate";
+
+  const actorProfileTimeZone =
+    actor.kind === "user" ? memberTimeZoneById.get(actor.userId) ?? null : null;
+  const requestTimeZone = normalizeTimeZone(changes.scheduleChange?.timeZone);
+  const groupTimeZone =
+    requestTimeZone ?? actorProfileTimeZone ?? ownerFallbackTimeZone ?? firstMemberFallbackTimeZone;
 
   const currentAssigneeIds = [...new Set((assignees ?? []).map((a) => String(a.user_id)))];
   const addedAssigneeIds = [...new Set(changes.addedAssigneeIds ?? [])];
@@ -1431,7 +1454,7 @@ export async function dispatchCardBatchNotification(
   const cardTitle = changes.titleChange?.to ?? card.title;
   const actionPath = `/boards/${card.board_id}?card=${cardId}`;
 
-  const summaryLines = buildBatchChangeLines(changes, resolveName);
+  const summaryLines = buildBatchChangeLines(changes, resolveName, { timeZone: groupTimeZone });
   if (summaryLines.length === 0) {
     return { sent: false };
   }
@@ -1541,7 +1564,11 @@ export async function dispatchCardBatchNotification(
 
   const perRecipient: NotifyPayload["perRecipient"] = {};
   for (const uid of recipientIds) {
-    const recipientLines = buildBatchChangeLines(changes, resolveName, { recipientUserId: uid });
+    const recipientTimeZone = memberTimeZoneById.get(uid) ?? groupTimeZone;
+    const recipientLines = buildBatchChangeLines(changes, resolveName, {
+      recipientUserId: uid,
+      timeZone: recipientTimeZone,
+    });
     const recipientType: NotifyPayload["type"] = addedAssigneeIds.includes(uid)
       ? "assigned"
       : addedComments.length > 0
@@ -1556,6 +1583,7 @@ export async function dispatchCardBatchNotification(
 
   const groupLines = buildBatchChangeLines(changes, resolveName, {
     useGroupMentionsPlaceholder: addedAssigneeIds.length > 0,
+    timeZone: groupTimeZone,
   });
 
   let groupBodyTemplate: string | undefined;

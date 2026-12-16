@@ -67,7 +67,7 @@ import {
   resolveCardCover,
 } from "@/lib/hosted-image";
 import { getContrastTextColor, getUserCardColor } from "@/lib/member-colors";
-import { formatBytes, getInitials } from "@/lib/utils";
+import { formatBytes, getBrowserTimeZone, getInitials } from "@/lib/utils";
 import type {
   AgentIdentity,
   Board,
@@ -125,10 +125,21 @@ async function dispatchBatchedSessionNotification(
   changes: CardSessionChanges
 ): Promise<void> {
   if (!hasCardSessionChanges(changes)) return;
+  const browserTz = getBrowserTimeZone();
+  const payloadChanges: CardSessionChanges =
+    changes.scheduleChange?.scheduledAt && !changes.scheduleChange.timeZone && browserTz
+      ? {
+          ...changes,
+          scheduleChange: {
+            ...changes.scheduleChange,
+            timeZone: browserTz,
+          },
+        }
+      : changes;
   await fetch(`/api/cards/${encodeURIComponent(cardId)}/flush-notifications`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ groupId, changes }),
+    body: JSON.stringify({ groupId, changes: payloadChanges }),
     keepalive: true,
   }).catch(() => {
     // Non-fatal if browser aborts during hard navigation
@@ -367,6 +378,7 @@ export function CardDetailModal({
         columns: capturedCols,
         swimlanes: capturedLanes,
         movedBoard: capturedMovedBoard,
+        timeZone: getBrowserTimeZone(),
       });
       if (hasCardSessionChanges(changes)) {
         await dispatchBatchedSessionNotification(groupId, capturedCardId, changes);
@@ -382,6 +394,7 @@ export function CardDetailModal({
         columns: columnsRef.current,
         swimlanes: swimlanesRef.current,
         movedBoard: movedBoardInfoRef.current,
+        timeZone: getBrowserTimeZone(),
       });
       if (!hasCardSessionChanges(changes)) return;
       flushedRef.current = true;
@@ -1019,9 +1032,9 @@ export function CardDetailModal({
     const seq = ++fieldSeqRef.current.schedule;
     const prevScheduledAt = latestCardRef.current.scheduled_at;
     const prevHasSpecificTime = latestCardRef.current.has_specific_time;
-    setScheduledDate(dateVal);
-    setScheduledTime(timeVal);
     if (!dateVal) {
+      setScheduledDate("");
+      setScheduledTime("");
       patchCard((curr) => ({ ...curr, scheduled_at: null, has_specific_time: false }));
       try {
         const updated = await runQueuedMutation(() =>
@@ -1051,10 +1064,19 @@ export function CardDetailModal({
       return;
     }
 
-    const hasTime = Boolean(timeVal);
-    const iso = hasTime
-      ? new Date(`${dateVal}T${timeVal}:00`).toISOString()
-      : new Date(`${dateVal}T12:00:00`).toISOString();
+    const cleanTime = timeVal.trim().slice(0, 5);
+    const hasTime = /^\d{2}:\d{2}$/.test(cleanTime);
+    const parsedDate = hasTime
+      ? new Date(`${dateVal}T${cleanTime}:00`)
+      : new Date(`${dateVal}T12:00:00`);
+    if (Number.isNaN(parsedDate.getTime())) {
+      showToast("Invalid schedule date or time", "error");
+      return;
+    }
+
+    setScheduledDate(dateVal);
+    setScheduledTime(hasTime ? cleanTime : "");
+    const iso = parsedDate.toISOString();
 
     patchCard((curr) => ({ ...curr, scheduled_at: iso, has_specific_time: hasTime }));
     try {
