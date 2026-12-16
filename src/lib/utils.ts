@@ -109,6 +109,26 @@ export function formatScheduledBadge(
   return `${datePart} · ${timePart}`;
 }
 
+export function formatDateTimeLabel(
+  iso: string | null,
+  timeZone?: string | null
+): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const validTz = normalizeTimeZone(timeZone) ?? "UTC";
+  return d
+    .toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: validTz,
+    })
+    .replace(/[\u202f\u00a0]/g, " ");
+}
+
 export function normalizeTelegramUsername(raw?: string | null): string | null {
   if (!raw) return null;
   const cleaned = raw.trim().replace(/^@+/, "");

@@ -1,7 +1,27 @@
+import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { hasCardSessionChanges, type CardSessionChanges } from "@/lib/card-session-batch";
 import { dispatchNotifications, type NotifyPayload } from "@/lib/notifications/dispatch";
 import { parseHostedImageInput } from "@/lib/hosted-image";
+import {
+  checkArtifactUrlReachability,
+  clearReachabilityOnMetadata,
+  computeIsCardOverdue,
+  getEffectiveCoverUrl,
+  INSTAGRAM_REEL_TEMPLATE_NAME,
+  INSTAGRAM_REEL_TEMPLATE_PRESET,
+  isValidStatusTransition,
+  mergeArtifactMetadata,
+  normalizeExcerptSlug,
+  normalizeHashtags,
+  normalizeMentions,
+  normalizePublishedUrl,
+  normalizeRfc3339WithTimezone,
+  validateInstagramCaption,
+  validatePublicHttpUrl,
+  type ArtifactReachabilityResult,
+} from "@/lib/publishing";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { detectLinkProvider, formatScheduledBadge, normalizeTimeZone } from "@/lib/utils";
 import {
   assertBoardInGroup,
@@ -13,14 +33,26 @@ import {
 import { autoArchiveExpiredCardsForGroup } from "./archive-service";
 import { createCardTemplate, getGroupDirectory, hydrateCardsForBoard } from "./workspace-service";
 import type {
+  ArtifactMetadata,
   CardFull,
   CardPriority,
+  CardWorkflowStatus,
   CopyField,
   CopyFieldType,
   GroupMember,
+  SlimCardSummary,
   TemplateChecklistDef,
   TemplateCopyFieldDef,
 } from "@/types/database";
+
+export class WorkflowValidationError extends Error {
+  details: Record<string, unknown>;
+  constructor(message: string, details: Record<string, unknown>) {
+    super(message);
+    this.name = "WorkflowValidationError";
+    this.details = details;
+  }
+}
 
 export interface SearchCardsParams {
   boardId?: string;
@@ -28,11 +60,18 @@ export interface SearchCardsParams {
   column?: string;
   swimlane?: string;
   assignee?: string;
+  assignedAgent?: string;
   label?: string;
   category?: string;
+  status?: CardWorkflowStatus | CardWorkflowStatus[];
+  readyOnly?: boolean;
+  unclaimedOnly?: boolean;
+  overdueOnly?: boolean;
+  updatedSince?: string;
   scheduledFrom?: string;
   scheduledTo?: string;
   includeArchived?: boolean;
+  slim?: boolean;
   limit?: number;
 }
 
@@ -61,11 +100,78 @@ export async function getCardFull(
   return hydrated[0];
 }
 
+function toSlimCardSummary(
+  card: CardFull,
+  colMap: Map<string, { id: string; name: string }>,
+  laneMap: Map<string, { id: string; name: string }>
+): SlimCardSummary {
+  const col = colMap.get(card.column_id) ?? null;
+  const lane = card.swimlane_id ? laneMap.get(card.swimlane_id) ?? null : null;
+  const hasVideo = Boolean(card.video_url);
+  const coverUrl = getEffectiveCoverUrl(card);
+  const hasCover = Boolean(coverUrl);
+  const hasTranscript = Boolean(
+    card.transcript_url ||
+      card.transcript_text ||
+      card.copy_fields.some((cf) => cf.field_key === "transcript" && cf.content.trim())
+  );
+  const hasSourceYt = Boolean(card.source_youtube_url);
+  const hasIgCaption = Boolean(
+    card.copy_fields.some((cf) => cf.field_key === "ig_caption" && cf.content.trim()) ||
+      card.final_caption?.trim()
+  );
+
+  return {
+    id: card.id,
+    title: card.title,
+    status: card.status ?? "draft",
+    column: col ? { id: col.id, name: col.name } : null,
+    swimlane: lane ? { id: lane.id, name: lane.name } : null,
+    publish_at: card.publish_at ?? null,
+    publish_at_is_hard_deadline: Boolean(card.publish_at_is_hard_deadline),
+    is_overdue: computeIsCardOverdue(card),
+    assigned_agent: card.assigned_agent
+      ? { id: card.assigned_agent.id, name: card.assigned_agent.name }
+      : null,
+    claimed_by_agent_id: card.claimed_by_agent_id ?? null,
+    claim_expires_at: card.claim_expires_at ?? null,
+    excerpt_slug: card.excerpt_slug ?? null,
+    updated_at: card.updated_at,
+    artifacts: {
+      has_video: hasVideo,
+      has_cover: hasCover,
+      has_transcript: hasTranscript,
+      has_source_youtube: hasSourceYt,
+      has_ig_caption: hasIgCaption,
+      all_required_present: hasVideo && hasCover && hasIgCaption && hasSourceYt,
+      all_required_validated: Boolean(
+        hasVideo &&
+          hasCover &&
+          hasIgCaption &&
+          hasSourceYt &&
+          card.video_metadata?.reachable === true &&
+          card.cover_metadata?.reachable === true &&
+          card.source_youtube_metadata?.reachable === true
+      ),
+    },
+  };
+}
+
+export async function searchCards(
+  db: SupabaseClient,
+  groupId: string,
+  params: SearchCardsParams & { slim: true }
+): Promise<SlimCardSummary[]>;
 export async function searchCards(
   db: SupabaseClient,
   groupId: string,
   params: SearchCardsParams
-): Promise<CardFull[]> {
+): Promise<CardFull[]>;
+export async function searchCards(
+  db: SupabaseClient,
+  groupId: string,
+  params: SearchCardsParams
+): Promise<CardFull[] | SlimCardSummary[]> {
   const { data: boards } = await db
     .from("boards")
     .select("id")
@@ -104,14 +210,56 @@ export async function searchCards(
     db.from("swimlanes").select("*").in("board_id", targetBoardIds),
   ]);
 
-  let cards = await hydrateCardsForBoard(
-    db,
-    (cardRows ?? []) as Record<string, unknown>[],
-    directory.members,
-    directory.agents,
-    directory.labels,
-    directory.categories
-  );
+  let filteredRows = (cardRows ?? []) as Record<string, unknown>[];
+
+  if (params.updatedSince) {
+    const sinceMs = Date.parse(params.updatedSince);
+    filteredRows = filteredRows.filter((r) => {
+      const u = String(r.updated_at ?? "");
+      if (Number.isFinite(sinceMs)) {
+        const uMs = Date.parse(u);
+        return Number.isFinite(uMs) ? uMs > sinceMs : u > params.updatedSince!;
+      }
+      return u > params.updatedSince!;
+    });
+  }
+
+  if (params.readyOnly) {
+    filteredRows = filteredRows.filter(
+      (r) => ((r.status as string | null) ?? "draft") === "ready_for_music"
+    );
+  } else if (params.status) {
+    const statusList = Array.isArray(params.status) ? params.status : [params.status];
+    const allowedStatuses = new Set(statusList);
+    filteredRows = filteredRows.filter((r) =>
+      allowedStatuses.has(((r.status as CardWorkflowStatus | null) ?? "draft"))
+    );
+  }
+
+  if (params.unclaimedOnly) {
+    const nowMs = Date.now();
+    filteredRows = filteredRows.filter((r) => {
+      if (!r.claimed_by_agent_id) return true;
+      if (!r.claim_expires_at) return false;
+      const exp = Date.parse(String(r.claim_expires_at));
+      return Number.isFinite(exp) && exp < nowMs;
+    });
+  }
+
+  if (params.overdueOnly) {
+    const nowMs = Date.now();
+    filteredRows = filteredRows.filter((r) =>
+      computeIsCardOverdue(
+        {
+          publish_at: (r.publish_at as string | null) ?? null,
+          status: (r.status as string | null) ?? "draft",
+          is_archived: Boolean(r.is_archived),
+          completed_at: (r.completed_at as string | null) ?? null,
+        },
+        nowMs
+      )
+    );
+  }
 
   if (params.column) {
     const colTarget = params.column.trim().toLowerCase();
@@ -120,22 +268,86 @@ export async function searchCards(
         .filter((c) => c.id === params.column || c.name.toLowerCase() === colTarget)
         .map((c) => c.id)
     );
-    cards = cards.filter((c) => matchedColIds.has(c.column_id));
+    filteredRows = filteredRows.filter((c) => matchedColIds.has(String(c.column_id)));
   }
 
   if (params.swimlane) {
     const laneTarget = params.swimlane.trim().toLowerCase();
     if (laneTarget === "none" || laneTarget === "unassigned") {
-      cards = cards.filter((c) => !c.swimlane_id);
+      filteredRows = filteredRows.filter((c) => !c.swimlane_id);
     } else {
       const matchedLaneIds = new Set(
         (lanes ?? [])
           .filter((l) => l.id === params.swimlane || l.name.toLowerCase() === laneTarget)
           .map((l) => l.id)
       );
-      cards = cards.filter((c) => c.swimlane_id && matchedLaneIds.has(c.swimlane_id));
+      filteredRows = filteredRows.filter(
+        (c) => c.swimlane_id && matchedLaneIds.has(String(c.swimlane_id))
+      );
     }
   }
+
+  if (params.assignedAgent) {
+    const target = params.assignedAgent.trim().toLowerCase();
+    if (target === "unassigned") {
+      filteredRows = filteredRows.filter((r) => !r.assigned_agent_id);
+    } else {
+      const agentIds = new Set(
+        directory.agents
+          .filter((a) => a.id === params.assignedAgent || a.name.toLowerCase().includes(target))
+          .map((a) => a.id)
+      );
+      filteredRows = filteredRows.filter(
+        (r) => r.assigned_agent_id && agentIds.has(String(r.assigned_agent_id))
+      );
+    }
+  }
+
+  const colMap = new Map((cols ?? []).map((c) => [String(c.id), { id: String(c.id), name: String(c.name) }]));
+  const laneMap = new Map(
+    (lanes ?? []).map((l) => [String(l.id), { id: String(l.id), name: String(l.name) }])
+  );
+
+  // In slim mode without deep-relation filters (query/assignee/label/category), skip comments/checklists/attachments signing
+  const needsDeepRelationHydration = Boolean(
+    params.query || params.assignee || params.label || params.category
+  );
+
+  let cards: CardFull[];
+  if (params.slim && !needsDeepRelationHydration && filteredRows.length > 0) {
+    const ids = filteredRows.map((r) => String(r.id));
+    const { data: slimCopyFields } = await db
+      .from("card_copy_fields")
+      .select("card_id, field_key, content")
+      .in("card_id", ids);
+    const agentMap = new Map(directory.agents.map((a) => [a.id, a]));
+    const cfByCard = new Map<string, CopyField[]>();
+    for (const row of (slimCopyFields ?? []) as CopyField[]) {
+      const list = cfByCard.get(row.card_id) ?? [];
+      list.push(row);
+      cfByCard.set(row.card_id, list);
+    }
+    const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
+    return filteredRows.slice(0, limit).map((r) => {
+      const cid = String(r.id);
+      const pseudoCard: CardFull = {
+        ...(r as unknown as CardFull),
+        status: ((r.status as CardWorkflowStatus | null) ?? "draft"),
+        assigned_agent: r.assigned_agent_id ? agentMap.get(String(r.assigned_agent_id)) ?? null : null,
+        copy_fields: cfByCard.get(cid) ?? [],
+      };
+      return toSlimCardSummary(pseudoCard, colMap, laneMap);
+    });
+  }
+
+  cards = await hydrateCardsForBoard(
+    db,
+    filteredRows,
+    directory.members,
+    directory.agents,
+    directory.labels,
+    directory.categories
+  );
 
   if (params.assignee) {
     const target = params.assignee.trim().toLowerCase();
@@ -184,7 +396,11 @@ export async function searchCards(
   }
 
   const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
-  return cards.slice(0, limit);
+  const sliced = cards.slice(0, limit);
+  if (params.slim) {
+    return sliced.map((c) => toSlimCardSummary(c, colMap, laneMap));
+  }
+  return sliced;
 }
 
 export interface CreateCardInput {
@@ -194,18 +410,41 @@ export interface CreateCardInput {
   title: string;
   description?: string;
   priority?: CardPriority;
+  status?: CardWorkflowStatus;
   scheduledAt?: string | null;
   hasSpecificTime?: boolean;
+  publishAt?: string | null;
+  publishAtIsHardDeadline?: boolean;
   assigneeIds?: string[];
   assignedAgentId?: string | null;
   labelIds?: string[];
   categoryIds?: string[];
   templateId?: string | null;
+  templateName?: string | null;
   isCompleted?: boolean;
   coverImageUrl?: string | null;
   coverImageWidth?: number | null;
   coverImageHeight?: number | null;
   showCoverPreview?: boolean;
+  videoUrl?: string | null;
+  videoMetadata?: ArtifactMetadata | null;
+  coverUrl?: string | null;
+  coverMetadata?: ArtifactMetadata | null;
+  transcriptUrl?: string | null;
+  transcriptText?: string | null;
+  transcriptMetadata?: ArtifactMetadata | null;
+  sourceYoutubeUrl?: string | null;
+  sourceYoutubeMetadata?: ArtifactMetadata | null;
+  excerptSlug?: string | null;
+  platform?: string | null;
+  platformAccount?: string | null;
+  musicMood?: string | null;
+  musicAvoid?: string | null;
+  igCaption?: string | null;
+  hashtags?: string[] | string | null;
+  mentions?: string[] | string | null;
+  validateArtifacts?: boolean;
+  fetchImpl?: typeof fetch;
   copyFields?: Array<{
     field_key: string;
     label: string;
@@ -253,6 +492,445 @@ function normalizeHostedCoverInput(params: {
   };
 }
 
+function getOptionalAdminClient(fallbackDb: SupabaseClient): SupabaseClient {
+  try {
+    return createAdminClient();
+  } catch {
+    return fallbackDb;
+  }
+}
+
+async function publishCoverBytesToStorage(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  fileName: string,
+  mimeType: string,
+  bytes: Uint8Array
+): Promise<{ publicUrl: string | null; storagePath: string }> {
+  const storageClient = getOptionalAdminClient(db);
+  const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_") || "cover.png";
+  const storagePath = `${groupId}/${cardId}/${Date.now()}-${safeName}`;
+
+  const tryPublicUpload = async () => {
+    const uploadRes = await storageClient.storage
+      .from("card-covers")
+      .upload(storagePath, bytes, { contentType: mimeType, upsert: true });
+    if (uploadRes.error) return null;
+    const pub = storageClient.storage.from("card-covers").getPublicUrl(storagePath);
+    return pub?.data?.publicUrl ?? null;
+  };
+
+  let publicUrl = await tryPublicUpload();
+  if (!publicUrl && typeof storageClient.storage.createBucket === "function") {
+    await storageClient.storage.createBucket("card-covers", { public: true }).catch(() => {});
+    publicUrl = await tryPublicUpload();
+  }
+
+  if (!publicUrl) {
+    // Fall back to private card-assets bucket with long-lived signed URL if card-covers is unavailable
+    await storageClient.storage
+      .from("card-assets")
+      .upload(storagePath, bytes, { contentType: mimeType, upsert: true })
+      .catch(() => {});
+    const signedRes = await storageClient.storage
+      .from("card-assets")
+      .createSignedUrl(storagePath, 60 * 60 * 24 * 365)
+      .catch(() => null);
+    publicUrl = signedRes?.data?.signedUrl ?? null;
+  }
+
+  return { publicUrl, storagePath };
+}
+
+export async function syncCoverFromAttachment(
+  db: SupabaseClient,
+  groupId: string,
+  cardId: string,
+  attachmentId: string
+): Promise<{
+  coverUrl: string | null;
+  coverMetadata: ArtifactMetadata | null;
+}> {
+  const { data: att } = await db
+    .from("card_attachments")
+    .select("*")
+    .eq("id", attachmentId)
+    .eq("card_id", cardId)
+    .maybeSingle();
+
+  if (!att) return { coverUrl: null, coverMetadata: null };
+  const mimeType = String(att.mime_type ?? "image/png");
+  if (!mimeType.startsWith("image/")) {
+    return { coverUrl: null, coverMetadata: null };
+  }
+
+  const storageClient = getOptionalAdminClient(db);
+  const storagePath = String(att.storage_path);
+  let coverUrl: string | null = null;
+  let sha256: string | null = null;
+
+  const bucket = storageClient.storage.from("card-assets") as unknown as {
+    download?: (path: string) => Promise<{ data: Blob | null; error: unknown }>;
+    createSignedUrl?: (path: string, expiresIn: number) => Promise<{ data?: { signedUrl?: string } }>;
+  };
+
+  if (typeof bucket.download === "function") {
+    const dl = await bucket.download(storagePath).catch(() => null);
+    if (dl?.data) {
+      const buf = new Uint8Array(await dl.data.arrayBuffer());
+      sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+      const pub = await publishCoverBytesToStorage(
+        db,
+        groupId,
+        cardId,
+        String(att.file_name || "cover.png"),
+        mimeType,
+        buf
+      );
+      coverUrl = pub.publicUrl;
+    }
+  }
+
+  if (!coverUrl && typeof bucket.createSignedUrl === "function") {
+    const signed = await bucket.createSignedUrl(storagePath, 60 * 60 * 24 * 365).catch(() => null);
+    coverUrl = signed?.data?.signedUrl ?? null;
+  }
+
+  const checkedAt = new Date().toISOString();
+  const coverMetadata: ArtifactMetadata = {
+    file_name: String(att.file_name || "cover.png"),
+    mime_type: mimeType,
+    size_bytes: typeof att.size_bytes === "number" ? att.size_bytes : null,
+    sha256,
+    reachable: coverUrl ? true : null,
+    status_code: coverUrl ? 200 : null,
+    checked_at: coverUrl ? checkedAt : null,
+    error: null,
+  };
+
+  if (coverUrl) {
+    await db
+      .from("cards")
+      .update({
+        cover_attachment_id: attachmentId,
+        cover_url: coverUrl,
+        cover_image_url: coverUrl,
+        cover_metadata: coverMetadata,
+      })
+      .eq("id", cardId);
+  }
+
+  return { coverUrl, coverMetadata };
+}
+
+export async function attachCardCover(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  input: {
+    url?: string;
+    contentBase64?: string;
+    fileName?: string;
+    mimeType?: string;
+    width?: number | null;
+    height?: number | null;
+    showCoverPreview?: boolean;
+  }
+): Promise<CardFull> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+  let coverUrl: string | null = null;
+  let coverMeta: ArtifactMetadata | null = null;
+
+  if (input.contentBase64) {
+    const cleanB64 = input.contentBase64.replace(/^data:[^;]+;base64,/, "").trim();
+    const bytes = Buffer.from(cleanB64, "base64");
+    if (bytes.length === 0) {
+      throw new Error("Cover image content_base64 decoded to empty bytes.");
+    }
+    const mimeType = (input.mimeType || "image/png").trim().toLowerCase();
+    if (!mimeType.startsWith("image/")) {
+      throw new Error(`Cover mime_type must be image/* (received "${mimeType}").`);
+    }
+    const fileName = input.fileName?.trim() || "cover.png";
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    const uploaded = await publishCoverBytesToStorage(
+      db,
+      groupId,
+      cardId,
+      fileName,
+      mimeType,
+      bytes
+    );
+    if (!uploaded.publicUrl) {
+      throw new Error("Failed to host cover image in storage.");
+    }
+    coverUrl = uploaded.publicUrl;
+    coverMeta = {
+      file_name: fileName,
+      mime_type: mimeType,
+      size_bytes: bytes.length,
+      width: input.width ?? null,
+      height: input.height ?? null,
+      sha256,
+      reachable: true,
+      status_code: 200,
+      checked_at: new Date().toISOString(),
+      error: null,
+    };
+  } else if (input.url) {
+    const normalized = normalizeHostedCoverInput({
+      coverImageUrl: input.url,
+      coverImageWidth: input.width,
+      coverImageHeight: input.height,
+    });
+    coverUrl = normalized.url;
+    coverMeta = {
+      file_name: input.fileName?.trim() || null,
+      mime_type: input.mimeType ?? null,
+      width: normalized.width,
+      height: normalized.height,
+      reachable: null,
+      checked_at: null,
+      error: null,
+    };
+  } else {
+    throw new Error("Provide either url or content_base64 to attach a cover.");
+  }
+
+  const updateData: Record<string, unknown> = {
+    cover_url: coverUrl,
+    cover_image_url: coverUrl,
+    cover_metadata: coverMeta,
+    show_cover_preview: input.showCoverPreview ?? true,
+  };
+  if (input.width !== undefined) updateData.cover_image_width = input.width;
+  if (input.height !== undefined) updateData.cover_image_height = input.height;
+
+  const { error } = await db.from("cards").update(updateData).eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId,
+    actor,
+    action: "card.cover_attached",
+    metadata: { cover_url: coverUrl },
+  });
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function validateCardArtifacts(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<{
+  card_id: string;
+  valid: boolean;
+  missing_or_invalid: Array<{ field: string; reason: string }>;
+  results: Partial<
+    Record<"video_url" | "cover_url" | "transcript_url" | "source_youtube_url", ArtifactReachabilityResult>
+  >;
+  card: CardFull;
+}> {
+  const card = await getCardFull(db, groupId, cardId);
+  const coverUrl = getEffectiveCoverUrl(card);
+
+  const checks: Array<{
+    field: "video_url" | "cover_url" | "transcript_url" | "source_youtube_url";
+    kind: "video" | "cover" | "transcript" | "source_youtube";
+    metaColumn: "video_metadata" | "cover_metadata" | "transcript_metadata" | "source_youtube_metadata";
+    url: string | null;
+    existingMeta: ArtifactMetadata | null;
+  }> = [
+    {
+      field: "video_url",
+      kind: "video",
+      metaColumn: "video_metadata",
+      url: card.video_url,
+      existingMeta: card.video_metadata,
+    },
+    {
+      field: "cover_url",
+      kind: "cover",
+      metaColumn: "cover_metadata",
+      url: coverUrl,
+      existingMeta: card.cover_metadata,
+    },
+    {
+      field: "transcript_url",
+      kind: "transcript",
+      metaColumn: "transcript_metadata",
+      url: card.transcript_url,
+      existingMeta: card.transcript_metadata,
+    },
+    {
+      field: "source_youtube_url",
+      kind: "source_youtube",
+      metaColumn: "source_youtube_metadata",
+      url: card.source_youtube_url,
+      existingMeta: card.source_youtube_metadata,
+    },
+  ];
+
+  const results: Partial<
+    Record<"video_url" | "cover_url" | "transcript_url" | "source_youtube_url", ArtifactReachabilityResult>
+  > = {};
+  const missingOrInvalid: Array<{ field: string; reason: string }> = [];
+  const metadataPatch: Record<string, unknown> = {};
+
+  await Promise.all(
+    checks.map(async (item) => {
+      if (!item.url) return;
+      const report = await checkArtifactUrlReachability(item.kind, item.url, {
+        fetchImpl: options?.fetchImpl,
+      });
+      results[item.field] = report;
+      metadataPatch[item.metaColumn] = mergeArtifactMetadata(item.existingMeta, report);
+      if (!report.reachable) {
+        missingOrInvalid.push({
+          field: item.field,
+          reason: report.error || "URL is not reachable",
+        });
+      }
+    })
+  );
+
+  if (Object.keys(metadataPatch).length > 0) {
+    const { error } = await db.from("cards").update(metadataPatch).eq("id", cardId);
+    if (error) throw new Error(error.message);
+  }
+
+  await logActivity(db, {
+    groupId,
+    boardId: card.board_id,
+    cardId,
+    actor,
+    action: "card.artifacts_validated",
+    metadata: { valid: missingOrInvalid.length === 0, issues: missingOrInvalid },
+  });
+
+  const updated = await getCardFull(db, groupId, cardId);
+  return {
+    card_id: cardId,
+    valid: missingOrInvalid.length === 0,
+    missing_or_invalid: missingOrInvalid,
+    results,
+    card: updated,
+  };
+}
+
+async function evaluateReadyForMusicGate(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  card: CardFull,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<void> {
+  const missing: Array<{ field: string; reason: string }> = [];
+  const effectiveCoverUrl = getEffectiveCoverUrl(card);
+  const igCaption =
+    card.copy_fields.find((cf) => cf.field_key === "ig_caption")?.content?.trim() ?? "";
+
+  if (!card.video_url?.trim()) {
+    missing.push({ field: "video_url", reason: "video_url is missing" });
+  }
+  if (!effectiveCoverUrl?.trim()) {
+    missing.push({ field: "cover_url", reason: "cover_url is missing" });
+  }
+  if (!igCaption) {
+    missing.push({ field: "ig_caption", reason: "ig_caption copy field is missing or empty" });
+  } else if (igCaption.length > 2200) {
+    missing.push({
+      field: "ig_caption",
+      reason: `ig_caption is ${igCaption.length} characters, exceeding Instagram's 2,200-character limit`,
+    });
+  }
+  if (!card.source_youtube_url?.trim()) {
+    missing.push({ field: "source_youtube_url", reason: "source_youtube_url is missing" });
+  }
+
+  // Re-validate any present required URL that isn't already confirmed reachable
+  const urlsToValidate: Array<{
+    field: "video_url" | "cover_url" | "source_youtube_url";
+    kind: "video" | "cover" | "source_youtube";
+    metaColumn: "video_metadata" | "cover_metadata" | "source_youtube_metadata";
+    url: string | null;
+    meta: ArtifactMetadata | null;
+  }> = [
+    {
+      field: "video_url",
+      kind: "video",
+      metaColumn: "video_metadata",
+      url: card.video_url,
+      meta: card.video_metadata,
+    },
+    {
+      field: "cover_url",
+      kind: "cover",
+      metaColumn: "cover_metadata",
+      url: effectiveCoverUrl,
+      meta: card.cover_metadata,
+    },
+    {
+      field: "source_youtube_url",
+      kind: "source_youtube",
+      metaColumn: "source_youtube_metadata",
+      url: card.source_youtube_url,
+      meta: card.source_youtube_metadata,
+    },
+  ];
+
+  const metaUpdates: Record<string, unknown> = {};
+  await Promise.all(
+    urlsToValidate.map(async (item) => {
+      if (!item.url?.trim()) return;
+      if (item.meta?.reachable === true) return;
+      const report = await checkArtifactUrlReachability(item.kind, item.url, {
+        fetchImpl: options?.fetchImpl,
+      });
+      metaUpdates[item.metaColumn] = mergeArtifactMetadata(item.meta, report);
+      if (!report.reachable) {
+        missing.push({
+          field: item.field,
+          reason: `not reachable (${report.error || "unauthenticated fetch failed"})`,
+        });
+      }
+    })
+  );
+
+  if (Object.keys(metaUpdates).length > 0) {
+    await db.from("cards").update(metaUpdates).eq("id", card.id);
+    if (missing.length > 0) {
+      await logActivity(db, {
+        groupId,
+        boardId: card.board_id,
+        cardId: card.id,
+        actor,
+        action: "card.artifacts_validated",
+        metadata: { valid: false, issues: missing },
+      });
+    }
+  }
+
+  if (missing.length > 0) {
+    const summary = missing.map((m) => `${m.field}: ${m.reason}`).join("; ");
+    throw new WorkflowValidationError(
+      `Cannot transition card to ready_for_music — missing or unvalidated requirements: ${summary}`,
+      {
+        current_status: card.status,
+        target_status: "ready_for_music",
+        missing,
+      }
+    );
+  }
+}
+
 export async function createCard(
   db: SupabaseClient,
   groupId: string,
@@ -278,13 +956,15 @@ export async function createCard(
   const completedAt =
     input.isCompleted || Boolean(targetCol?.is_done_column) ? new Date().toISOString() : null;
 
-  // Optional template merge
+  // Optional template merge (including built-in Instagram Reel preset fallback)
   let labelIds = [...(input.labelIds ?? [])];
   let categoryIds = [...(input.categoryIds ?? [])];
   let descriptionText = input.description ?? "";
   const copyFieldsToCreate = [...(input.copyFields ?? [])];
   let checklistsToCreate = [...(input.checklists ?? [])];
+  let templateDefaults: Record<string, unknown> = {};
 
+  let resolvedTpl: Record<string, unknown> | null = null;
   if (input.templateId) {
     const { data: tpl } = await db
       .from("card_templates")
@@ -292,44 +972,145 @@ export async function createCard(
       .eq("id", input.templateId)
       .eq("board_id", input.boardId)
       .maybeSingle();
-
-    if (tpl) {
-      labelIds = [...new Set([...labelIds, ...((tpl.default_label_ids as string[]) ?? [])])];
-      categoryIds = [...new Set([...categoryIds, ...((tpl.default_category_ids as string[]) ?? [])])];
-      if (!descriptionText.trim() && typeof tpl.default_description === "string" && tpl.default_description) {
-        descriptionText = tpl.default_description;
-      }
-      const existingKeys = new Set(copyFieldsToCreate.map((cf) => cf.field_key));
-      const tplFields = (tpl.default_copy_fields as TemplateCopyFieldDef[]) ?? [];
-      for (const f of tplFields) {
-        if (!existingKeys.has(f.field_key)) {
-          copyFieldsToCreate.push({
-            field_key: f.field_key,
-            label: f.label,
-            content: f.default_value ?? "",
-            field_type: f.field_type,
-            char_limit: f.char_limit,
-          });
-        }
-      }
-      const tplChecklists = (tpl.default_checklists as TemplateChecklistDef[]) ?? [];
-      if (checklistsToCreate.length === 0) {
-        checklistsToCreate = tplChecklists;
-      }
+    resolvedTpl = (tpl as Record<string, unknown> | null) ?? null;
+  } else if (input.templateName) {
+    const { data: boardTpls } = await db
+      .from("card_templates")
+      .select("*")
+      .eq("board_id", input.boardId);
+    const lowerTpl = input.templateName.trim().toLowerCase();
+    resolvedTpl =
+      ((boardTpls ?? []) as Record<string, unknown>[]).find(
+        (t) => String(t.name).trim().toLowerCase() === lowerTpl
+      ) ?? null;
+    if (!resolvedTpl && lowerTpl === INSTAGRAM_REEL_TEMPLATE_NAME.toLowerCase()) {
+      resolvedTpl = {
+        default_description: INSTAGRAM_REEL_TEMPLATE_PRESET.default_description,
+        default_label_ids: [],
+        default_category_ids: [],
+        default_copy_fields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_copy_fields,
+        default_checklists: INSTAGRAM_REEL_TEMPLATE_PRESET.default_checklists,
+        default_fields: INSTAGRAM_REEL_TEMPLATE_PRESET.default_fields,
+      };
     }
   }
 
+  if (resolvedTpl) {
+    labelIds = [...new Set([...labelIds, ...((resolvedTpl.default_label_ids as string[]) ?? [])])];
+    categoryIds = [
+      ...new Set([...categoryIds, ...((resolvedTpl.default_category_ids as string[]) ?? [])]),
+    ];
+    if (
+      !descriptionText.trim() &&
+      typeof resolvedTpl.default_description === "string" &&
+      resolvedTpl.default_description
+    ) {
+      descriptionText = resolvedTpl.default_description;
+    }
+    const existingKeys = new Set(copyFieldsToCreate.map((cf) => cf.field_key));
+    const tplFields = (resolvedTpl.default_copy_fields as TemplateCopyFieldDef[]) ?? [];
+    for (const f of tplFields) {
+      if (!existingKeys.has(f.field_key)) {
+        copyFieldsToCreate.push({
+          field_key: f.field_key,
+          label: f.label,
+          content: f.default_value ?? "",
+          field_type: f.field_type,
+          char_limit: f.char_limit,
+        });
+      }
+    }
+    const tplChecklists = (resolvedTpl.default_checklists as TemplateChecklistDef[]) ?? [];
+    if (checklistsToCreate.length === 0) {
+      checklistsToCreate = tplChecklists;
+    }
+    if (resolvedTpl.default_fields && typeof resolvedTpl.default_fields === "object") {
+      templateDefaults = resolvedTpl.default_fields as Record<string, unknown>;
+    }
+  }
+
+  const rawCoverInput = input.coverImageUrl ?? input.coverUrl;
   const hasHostedCoverInput =
-    input.coverImageUrl !== undefined &&
-    input.coverImageUrl !== null &&
-    input.coverImageUrl.trim() !== "";
+    rawCoverInput !== undefined && rawCoverInput !== null && rawCoverInput.trim() !== "";
   const normalizedCover = hasHostedCoverInput
     ? normalizeHostedCoverInput({
-        coverImageUrl: input.coverImageUrl,
-        coverImageWidth: input.coverImageWidth,
-        coverImageHeight: input.coverImageHeight,
+        coverImageUrl: rawCoverInput,
+        coverImageWidth: input.coverImageWidth ?? input.coverMetadata?.width ?? null,
+        coverImageHeight: input.coverImageHeight ?? input.coverMetadata?.height ?? null,
       })
     : { url: null, width: null, height: null };
+
+  const normalizedPublishAt = input.publishAt
+    ? normalizeRfc3339WithTimezone(input.publishAt, "publish_at")
+    : null;
+  const effectiveScheduledAt =
+    input.scheduledAt !== undefined ? input.scheduledAt : normalizedPublishAt;
+  const effectiveHasSpecificTime =
+    input.hasSpecificTime !== undefined ? input.hasSpecificTime : Boolean(normalizedPublishAt);
+
+  const normalizedHashtags =
+    input.hashtags !== undefined && input.hashtags !== null ? normalizeHashtags(input.hashtags) : [];
+  const normalizedMentions =
+    input.mentions !== undefined && input.mentions !== null ? normalizeMentions(input.mentions) : [];
+  const normalizedExcerptSlug =
+    input.excerptSlug !== undefined && input.excerptSlug !== null && input.excerptSlug.trim() !== ""
+      ? normalizeExcerptSlug(input.excerptSlug)
+      : null;
+
+  const upsertInlineCopyField = (
+    key: string,
+    label: string,
+    content: string,
+    fieldType: CopyFieldType,
+    charLimit: number | null = null
+  ) => {
+    const existingIdx = copyFieldsToCreate.findIndex((cf) => cf.field_key === key);
+    if (existingIdx >= 0) {
+      copyFieldsToCreate[existingIdx] = {
+        ...copyFieldsToCreate[existingIdx],
+        content,
+      };
+    } else {
+      copyFieldsToCreate.push({
+        field_key: key,
+        label,
+        content,
+        field_type: fieldType,
+        char_limit: charLimit,
+      });
+    }
+  };
+
+  if (input.igCaption !== undefined && input.igCaption !== null) {
+    upsertInlineCopyField("ig_caption", "Instagram Caption", input.igCaption, "multiline", 2200);
+  }
+  if (input.hashtags !== undefined && input.hashtags !== null && normalizedHashtags.length > 0) {
+    if (!copyFieldsToCreate.some((cf) => cf.field_key === "hashtags" && cf.content.trim())) {
+      upsertInlineCopyField("hashtags", "Hashtags", normalizedHashtags.join(" "), "hashtags");
+    }
+  }
+  if (input.musicMood !== undefined && input.musicMood !== null) {
+    upsertInlineCopyField("music_mood", "Music Mood", input.musicMood, "short_text", 300);
+  }
+  if (input.transcriptText !== undefined && input.transcriptText !== null) {
+    upsertInlineCopyField("transcript", "Transcript", input.transcriptText, "multiline");
+  }
+
+  const initialStatus =
+    input.status ??
+    ((templateDefaults.status as CardWorkflowStatus | undefined) ?? "draft");
+  if (initialStatus === "published") {
+    throw new WorkflowValidationError(
+      "Cards cannot be created directly in published status; create as draft/approved and use record_publish.",
+      { target_status: "published" }
+    );
+  }
+  if (initialStatus === "scheduled" && !normalizedPublishAt) {
+    throw new WorkflowValidationError("scheduled status requires publish_at.", {
+      target_status: "scheduled",
+      missing: [{ field: "publish_at", reason: "publish_at is required when status is scheduled" }],
+    });
+  }
 
   const insertPayload: Record<string, unknown> = {
     board_id: input.boardId,
@@ -339,13 +1120,37 @@ export async function createCard(
     title: input.title.trim(),
     description: descriptionText,
     priority: input.priority ?? "medium",
-    scheduled_at: input.scheduledAt ?? null,
-    has_specific_time: input.hasSpecificTime ?? false,
+    status: initialStatus === "ready_for_music" ? "draft" : initialStatus,
+    scheduled_at: effectiveScheduledAt ?? null,
+    has_specific_time: effectiveHasSpecificTime,
+    publish_at: normalizedPublishAt,
+    publish_at_is_hard_deadline:
+      input.publishAtIsHardDeadline ??
+      Boolean(templateDefaults.publish_at_is_hard_deadline ?? false),
     completed_at: completedAt,
     archived_at: null,
     created_by_user_id: actor.kind === "user" ? actor.userId : null,
     created_by_agent_id: actor.kind === "agent" ? actor.agentId : null,
     assigned_agent_id: input.assignedAgentId ?? null,
+    video_url: input.videoUrl?.trim() || null,
+    video_metadata: input.videoMetadata ?? null,
+    cover_url: normalizedCover.url,
+    cover_metadata: input.coverMetadata ?? null,
+    transcript_url: input.transcriptUrl?.trim() || null,
+    transcript_text: input.transcriptText ?? null,
+    transcript_metadata: input.transcriptMetadata ?? null,
+    source_youtube_url: input.sourceYoutubeUrl?.trim() || null,
+    source_youtube_metadata: input.sourceYoutubeMetadata ?? null,
+    excerpt_slug: normalizedExcerptSlug,
+    platform: input.platform ?? (templateDefaults.platform as string | null | undefined) ?? null,
+    platform_account:
+      input.platformAccount ??
+      (templateDefaults.platform_account as string | null | undefined) ??
+      null,
+    music_mood: input.musicMood ?? null,
+    music_avoid: input.musicAvoid ?? null,
+    hashtags: normalizedHashtags,
+    mentions: normalizedMentions,
   };
 
   if (normalizedCover.url) {
@@ -426,7 +1231,7 @@ export async function createCard(
       cardId: card.id,
       actor,
       action: "card.created",
-      metadata: { title: card.title },
+      metadata: { title: card.title, status: insertPayload.status },
     })
   );
 
@@ -449,6 +1254,17 @@ export async function createCard(
         }))
       );
     }
+  }
+
+  if (input.validateArtifacts) {
+    await validateCardArtifacts(db, groupId, actor, card.id, { fetchImpl: input.fetchImpl });
+  }
+
+  if (initialStatus === "ready_for_music") {
+    await transitionCardStatus(db, groupId, actor, card.id, {
+      status: "ready_for_music",
+      fetchImpl: input.fetchImpl,
+    });
   }
 
   const actorName = actor.kind === "user" ? actor.displayName : `${actor.agentName} (AI)`;
@@ -539,16 +1355,40 @@ export async function updateCard(
     title?: string;
     description?: string;
     priority?: CardPriority;
+    status?: CardWorkflowStatus;
     columnId?: string;
     swimlaneId?: string | null;
     position?: number;
     scheduledAt?: string | null;
     hasSpecificTime?: boolean;
+    publishAt?: string | null;
+    publishAtIsHardDeadline?: boolean;
     coverAttachmentId?: string | null;
     coverImageUrl?: string | null;
     coverImageWidth?: number | null;
     coverImageHeight?: number | null;
     showCoverPreview?: boolean;
+    videoUrl?: string | null;
+    videoMetadata?: ArtifactMetadata | null;
+    coverUrl?: string | null;
+    coverMetadata?: ArtifactMetadata | null;
+    transcriptUrl?: string | null;
+    transcriptText?: string | null;
+    transcriptMetadata?: ArtifactMetadata | null;
+    sourceYoutubeUrl?: string | null;
+    sourceYoutubeMetadata?: ArtifactMetadata | null;
+    approvalNote?: string | null;
+    approvedBy?: string | null;
+    excerptSlug?: string | null;
+    platform?: string | null;
+    platformAccount?: string | null;
+    musicMood?: string | null;
+    musicAvoid?: string | null;
+    igCaption?: string | null;
+    hashtags?: string[] | string | null;
+    mentions?: string[] | string | null;
+    validateArtifacts?: boolean;
+    fetchImpl?: typeof fetch;
     isCompleted?: boolean;
     isArchived?: boolean;
     assigneeIds?: string[];
@@ -559,7 +1399,15 @@ export async function updateCard(
   options?: { notify?: boolean }
 ): Promise<CardFull> {
   const shouldNotify = options?.notify !== false;
-  const existing = await assertCardInGroup(db, cardId, groupId);
+  const currentCard = await getCardFull(db, groupId, cardId);
+  const existing = {
+    id: currentCard.id,
+    board_id: currentCard.board_id,
+    column_id: currentCard.column_id,
+    title: currentCard.title,
+    completed_at: currentCard.completed_at,
+    is_archived: currentCard.is_archived,
+  };
 
   const updateFields: Record<string, unknown> = {};
   if (patch.title !== undefined) updateFields.title = patch.title.trim();
@@ -570,20 +1418,110 @@ export async function updateCard(
   if (patch.position !== undefined) updateFields.position = patch.position;
   if (patch.scheduledAt !== undefined) updateFields.scheduled_at = patch.scheduledAt;
   if (patch.hasSpecificTime !== undefined) updateFields.has_specific_time = patch.hasSpecificTime;
-  if (patch.coverAttachmentId !== undefined) updateFields.cover_attachment_id = patch.coverAttachmentId;
-  if (patch.coverImageUrl !== undefined) {
+
+  if (patch.publishAt !== undefined) {
+    const normalizedPublishAt =
+      patch.publishAt === null ? null : normalizeRfc3339WithTimezone(patch.publishAt, "publish_at");
+    updateFields.publish_at = normalizedPublishAt;
+    if (patch.scheduledAt === undefined) {
+      updateFields.scheduled_at = normalizedPublishAt;
+      if (normalizedPublishAt !== null && patch.hasSpecificTime === undefined) {
+        updateFields.has_specific_time = true;
+      }
+    }
+  }
+  if (patch.publishAtIsHardDeadline !== undefined) {
+    updateFields.publish_at_is_hard_deadline = patch.publishAtIsHardDeadline;
+  }
+
+  if (patch.coverAttachmentId !== undefined) {
+    updateFields.cover_attachment_id = patch.coverAttachmentId;
+  }
+
+  const effectiveCoverInput =
+    patch.coverImageUrl !== undefined ? patch.coverImageUrl : patch.coverUrl;
+  if (effectiveCoverInput !== undefined) {
     const normalizedCover = normalizeHostedCoverInput({
-      coverImageUrl: patch.coverImageUrl,
-      coverImageWidth: patch.coverImageWidth,
-      coverImageHeight: patch.coverImageHeight,
+      coverImageUrl: effectiveCoverInput,
+      coverImageWidth: patch.coverImageWidth ?? patch.coverMetadata?.width ?? null,
+      coverImageHeight: patch.coverImageHeight ?? patch.coverMetadata?.height ?? null,
     });
     updateFields.cover_image_url = normalizedCover.url;
+    updateFields.cover_url = normalizedCover.url;
     updateFields.cover_image_width = normalizedCover.width;
     updateFields.cover_image_height = normalizedCover.height;
+    if (patch.coverMetadata !== undefined) {
+      updateFields.cover_metadata = patch.coverMetadata;
+    } else if (normalizedCover.url !== currentCard.cover_url) {
+      updateFields.cover_metadata = clearReachabilityOnMetadata(currentCard.cover_metadata);
+    }
   } else {
     if (patch.coverImageWidth !== undefined) updateFields.cover_image_width = patch.coverImageWidth;
     if (patch.coverImageHeight !== undefined) updateFields.cover_image_height = patch.coverImageHeight;
+    if (patch.coverMetadata !== undefined) updateFields.cover_metadata = patch.coverMetadata;
   }
+
+  if (patch.videoUrl !== undefined) {
+    const nextVideoUrl = patch.videoUrl?.trim() || null;
+    updateFields.video_url = nextVideoUrl;
+    if (patch.videoMetadata !== undefined) {
+      updateFields.video_metadata = patch.videoMetadata;
+    } else if (nextVideoUrl !== currentCard.video_url) {
+      updateFields.video_metadata = clearReachabilityOnMetadata(currentCard.video_metadata);
+    }
+  } else if (patch.videoMetadata !== undefined) {
+    updateFields.video_metadata = patch.videoMetadata;
+  }
+
+  if (patch.transcriptUrl !== undefined) {
+    const nextTranscriptUrl = patch.transcriptUrl?.trim() || null;
+    updateFields.transcript_url = nextTranscriptUrl;
+    if (patch.transcriptMetadata !== undefined) {
+      updateFields.transcript_metadata = patch.transcriptMetadata;
+    } else if (nextTranscriptUrl !== currentCard.transcript_url) {
+      updateFields.transcript_metadata = clearReachabilityOnMetadata(currentCard.transcript_metadata);
+    }
+  } else if (patch.transcriptMetadata !== undefined) {
+    updateFields.transcript_metadata = patch.transcriptMetadata;
+  }
+
+  if (patch.transcriptText !== undefined) {
+    updateFields.transcript_text = patch.transcriptText;
+  }
+
+  if (patch.sourceYoutubeUrl !== undefined) {
+    const nextYtUrl = patch.sourceYoutubeUrl?.trim() || null;
+    updateFields.source_youtube_url = nextYtUrl;
+    if (patch.sourceYoutubeMetadata !== undefined) {
+      updateFields.source_youtube_metadata = patch.sourceYoutubeMetadata;
+    } else if (nextYtUrl !== currentCard.source_youtube_url) {
+      updateFields.source_youtube_metadata = clearReachabilityOnMetadata(
+        currentCard.source_youtube_metadata
+      );
+    }
+  } else if (patch.sourceYoutubeMetadata !== undefined) {
+    updateFields.source_youtube_metadata = patch.sourceYoutubeMetadata;
+  }
+
+  if (patch.approvalNote !== undefined) updateFields.approval_note = patch.approvalNote;
+  if (patch.approvedBy !== undefined) updateFields.approved_by = patch.approvedBy;
+  if (patch.excerptSlug !== undefined) {
+    updateFields.excerpt_slug =
+      patch.excerptSlug === null || patch.excerptSlug.trim() === ""
+        ? null
+        : normalizeExcerptSlug(patch.excerptSlug);
+  }
+  if (patch.platform !== undefined) updateFields.platform = patch.platform;
+  if (patch.platformAccount !== undefined) updateFields.platform_account = patch.platformAccount;
+  if (patch.musicMood !== undefined) updateFields.music_mood = patch.musicMood;
+  if (patch.musicAvoid !== undefined) updateFields.music_avoid = patch.musicAvoid;
+  if (patch.hashtags !== undefined) {
+    updateFields.hashtags = patch.hashtags === null ? [] : normalizeHashtags(patch.hashtags);
+  }
+  if (patch.mentions !== undefined) {
+    updateFields.mentions = patch.mentions === null ? [] : normalizeMentions(patch.mentions);
+  }
+
   if (patch.showCoverPreview !== undefined) updateFields.show_cover_preview = patch.showCoverPreview;
   if (patch.assignedAgentId !== undefined) updateFields.assigned_agent_id = patch.assignedAgentId;
 
@@ -640,6 +1578,71 @@ export async function updateCard(
     if (error) throw new Error(error.message);
   }
 
+  // Sync cover_url automatically when coverAttachmentId is set in UI/service
+  if (
+    patch.coverAttachmentId &&
+    effectiveCoverInput === undefined &&
+    patch.coverAttachmentId !== currentCard.cover_attachment_id
+  ) {
+    await syncCoverFromAttachment(db, groupId, cardId, patch.coverAttachmentId);
+  } else if (
+    patch.coverAttachmentId === null &&
+    effectiveCoverInput === undefined &&
+    currentCard.cover_attachment_id &&
+    (!currentCard.cover_image_url || currentCard.cover_image_url === currentCard.cover_url)
+  ) {
+    await db
+      .from("cards")
+      .update({ cover_url: null, cover_image_url: null, cover_metadata: null })
+      .eq("id", cardId);
+  }
+
+  const copyFieldsToSync: Array<{
+    field_key: string;
+    label: string;
+    content: string;
+    field_type: CopyFieldType;
+    char_limit?: number | null;
+  }> = [];
+  if (patch.igCaption !== undefined && patch.igCaption !== null) {
+    copyFieldsToSync.push({
+      field_key: "ig_caption",
+      label: "Instagram Caption",
+      content: patch.igCaption,
+      field_type: "multiline",
+      char_limit: 2200,
+    });
+  }
+  if (patch.hashtags !== undefined) {
+    const tagArr = (updateFields.hashtags as string[] | undefined) ?? [];
+    copyFieldsToSync.push({
+      field_key: "hashtags",
+      label: "Hashtags",
+      content: tagArr.join(" "),
+      field_type: "hashtags",
+    });
+  }
+  if (patch.musicMood !== undefined && patch.musicMood !== null) {
+    copyFieldsToSync.push({
+      field_key: "music_mood",
+      label: "Music Mood",
+      content: patch.musicMood,
+      field_type: "short_text",
+      char_limit: 300,
+    });
+  }
+  if (patch.transcriptText !== undefined && patch.transcriptText !== null) {
+    copyFieldsToSync.push({
+      field_key: "transcript",
+      label: "Transcript",
+      content: patch.transcriptText,
+      field_type: "multiline",
+    });
+  }
+  if (copyFieldsToSync.length > 0) {
+    await upsertCopyFields(db, groupId, actor, cardId, copyFieldsToSync);
+  }
+
   if (patch.assigneeIds !== undefined) {
     const { data: prevAssignees } = await db
       .from("card_assignees")
@@ -694,6 +1697,19 @@ export async function updateCard(
     }
   }
 
+  if (patch.validateArtifacts) {
+    await validateCardArtifacts(db, groupId, actor, cardId, { fetchImpl: patch.fetchImpl });
+  }
+
+  if (patch.status !== undefined && patch.status !== currentCard.status) {
+    await transitionCardStatus(db, groupId, actor, cardId, {
+      status: patch.status,
+      approvalNote: patch.approvalNote,
+      approvedBy: patch.approvedBy,
+      fetchImpl: patch.fetchImpl,
+    });
+  }
+
   if (shouldNotify && patch.columnId && patch.columnId !== existing.column_id) {
     await notifyCardMoved(
       db,
@@ -716,6 +1732,606 @@ export async function updateCard(
   });
 
   return getCardFull(db, groupId, cardId);
+}
+
+export async function transitionCardStatus(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  input: {
+    status: CardWorkflowStatus;
+    approvalNote?: string | null;
+    approvedBy?: string | null;
+    publishAt?: string | null;
+    publishAtIsHardDeadline?: boolean;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<CardFull> {
+  const card = await getCardFull(db, groupId, cardId);
+  const currentStatus = card.status ?? "draft";
+  const targetStatus = input.status;
+
+  if (!isValidStatusTransition(currentStatus, targetStatus)) {
+    throw new WorkflowValidationError(
+      `Invalid status transition from "${currentStatus}" to "${targetStatus}".`,
+      {
+        current_status: currentStatus,
+        target_status: targetStatus,
+      }
+    );
+  }
+
+  const updateData: Record<string, unknown> = { status: targetStatus };
+
+  if (input.publishAt !== undefined) {
+    const normalizedPublishAt =
+      input.publishAt === null ? null : normalizeRfc3339WithTimezone(input.publishAt, "publish_at");
+    updateData.publish_at = normalizedPublishAt;
+    updateData.scheduled_at = normalizedPublishAt;
+    if (normalizedPublishAt !== null) {
+      updateData.has_specific_time = true;
+    }
+  }
+  if (input.publishAtIsHardDeadline !== undefined) {
+    updateData.publish_at_is_hard_deadline = input.publishAtIsHardDeadline;
+  }
+
+  if (targetStatus === "ready_for_music") {
+    await evaluateReadyForMusicGate(db, groupId, actor, card, {
+      fetchImpl: input.fetchImpl,
+    });
+  }
+
+  if (targetStatus === "awaiting_approval") {
+    updateData.approval_requested_at = card.approval_requested_at ?? new Date().toISOString();
+    if (input.approvalNote !== undefined) updateData.approval_note = input.approvalNote;
+  }
+
+  if (targetStatus === "approved") {
+    updateData.approved_at = new Date().toISOString();
+    updateData.approved_by =
+      input.approvedBy?.trim() ||
+      (actor.kind === "user" ? actor.displayName : actor.agentName);
+    if (input.approvalNote !== undefined) updateData.approval_note = input.approvalNote;
+  }
+
+  if (targetStatus === "scheduled") {
+    const effectivePublishAt =
+      input.publishAt !== undefined ? updateData.publish_at : card.publish_at;
+    if (!effectivePublishAt) {
+      throw new WorkflowValidationError(
+        "Cannot move card to scheduled without publish_at.",
+        {
+          current_status: currentStatus,
+          target_status: "scheduled",
+          missing: [{ field: "publish_at", reason: "publish_at RFC 3339 timestamp is required" }],
+        }
+      );
+    }
+  }
+
+  if (targetStatus === "published" && !card.published_url) {
+    throw new WorkflowValidationError(
+      "Use record_publish to publish a card with published_url and idempotency_key.",
+      {
+        current_status: currentStatus,
+        target_status: "published",
+        missing: [{ field: "published_url", reason: "published_url must be recorded via record_publish" }],
+      }
+    );
+  }
+
+  const { error } = await db.from("cards").update(updateData).eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  if (currentStatus !== targetStatus) {
+    await logActivity(db, {
+      groupId,
+      boardId: card.board_id,
+      cardId,
+      actor,
+      action: "card.status_changed",
+      metadata: {
+        from_status: currentStatus,
+        to_status: targetStatus,
+        title: card.title,
+      },
+    });
+  }
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function claimCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  options?: { agentId?: string; leaseSeconds?: number }
+): Promise<CardFull> {
+  const existing = await assertCardInGroup(db, cardId, groupId);
+  let claimingAgentId = options?.agentId;
+  if (!claimingAgentId) {
+    if (actor.kind !== "agent") {
+      throw new Error("Specify agent_id/agent when claiming a card as a human user.");
+    }
+    claimingAgentId = actor.agentId;
+  }
+
+  const directory = await getGroupDirectory(db, groupId);
+  const claimingAgent = directory.agents.find((a) => a.id === claimingAgentId);
+  if (!claimingAgent) {
+    throw new Error("Claiming agent not found or revoked in this group.");
+  }
+
+  const leaseSeconds = Math.min(Math.max(options?.leaseSeconds ?? 1800, 30), 86_400);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresIso = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+
+  const { data: claimedRow, error } = await db
+    .from("cards")
+    .update({
+      claimed_by_agent_id: claimingAgentId,
+      claimed_at: nowIso,
+      claim_expires_at: expiresIso,
+      assigned_agent_id: claimingAgentId,
+    })
+    .eq("id", cardId)
+    .eq("is_archived", false)
+    .neq("status", "published")
+    .or(
+      `claimed_by_agent_id.is.null,claimed_by_agent_id.eq.${claimingAgentId},claim_expires_at.lt.${nowIso}`
+    )
+    .select("*")
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  if (!claimedRow) {
+    const { data: current } = await db
+      .from("cards")
+      .select("id, status, is_archived, claimed_by_agent_id, claim_expires_at")
+      .eq("id", cardId)
+      .maybeSingle();
+    if (!current || current.is_archived) {
+      throw new Error("Cannot claim an archived or deleted card.");
+    }
+    if (current.status === "published") {
+      throw new Error("Cannot claim a card that is already published.");
+    }
+    const holder = current.claimed_by_agent_id
+      ? directory.agents.find((a) => a.id === current.claimed_by_agent_id)?.name ??
+        String(current.claimed_by_agent_id)
+      : "another agent";
+    throw new Error(
+      `Card is already claimed by ${holder} until ${current.claim_expires_at ?? "released"}.`
+    );
+  }
+
+  await logActivity(db, {
+    groupId,
+    boardId: existing.board_id,
+    cardId,
+    actor,
+    action: "card.claimed",
+    metadata: {
+      agent_id: claimingAgentId,
+      agent_name: claimingAgent.name,
+      claimed_at: nowIso,
+      claim_expires_at: expiresIso,
+    },
+  });
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export async function releaseCard(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  options?: { unassign?: boolean; force?: boolean }
+): Promise<CardFull> {
+  const card = await getCardFull(db, groupId, cardId);
+  const nowMs = Date.now();
+  const isExpired = Boolean(
+    card.claim_expires_at && Number.isFinite(Date.parse(card.claim_expires_at)) && Date.parse(card.claim_expires_at) < nowMs
+  );
+
+  if (
+    card.claimed_by_agent_id &&
+    !isExpired &&
+    !options?.force &&
+    actor.kind === "agent" &&
+    actor.agentId !== card.claimed_by_agent_id &&
+    actor.role !== "admin"
+  ) {
+    const holderName = card.claimed_by_agent?.name ?? card.claimed_by_agent_id;
+    throw new Error(
+      `Cannot release card claimed by ${holderName} until ${card.claim_expires_at}.`
+    );
+  }
+
+  const updateData: Record<string, unknown> = {
+    claimed_by_agent_id: null,
+    claimed_at: null,
+    claim_expires_at: null,
+  };
+  if (options?.unassign) {
+    updateData.assigned_agent_id = null;
+  }
+
+  const { error } = await db.from("cards").update(updateData).eq("id", cardId);
+  if (error) throw new Error(error.message);
+
+  await logActivity(db, {
+    groupId,
+    boardId: card.board_id,
+    cardId,
+    actor,
+    action: "card.released",
+    metadata: { previous_owner: card.claimed_by_agent_id },
+  });
+
+  return getCardFull(db, groupId, cardId);
+}
+
+export interface RecordPublishInput {
+  idempotencyKey: string;
+  publishedUrl: string;
+  publishedAt?: string;
+  platform?: string;
+  platformAccount?: string;
+  musicTitle?: string;
+  musicArtist?: string;
+  musicSourceUrl?: string;
+  musicLicence?: string;
+  musicCheckedAt?: string;
+  finalCaption?: string;
+  comment?: string;
+  moveToPublished?: boolean;
+}
+
+export async function recordPublish(
+  db: SupabaseClient,
+  groupId: string,
+  actor: ActorContext,
+  cardId: string,
+  input: RecordPublishInput
+): Promise<{ card: CardFull; idempotent_replay: boolean }> {
+  const idempotencyKey = input.idempotencyKey.trim();
+  if (!idempotencyKey) {
+    throw new Error("idempotency_key is required for publish write-back.");
+  }
+
+  const card = await getCardFull(db, groupId, cardId);
+  const normalizedUrl = normalizePublishedUrl(input.publishedUrl);
+  const publishedUrlCheck = validatePublicHttpUrl(normalizedUrl);
+  if (!publishedUrlCheck.ok) {
+    throw new Error(`Invalid published_url: ${publishedUrlCheck.error}`);
+  }
+
+  const normalizedPlatform = (input.platform ?? card.platform ?? "instagram_reels")
+    .trim()
+    .toLowerCase();
+  const normalizedAccount = (input.platformAccount ?? card.platform_account ?? "")
+    .trim() || null;
+  const publishedAtIso = input.publishedAt
+    ? normalizeRfc3339WithTimezone(input.publishedAt, "published_at")
+    : new Date().toISOString();
+  const musicCheckedAtIso = input.musicCheckedAt
+    ? normalizeRfc3339WithTimezone(input.musicCheckedAt, "music_checked_at")
+    : input.musicLicence || input.musicTitle
+    ? new Date().toISOString()
+    : card.music_checked_at;
+
+  const effectiveFinalCaption =
+    input.finalCaption ??
+    card.final_caption ??
+    card.copy_fields.find((cf) => cf.field_key === "ig_caption")?.content ??
+    null;
+
+  if (effectiveFinalCaption) {
+    const capCheck = validateInstagramCaption({
+      caption: effectiveFinalCaption,
+      hashtags: card.hashtags,
+      mentions: card.mentions,
+    });
+    if (!capCheck.valid) {
+      throw new WorkflowValidationError(capCheck.errors.join(" "), {
+        caption_validation: capCheck,
+      });
+    }
+  }
+
+  const canonicalPayload: Record<string, unknown> = {
+    published_url: normalizedUrl,
+    platform: normalizedPlatform,
+    platform_account: normalizedAccount,
+    music_title: input.musicTitle ?? null,
+    music_artist: input.musicArtist ?? null,
+    music_source_url: input.musicSourceUrl ?? null,
+    music_licence: input.musicLicence ?? null,
+    final_caption: effectiveFinalCaption ?? null,
+  };
+  const canonicalJson = JSON.stringify(
+    Object.keys(canonicalPayload)
+      .sort()
+      .reduce<Record<string, unknown>>((acc, key) => {
+        if (canonicalPayload[key] !== undefined) acc[key] = canonicalPayload[key];
+        return acc;
+      }, {})
+  );
+  const requestHash = crypto.createHash("sha256").update(canonicalJson).digest("hex");
+
+  // 1. Check idempotency record first
+  const { data: existingIdem } = await db
+    .from("publish_idempotency_keys")
+    .select("*")
+    .eq("group_id", groupId)
+    .eq("card_id", cardId)
+    .eq("idempotency_key", idempotencyKey)
+    .maybeSingle();
+
+  if (existingIdem) {
+    if (existingIdem.request_hash !== requestHash) {
+      throw new Error(
+        `Idempotency key "${idempotencyKey}" was already used for card ${cardId} with different publish details.`
+      );
+    }
+    const freshCard = await getCardFull(db, groupId, cardId);
+    return { card: freshCard, idempotent_replay: true };
+  }
+
+  if (card.status === "published" || card.published_url) {
+    throw new Error(
+      `Card "${card.title}" is already published (${card.published_url ?? "published status"}); use the original idempotency_key to replay.`
+    );
+  }
+
+  // 2. Duplicate check on published_url across other cards
+  const { data: dupUrlRows } = await db
+    .from("cards")
+    .select("id, title, published_url")
+    .eq("published_url", normalizedUrl)
+    .neq("id", cardId);
+
+  if ((dupUrlRows ?? []).length > 0) {
+    const dup = dupUrlRows![0];
+    throw new Error(
+      `Duplicate published_url "${normalizedUrl}" is already recorded on card "${dup.title}" (${dup.id}).`
+    );
+  }
+
+  // 3. Duplicate check on (platform, source_youtube_url, excerpt_slug) across other published cards
+  if (card.source_youtube_url && card.excerpt_slug) {
+    const { data: publishedCandidates } = await db
+      .from("cards")
+      .select("id, title, platform, source_youtube_url, excerpt_slug")
+      .eq("status", "published")
+      .neq("id", cardId);
+
+    const dupExcerpt = (publishedCandidates ?? []).find(
+      (c) =>
+        String(c.platform ?? "").trim().toLowerCase() === normalizedPlatform &&
+        String(c.source_youtube_url ?? "").trim() === card.source_youtube_url!.trim() &&
+        String(c.excerpt_slug ?? "").trim().toLowerCase() === card.excerpt_slug!.trim().toLowerCase()
+    );
+    if (dupExcerpt) {
+      throw new Error(
+        `Duplicate publish blocked: excerpt "${card.excerpt_slug}" for ${card.source_youtube_url} was already published on "${normalizedPlatform}" (card "${dupExcerpt.title}", ${dupExcerpt.id}).`
+      );
+    }
+  }
+
+  // 4. Determine target Published column if moveToPublished is enabled (default true)
+  let targetColumnId = card.column_id;
+  if (input.moveToPublished !== false) {
+    const { data: boardCols } = await db
+      .from("columns")
+      .select("id, name, is_done_column, position")
+      .eq("board_id", card.board_id)
+      .order("position", { ascending: true });
+    const cols = (boardCols ?? []) as Array<{ id: string; name: string; is_done_column: boolean }>;
+    const publishedCol =
+      cols.find((c) => c.name.trim().toLowerCase() === "published") ??
+      cols.find((c) => Boolean(c.is_done_column));
+    if (publishedCol) {
+      targetColumnId = publishedCol.id;
+    }
+  }
+
+  const updatePayload: Record<string, unknown> = {
+    status: "published",
+    published_url: normalizedUrl,
+    published_at: publishedAtIso,
+    platform: normalizedPlatform,
+    platform_account: normalizedAccount,
+    music_title: input.musicTitle ?? card.music_title,
+    music_artist: input.musicArtist ?? card.music_artist,
+    music_source_url: input.musicSourceUrl ?? card.music_source_url,
+    music_licence: input.musicLicence ?? card.music_licence,
+    music_checked_at: musicCheckedAtIso,
+    final_caption: effectiveFinalCaption,
+    completed_at: card.completed_at ?? publishedAtIso,
+    claimed_by_agent_id: null,
+    claimed_at: null,
+    claim_expires_at: null,
+    column_id: targetColumnId,
+  };
+
+  const { error: updateErr } = await db.from("cards").update(updatePayload).eq("id", cardId);
+  if (updateErr) {
+    if (updateErr.code === "23505") {
+      throw new Error(
+        `Duplicate publish constraint triggered for published_url "${normalizedUrl}" or excerpt "${card.excerpt_slug ?? ""}".`
+      );
+    }
+    throw new Error(updateErr.message);
+  }
+
+  // 5. Write link (only if not already on the card), copy fields, comment, and checklist completion once
+  if (!card.links.some((l) => normalizePublishedUrl(l.url) === normalizedUrl)) {
+    const linkLabel =
+      normalizedPlatform === "instagram_reels"
+        ? `Instagram Reel${normalizedAccount ? ` (${normalizedAccount})` : ""}`
+        : `Published (${normalizedPlatform})`;
+    await addCardLink(db, groupId, cardId, linkLabel, normalizedUrl);
+  }
+
+  const publishCopyFields: Array<{
+    field_key: string;
+    label: string;
+    content: string;
+    field_type: CopyFieldType;
+  }> = [];
+  if (effectiveFinalCaption) {
+    publishCopyFields.push({
+      field_key: "final_caption",
+      label: "Final Published Caption",
+      content: effectiveFinalCaption,
+      field_type: "multiline",
+    });
+  }
+  if (input.musicTitle || input.musicLicence || input.musicArtist) {
+    const creditParts = [
+      input.musicTitle ? `Track: ${input.musicTitle}` : null,
+      input.musicArtist ? `Artist: ${input.musicArtist}` : null,
+      input.musicLicence ? `Licence: ${input.musicLicence}` : null,
+      input.musicSourceUrl ? `Source: ${input.musicSourceUrl}` : null,
+    ].filter(Boolean);
+    publishCopyFields.push({
+      field_key: "music_credit",
+      label: "Music Credit & Licence",
+      content: creditParts.join(" · "),
+      field_type: "multiline",
+    });
+  }
+  if (publishCopyFields.length > 0) {
+    await upsertCopyFields(db, groupId, actor, cardId, publishCopyFields);
+  }
+
+  const musicSummary = [input.musicTitle, input.musicArtist, input.musicLicence]
+    .filter(Boolean)
+    .join(" / ");
+  const commentBody =
+    input.comment?.trim() ||
+    `Published to ${normalizedAccount || normalizedPlatform}: ${normalizedUrl}${
+      musicSummary ? `\nMusic: ${musicSummary}` : ""
+    }`;
+  await addCardComment(db, groupId, actor, cardId, commentBody, { notify: false });
+
+  // Mark "published" checklist item completed if present
+  const publishedItem = card.checklists
+    .flatMap((cl) => cl.items)
+    .find((it) => !it.is_completed && it.text.trim().toLowerCase() === "published");
+  if (publishedItem) {
+    await toggleChecklistItem(db, groupId, actor, publishedItem.id, true);
+  }
+
+  await logActivity(db, {
+    groupId,
+    boardId: card.board_id,
+    cardId,
+    actor,
+    action: "card.published",
+    metadata: {
+      published_url: normalizedUrl,
+      platform: normalizedPlatform,
+      platform_account: normalizedAccount,
+      excerpt_slug: card.excerpt_slug,
+      idempotency_key: idempotencyKey,
+    },
+  });
+
+  const finalCard = await getCardFull(db, groupId, cardId);
+
+  const { error: idemErr } = await db.from("publish_idempotency_keys").insert({
+    group_id: groupId,
+    card_id: cardId,
+    idempotency_key: idempotencyKey,
+    request_hash: requestHash,
+    response_payload: { card_id: cardId, published_url: normalizedUrl },
+  });
+  if (idemErr && idemErr.code !== "23505") {
+    throw new Error(idemErr.message);
+  }
+
+  return { card: finalCard, idempotent_replay: false };
+}
+
+export async function getCardChanges(
+  db: SupabaseClient,
+  groupId: string,
+  params: {
+    since?: string;
+    boardId?: string;
+    status?: CardWorkflowStatus;
+    action?: string;
+    limit?: number;
+  }
+) {
+  const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
+
+  const [activityRes, changedCards] = await Promise.all([
+    db
+      .from("activity_logs")
+      .select("*")
+      .eq("group_id", groupId)
+      .order("created_at", { ascending: false }),
+    searchCards(db, groupId, {
+      boardId: params.boardId,
+      status: params.status,
+      updatedSince: params.since,
+      slim: true,
+      limit,
+    }),
+  ]);
+
+  const sinceMs = params.since ? Date.parse(params.since) : NaN;
+  const events = ((activityRes.data ?? []) as Array<Record<string, unknown>>)
+    .filter((ev) => {
+      if (params.boardId && ev.board_id !== params.boardId) return false;
+      if (params.action && ev.action !== params.action) return false;
+      if (params.since) {
+        const createdAt = String(ev.created_at ?? "");
+        const evMs = Date.parse(createdAt);
+        if (Number.isFinite(sinceMs) && Number.isFinite(evMs)) {
+          if (evMs <= sinceMs) return false;
+        } else if (createdAt <= params.since) {
+          return false;
+        }
+      }
+      if (params.status) {
+        const meta = (ev.metadata as Record<string, unknown> | undefined) ?? {};
+        const evStatus = meta.to_status ?? meta.status;
+        if (evStatus !== params.status) return false;
+      }
+      return true;
+    })
+    .slice(0, limit);
+
+  const overdueCards = await searchCards(db, groupId, {
+    boardId: params.boardId,
+    overdueOnly: true,
+    slim: true,
+    limit: 50,
+  });
+
+  const timestamps = [
+    ...events.map((e) => String(e.created_at ?? "")),
+    ...changedCards.map((c) => c.updated_at),
+  ].filter(Boolean);
+  const nextCursor =
+    timestamps.sort().pop() ?? params.since ?? new Date().toISOString();
+
+  return {
+    events,
+    cards: changedCards,
+    overdue_cards: overdueCards,
+    next_cursor: nextCursor,
+  };
 }
 
 export async function moveCard(

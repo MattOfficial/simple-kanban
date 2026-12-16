@@ -175,11 +175,15 @@ export function resolveCardCover(params: {
   attachments: CardAttachment[];
   coverAttachmentId: string | null;
   coverImageUrl: string | null | undefined;
+  coverUrl?: string | null;
   coverImageWidth?: number | null;
   coverImageHeight?: number | null;
 }): ResolvedCardCover {
   const normalizedHostedUrl = params.coverImageUrl
     ? normalizeHostedImageUrl(params.coverImageUrl)
+    : null;
+  const normalizedStoredCoverUrl = params.coverUrl
+    ? normalizeHostedImageUrl(params.coverUrl)
     : null;
 
   if (params.coverAttachmentId) {
@@ -195,11 +199,12 @@ export function resolveCardCover(params: {
     }
   }
 
-  if (normalizedHostedUrl) {
+  const effectiveHostedUrl = normalizedHostedUrl ?? normalizedStoredCoverUrl;
+  if (effectiveHostedUrl) {
     const width = params.coverImageWidth ?? null;
     const height = params.coverImageHeight ?? null;
     return {
-      url: normalizedHostedUrl,
+      url: effectiveHostedUrl,
       source: "hosted",
       width,
       height,

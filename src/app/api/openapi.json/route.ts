@@ -80,13 +80,19 @@ export async function GET() {
       "/api/v1/cards": {
         get: {
           operationId: "searchCards",
-          summary: "Search tickets by text, column, swimlane, assignee, label, or date range",
+          summary: "Search tickets by text, workflow status, assignedAgent, readyOnly, overdueOnly, updatedSince cursor, or slim mode",
           parameters: [
             { name: "query", in: "query", schema: { type: "string" } },
             { name: "column", in: "query", schema: { type: "string" } },
             { name: "swimlane", in: "query", schema: { type: "string" } },
             { name: "assignee", in: "query", schema: { type: "string" } },
+            { name: "assignedAgent", in: "query", schema: { type: "string" } },
             { name: "label", in: "query", schema: { type: "string" } },
+            { name: "status", in: "query", schema: { type: "string" } },
+            { name: "readyOnly", in: "query", schema: { type: "boolean" } },
+            { name: "overdueOnly", in: "query", schema: { type: "boolean" } },
+            { name: "updatedSince", in: "query", schema: { type: "string" } },
+            { name: "slim", in: "query", schema: { type: "boolean" } },
             { name: "scheduledFrom", in: "query", schema: { type: "string" } },
             { name: "scheduledTo", in: "query", schema: { type: "string" } },
             { name: "includeArchived", in: "query", schema: { type: "boolean" } },
@@ -185,6 +191,49 @@ export async function GET() {
           summary: "Create or update one or more 1-click copy blocks on a card",
           parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Updated copy fields" } },
+        },
+      },
+      "/api/v1/cards/{cardId}/validate-artifacts": {
+        post: {
+          operationId: "validateArtifacts",
+          summary: "Unauthenticated reachability check for card artifact URLs",
+          parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Artifact validation results" } },
+        },
+      },
+      "/api/v1/cards/{cardId}/claim": {
+        post: {
+          operationId: "claimCard",
+          summary: "Acquire an exclusive claim lock on a card with expiry",
+          parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Claimed card" } },
+        },
+      },
+      "/api/v1/cards/{cardId}/release": {
+        post: {
+          operationId: "releaseCard",
+          summary: "Release an active claim lock on a card",
+          parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Released card" } },
+        },
+      },
+      "/api/v1/cards/{cardId}/publish": {
+        post: {
+          operationId: "recordPublish",
+          summary: "Idempotently record published_url, music licence, and move card to Published",
+          parameters: [{ name: "cardId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Published card" } },
+        },
+      },
+      "/api/v1/changes": {
+        get: {
+          operationId: "getCardChanges",
+          summary: "Poll recent card events, updated cards, and overdue cards since a cursor",
+          parameters: [
+            { name: "since", in: "query", schema: { type: "string" } },
+            { name: "status", in: "query", schema: { type: "string" } },
+          ],
+          responses: { "200": { description: "Change feed" } },
         },
       },
     },

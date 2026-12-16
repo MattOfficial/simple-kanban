@@ -51,7 +51,7 @@ import { ThemeGallery } from "@/components/theme/theme-switcher";
 import { useToast } from "@/components/ui/toast";
 import { getUserCardColor, USER_COLOR_PALETTE } from "@/lib/member-colors";
 import type { DetectedTelegramChat, TelegramDiagnostics } from "@/lib/notifications/dispatch";
-import { formatBytes, getBrowserTimeZone } from "@/lib/utils";
+import { formatBytes, formatDateTimeLabel, getBrowserTimeZone, normalizeTimeZone } from "@/lib/utils";
 import type {
   AgentIdentity,
   AgentRole,
@@ -185,6 +185,7 @@ export function SettingsClient({
     getBrowserTimeZone,
     getServerBrowserTimeZone
   );
+  const displayTimeZone = normalizeTimeZone(prefs.timezone) ?? browserTimeZone ?? "UTC";
   const baseTimeZones = useSyncExternalStore(
     noopSubscribe,
     getClientTimeZones,
@@ -510,7 +511,7 @@ export function SettingsClient({
                     <div className="font-mono text-[11px] text-[var(--muted)] mt-0.5">
                       Token: {ag.token_prefix}... •{" "}
                       {ag.last_used_at
-                        ? `Last used ${new Date(ag.last_used_at).toLocaleString()}`
+                        ? `Last used ${formatDateTimeLabel(ag.last_used_at, displayTimeZone) || ag.last_used_at}`
                         : "Never used yet"}
                     </div>
                   </div>

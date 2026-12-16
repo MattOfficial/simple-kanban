@@ -1136,17 +1136,22 @@ export function CardDetailModal({
       localAddedIdsRef.current.attachmentIds.add(att.id);
       patchCard((curr) => {
         const nextAttachments = [...curr.attachments, att];
+        const nextCoverAttachmentId = att.auto_cover_attachment_id ?? curr.cover_attachment_id;
+        const nextHostedUrl = att.auto_cover_url ?? curr.cover_image_url;
         const resolved = resolveCardCover({
           attachments: nextAttachments,
-          coverAttachmentId: curr.cover_attachment_id,
-          coverImageUrl: curr.cover_image_url,
+          coverAttachmentId: nextCoverAttachmentId,
+          coverImageUrl: nextHostedUrl,
+          coverUrl: att.auto_cover_url ?? curr.cover_url,
           coverImageWidth: curr.cover_image_width,
           coverImageHeight: curr.cover_image_height,
         });
         return {
           ...curr,
           attachments: nextAttachments,
-          cover_url: curr.cover_url ?? resolved.url,
+          cover_attachment_id: nextCoverAttachmentId,
+          cover_image_url: nextHostedUrl,
+          cover_url: att.auto_cover_url ?? curr.cover_url ?? resolved.url,
         };
       });
       showToast(`Uploaded ${file.name}`);

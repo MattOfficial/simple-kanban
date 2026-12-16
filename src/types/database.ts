@@ -1,7 +1,79 @@
 export type GroupRole = "owner" | "admin" | "member";
 export type AgentRole = "read" | "write" | "admin";
 export type CardPriority = "low" | "medium" | "high" | "urgent";
+export type CardWorkflowStatus =
+  | "draft"
+  | "waiting_on_assets"
+  | "ready_for_music"
+  | "awaiting_approval"
+  | "approved"
+  | "scheduled"
+  | "published"
+  | "failed";
 export type CopyFieldType = "short_text" | "multiline" | "hashtags" | "tags_csv";
+
+export interface ArtifactMetadata {
+  file_name?: string | null;
+  size_bytes?: number | null;
+  duration_seconds?: number | null;
+  width?: number | null;
+  height?: number | null;
+  mime_type?: string | null;
+  sha256?: string | null;
+  reachable?: boolean | null;
+  status_code?: number | null;
+  checked_at?: string | null;
+  error?: string | null;
+}
+
+export interface CaptionValidationResult {
+  valid: boolean;
+  length: number;
+  warning_threshold: number;
+  max_length: number;
+  remaining_for_attribution: number;
+  warnings: string[];
+  errors: string[];
+  hashtags_count: number;
+  mentions_count: number;
+}
+
+export interface SiblingCardSummary {
+  id: string;
+  title: string;
+  board_id: string;
+  column_id: string;
+  swimlane_id: string | null;
+  platform: string | null;
+  status: CardWorkflowStatus;
+  published_url: string | null;
+  excerpt_slug: string | null;
+}
+
+export interface SlimCardSummary {
+  id: string;
+  title: string;
+  status: CardWorkflowStatus;
+  column: { id: string; name: string } | null;
+  swimlane: { id: string; name: string } | null;
+  publish_at: string | null;
+  publish_at_is_hard_deadline: boolean;
+  is_overdue: boolean;
+  assigned_agent: { id: string; name: string } | null;
+  claimed_by_agent_id: string | null;
+  claim_expires_at: string | null;
+  excerpt_slug: string | null;
+  updated_at: string;
+  artifacts: {
+    has_video: boolean;
+    has_cover: boolean;
+    has_transcript: boolean;
+    has_source_youtube: boolean;
+    has_ig_caption: boolean;
+    all_required_present: boolean;
+    all_required_validated: boolean;
+  };
+}
 
 export interface NotificationPrefs {
   in_app: boolean;
@@ -124,6 +196,7 @@ export interface CardTemplate {
   default_category_ids: string[];
   default_copy_fields: TemplateCopyFieldDef[];
   default_checklists: TemplateChecklistDef[];
+  default_fields?: Record<string, unknown>;
   created_at: string;
 }
 
@@ -213,6 +286,43 @@ export interface CardFull {
   created_by_user_id: string | null;
   created_by_agent_id: string | null;
   assigned_agent_id: string | null;
+  status: CardWorkflowStatus;
+  video_url: string | null;
+  video_metadata: ArtifactMetadata | null;
+  cover_metadata: ArtifactMetadata | null;
+  transcript_url: string | null;
+  transcript_text: string | null;
+  transcript_metadata: ArtifactMetadata | null;
+  source_youtube_url: string | null;
+  source_youtube_metadata: ArtifactMetadata | null;
+  publish_at: string | null;
+  publish_at_is_hard_deadline: boolean;
+  is_overdue?: boolean;
+  approval_requested_at: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  approval_note: string | null;
+  claimed_by_agent_id: string | null;
+  claimed_at: string | null;
+  claim_expires_at: string | null;
+  claimed_by_agent?: AgentIdentity | null;
+  published_url: string | null;
+  published_at: string | null;
+  platform: string | null;
+  platform_account: string | null;
+  excerpt_slug: string | null;
+  music_title: string | null;
+  music_artist: string | null;
+  music_source_url: string | null;
+  music_licence: string | null;
+  music_checked_at: string | null;
+  music_mood: string | null;
+  music_avoid: string | null;
+  final_caption: string | null;
+  hashtags: string[];
+  mentions: string[];
+  sibling_cards?: SiblingCardSummary[];
+  caption_validation?: CaptionValidationResult;
   created_at: string;
   updated_at: string;
   assignees: Profile[];

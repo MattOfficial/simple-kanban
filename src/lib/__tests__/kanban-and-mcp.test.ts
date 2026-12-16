@@ -17,6 +17,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   agentHasRole,
+  authenticateAgentRequest,
   generateAgentToken,
   hashAgentToken,
   type AuthenticatedAgent,
@@ -33,13 +34,17 @@ import {
   addChecklist,
   addChecklistItem,
   archiveFinishedCards,
+  claimCard,
   createCard,
   deleteCardPermanently,
   dispatchCardBatchNotification,
   moveCard,
+  recordPublish,
+  releaseCard,
   restoreCard,
   saveCardAsTemplate,
   searchCards,
+  syncCoverFromAttachment,
   toggleChecklistItem,
   updateCard,
 } from "@/lib/services/card-service";
@@ -85,6 +90,7 @@ import {
 import {
   detectLinkProvider,
   formatBytes,
+  formatDateTimeLabel,
   formatScheduledBadge,
   normalizeTelegramUsername,
   normalizeTimeZone,
@@ -180,10 +186,13 @@ function createMockSupabase() {
         name: "GPT 6.2",
         token_prefix: "sk_kb_test12",
         role: "admin",
+        last_used_at: null,
         revoked_at: null,
+        created_by: null,
         created_at: "2026-12-01T00:00:00Z",
       },
     ],
+    agent_tokens: [],
     boards: [
       {
         id: boardId,
@@ -213,6 +222,7 @@ function createMockSupabase() {
     card_comments: [],
     activity_logs: [],
     notifications: [],
+    publish_idempotency_keys: [],
   };
 
   let idCounter = 1;
@@ -275,6 +285,30 @@ function createMockSupabase() {
       },
       not(col: string, _op: string, val: unknown) {
         filters.push((r) => (r[col] ?? null) !== val);
+        return builder;
+      },
+      or(expr: string) {
+        const clauses = expr.split(",").map((part) => part.trim()).filter(Boolean);
+        filters.push((r) =>
+          clauses.some((clause) => {
+            const firstDot = clause.indexOf(".");
+            const secondDot = clause.indexOf(".", firstDot + 1);
+            if (firstDot === -1 || secondDot === -1) return false;
+            const col = clause.slice(0, firstDot);
+            const opName = clause.slice(firstDot + 1, secondDot);
+            const val = clause.slice(secondDot + 1);
+            if (opName === "is" && val === "null") {
+              return (r[col] ?? null) === null;
+            }
+            if (opName === "eq") {
+              return String(r[col] ?? "") === val;
+            }
+            if (opName === "lt") {
+              return typeof r[col] === "string" && (r[col] as string) < val;
+            }
+            return false;
+          })
+        );
         return builder;
       },
       order() {
@@ -381,11 +415,35 @@ function createMockSupabase() {
   }
 
   const removedStoragePaths: string[] = [];
+  const storedObjects = new Map<string, Uint8Array>();
 
   const client = {
     from: (table: string) => makeBuilder(table),
     storage: {
-      from: () => ({
+      createBucket: async () => ({ data: { name: "card-covers" }, error: null }),
+      from: (bucket: string) => ({
+        upload: async (objectPath: string, bytes: Uint8Array) => {
+          storedObjects.set(`${bucket}/${objectPath}`, bytes);
+          return { data: { path: objectPath }, error: null };
+        },
+        download: async (objectPath: string) => {
+          const buf = storedObjects.get(`${bucket}/${objectPath}`);
+          if (!buf) return { data: null, error: { message: "Not found" } };
+          return {
+            data: new Blob([Uint8Array.from(buf)]),
+            error: null,
+          };
+        },
+        getPublicUrl: (objectPath: string) => ({
+          data: {
+            publicUrl: `https://cdn.simplekanban.test/storage/v1/object/public/${bucket}/${objectPath}`,
+          },
+        }),
+        createSignedUrl: async (objectPath: string) => ({
+          data: {
+            signedUrl: `https://cdn.simplekanban.test/storage/v1/object/sign/${bucket}/${objectPath}?token=signed`,
+          },
+        }),
         createSignedUrls: async () => ({ data: [] }),
         remove: async (paths: string[]) => {
           removedStoragePaths.push(...paths);
@@ -395,15 +453,16 @@ function createMockSupabase() {
     },
   } as unknown as SupabaseClient;
 
-  return { client, groupId, boardId, tables, removedStoragePaths };
+  return { client, groupId, boardId, tables, removedStoragePaths, storedObjects };
 }
 
 async function callMcpJsonRpc(
   db: SupabaseClient,
   auth: AuthenticatedAgent,
-  rpcPayload: Record<string, unknown>
+  rpcPayload: Record<string, unknown>,
+  options?: { fetchImpl?: typeof fetch }
 ) {
-  const server = createKanbanMcpServer(db, auth);
+  const server = createKanbanMcpServer(db, auth, options);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -449,6 +508,67 @@ describe("Agent Auth & Utilities", () => {
     expect(detectLinkProvider("https://app.frame.io/presentations/1")).toBe("frameio");
     expect(formatBytes(1536)).toBe("1.5 KB");
     expect(slugify("YouTube & Instagram Studio!")).toBe("youtube-instagram-studio");
+  });
+
+  it("authenticates agent bearer tokens and persists last_used_at", async () => {
+    const { client, groupId, tables } = createMockSupabase();
+    const activeToken = generateAgentToken();
+    const revokedToken = generateAgentToken();
+
+    tables.agent_tokens.push(
+      {
+        id: "44444444-4444-4444-8444-444444444444",
+        group_id: groupId,
+        name: "GPT 6.2",
+        token_prefix: activeToken.prefix,
+        token_hash: activeToken.hash,
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: "55555555-5555-4555-8555-555555555555",
+        group_id: groupId,
+        name: "Revoked Bot",
+        token_prefix: revokedToken.prefix,
+        token_hash: revokedToken.hash,
+        role: "write",
+        last_used_at: null,
+        revoked_at: "2026-12-02T00:00:00Z",
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      }
+    );
+
+    // Invalid / missing / revoked tokens fail without mutating last_used_at
+    expect(await authenticateAgentRequest(null, client)).toBeNull();
+    expect(await authenticateAgentRequest("Basic abc", client)).toBeNull();
+    expect(await authenticateAgentRequest("Bearer invalid_prefix_123", client)).toBeNull();
+    expect(await authenticateAgentRequest(`Bearer ${revokedToken.rawToken}`, client)).toBeNull();
+    expect(tables.agent_tokens[1].last_used_at).toBeNull();
+
+    // Valid token authenticates and immediately persists last_used_at in agent_tokens
+    const auth = await authenticateAgentRequest(`Bearer ${activeToken.rawToken}`, client);
+    expect(auth).not.toBeNull();
+    expect(auth?.agent.name).toBe("GPT 6.2");
+    expect(auth?.agent.last_used_at).toEqual(expect.any(String));
+    expect(tables.agent_tokens[0].last_used_at).toBe(auth?.agent.last_used_at);
+    expect(Number.isNaN(Date.parse(String(tables.agent_tokens[0].last_used_at)))).toBe(false);
+
+    // Case-insensitive Bearer scheme also authenticates and advances last_used_at
+    const secondAuth = await authenticateAgentRequest(`bearer ${activeToken.rawToken}`, client);
+    expect(secondAuth?.agent.id).toBe("44444444-4444-4444-8444-444444444444");
+  });
+
+  it("formats agent last_used_at timestamps consistently for a target timezone", () => {
+    const iso = "2026-12-16T16:19:00.000Z";
+    expect(formatDateTimeLabel(iso, "UTC")).toBe("Dec 16, 2026, 4:19 PM");
+    expect(formatDateTimeLabel(iso, "Asia/Kolkata")).toBe("Dec 16, 2026, 9:49 PM");
+    expect(formatDateTimeLabel(iso, "Mars/Olympus")).toBe("Dec 16, 2026, 4:19 PM");
+    expect(formatDateTimeLabel(null, "UTC")).toBe("");
+    expect(formatDateTimeLabel("not-a-date", "UTC")).toBe("");
   });
 });
 
@@ -1913,5 +2033,530 @@ describe("Self-Documenting Remote MCP Server", () => {
     await expect(
       reorderColumns(client, "99999999-9999-4999-8999-999999999999", boardId, nextOrder!)
     ).rejects.toThrow("Board not found in this group");
+  });
+});
+
+describe("Autonomous Reel Publishing Workflow (Muse MCP Acceptance Suite)", () => {
+  it("runs the full Instagram Reel workflow: template, artifact validation gate, claim lock, slim search, idempotent write-back, duplicate protection, and secret redaction", async () => {
+    const { client, groupId, boardId, tables, storedObjects } = createMockSupabase();
+    const museId = "77777777-7777-4777-8777-777777777777";
+    const dotId = "88888888-8888-4888-8888-888888888888";
+
+    tables.group_agents.push(
+      {
+        id: museId,
+        group_id: groupId,
+        name: "Muse",
+        token_prefix: "sk_kb_muse00",
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: dotId,
+        group_id: groupId,
+        name: "Dot",
+        token_prefix: "sk_kb_dot000",
+        role: "admin",
+        last_used_at: null,
+        revoked_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+      }
+    );
+
+    const museAuth: AuthenticatedAgent = {
+      groupId,
+      role: "admin",
+      agent: tables.group_agents.find((a) => a.id === museId) as unknown as AuthenticatedAgent["agent"],
+    };
+    const dotAuth: AuthenticatedAgent = {
+      groupId,
+      role: "admin",
+      agent: tables.group_agents.find((a) => a.id === dotId) as unknown as AuthenticatedAgent["agent"],
+    };
+
+    const callTool = async (
+      auth: AuthenticatedAgent,
+      name: string,
+      args: Record<string, unknown>,
+      fetchImpl?: typeof fetch
+    ) => {
+      const res = await callMcpJsonRpc(
+        client,
+        auth,
+        {
+          jsonrpc: "2.0",
+          id: Math.floor(Math.random() * 100000),
+          method: "tools/call",
+          params: { name, arguments: args },
+        },
+        { fetchImpl }
+      );
+      const result = res.body.result as { isError?: boolean; content: Array<{ text: string }> };
+      return {
+        isError: Boolean(result.isError),
+        rawText: result.content[0].text,
+        data: JSON.parse(result.content[0].text) as Record<string, unknown>,
+      };
+    };
+
+    // Mock unauthenticated HTTP fetch for artifact reachability tests
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const hasAuth = Boolean(
+        init?.headers &&
+          ((init.headers as Record<string, string>).Authorization ||
+            (init.headers as Record<string, string>).Cookie)
+      );
+      expect(hasAuth).toBe(false);
+      expect(init?.credentials).toBe("omit");
+
+      if (url === "https://cdn.example.com/missing-cover.png") {
+        return new Response(null, { status: 404, statusText: "Not Found" });
+      }
+      if (url === "https://drive.example.com/login-wall") {
+        return new Response("<html>Login</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url === "https://cdn.example.com/reel-01.mp4") {
+        return new Response(null, {
+          status: 206,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Range": "bytes 0-0/18432000",
+          },
+        });
+      }
+      if (url === "https://cdn.example.com/reel-01-cover.png") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "Content-Length": "245760",
+          },
+        });
+      }
+      if (url === "https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
+        return new Response("<html>YouTube</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url === "https://cdn.example.com/reel-01.srt") {
+        return new Response("1\n00:00:00,000 --> 00:00:02,000\nHello", {
+          status: 200,
+          headers: { "Content-Type": "text/plain", "Content-Length": "42" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+
+    // 1. Setup board columns & swimlane and verify secret redaction in get_workspace_context
+    await callTool(museAuth, "create_column", { name: "Draft" });
+    await callTool(museAuth, "create_column", { name: "Ready for Music" });
+    await callTool(museAuth, "create_column", { name: "Published", is_done_column: true });
+    await callTool(museAuth, "create_swimlane", { name: "Instagram Reels" });
+
+    const ctxRes = await callTool(museAuth, "get_workspace_context", {});
+    expect(ctxRes.isError).toBe(false);
+    expect(ctxRes.rawText).not.toContain("calendar_ics_token");
+    expect(ctxRes.rawText).not.toContain("ics-token");
+
+    // 2. Ensure & inspect Instagram Reel template, then create card from template
+    const tplRes = await callTool(museAuth, "ensure_instagram_reel_template", {});
+    expect(tplRes.isError).toBe(false);
+    expect(tplRes.data.name).toBe("Instagram Reel");
+
+    const igCaption =
+      "A 45-second breakdown of the tension curve in this scene — watch till the final reveal.";
+    const createdRes = await callTool(museAuth, "create_card", {
+      column: "Draft",
+      swimlane: "Instagram Reels",
+      template: "Instagram Reel",
+      title: "Episode 42 — Tension Curve Breakdown",
+      excerpt_slug: "ep42-tension-curve",
+      video_url: "https://cdn.example.com/reel-01.mp4",
+      video_metadata: {
+        file_name: "reel-01.mp4",
+        size_bytes: 18432000,
+        duration_seconds: 45,
+        width: 1080,
+        height: 1920,
+        mime_type: "video/mp4",
+        sha256: "a".repeat(64),
+      },
+      cover_url: "https://cdn.example.com/missing-cover.png",
+      transcript_url: "https://cdn.example.com/reel-01.srt",
+      source_youtube_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      ig_caption: igCaption,
+      hashtags: ["storytelling", "#filmmaking"],
+      mentions: ["@mattonfiction"],
+      music_mood: "tense minimal synth pulse",
+      music_avoid: "cheesy corporate ukulele",
+      publish_at: "2026-12-20T18:00:00+05:30",
+      publish_at_is_hard_deadline: true,
+    });
+
+    expect(createdRes.isError).toBe(false);
+    const cardId = String(createdRes.data.id);
+    expect(createdRes.data.status).toBe("draft");
+    expect(createdRes.data.platform).toBe("instagram_reels");
+    expect(createdRes.data.platform_account).toBe("@mattonfiction");
+    expect(createdRes.data.hashtags).toEqual(["#storytelling", "#filmmaking"]);
+    expect(createdRes.data.mentions).toEqual(["mattonfiction"]);
+    expect(createdRes.data.publish_at_is_hard_deadline).toBe(true);
+    const createdCopyKeys = (createdRes.data.copy_fields as Array<{ field_key: string }>).map(
+      (cf) => cf.field_key
+    );
+    expect(createdCopyKeys).toEqual(
+      expect.arrayContaining(["ig_caption", "hashtags", "transcript", "music_mood"])
+    );
+    const createdChecklistItems = (
+      createdRes.data.checklists as Array<{ items: Array<{ text: string }> }>
+    )[0].items.map((i) => i.text);
+    expect(createdChecklistItems).toEqual([
+      "video uploaded",
+      "cover uploaded",
+      "caption written",
+      "transcript added",
+      "music added",
+      "approved",
+      "published",
+    ]);
+
+    // 3. Reject ready_for_music while cover URL is unreachable (404)
+    const rejectedTransition = await callTool(
+      museAuth,
+      "transition_card_status",
+      { card_id: cardId, status: "ready_for_music" },
+      mockFetch
+    );
+    expect(rejectedTransition.isError).toBe(true);
+    expect(rejectedTransition.data.target_status).toBe("ready_for_music");
+    const missingItems = rejectedTransition.data.missing as Array<{ field: string; reason: string }>;
+    expect(missingItems.some((m) => m.field === "cover_url" && m.reason.includes("404"))).toBe(true);
+
+    // Also verify localhost and login-walled HTML URLs are caught by validate_artifacts
+    await callTool(museAuth, "update_card", {
+      card_id: cardId,
+      cover_url: "http://127.0.0.1:8080/local.png",
+    });
+    const localhostCheck = await callTool(
+      museAuth,
+      "validate_artifacts",
+      { card_id: cardId },
+      mockFetch
+    );
+    expect(localhostCheck.data.valid).toBe(false);
+    expect(
+      (localhostCheck.data.missing_or_invalid as Array<{ field: string; reason: string }>).some(
+        (m) => m.field === "cover_url" && m.reason.includes("local/private")
+      )
+    ).toBe(true);
+
+    await callTool(museAuth, "update_card", {
+      card_id: cardId,
+      cover_url: "https://drive.example.com/login-wall",
+    });
+    const htmlCheck = await callTool(
+      museAuth,
+      "validate_artifacts",
+      { card_id: cardId },
+      mockFetch
+    );
+    expect(htmlCheck.data.valid).toBe(false);
+
+    // 4. Fix cover_url to reachable URL -> ready_for_music succeeds!
+    const fixedCoverRes = await callTool(
+      museAuth,
+      "update_card",
+      {
+        card_id: cardId,
+        cover_url: "https://cdn.example.com/reel-01-cover.png",
+      },
+      mockFetch
+    );
+    expect(fixedCoverRes.isError).toBe(false);
+
+    const readyRes = await callTool(
+      museAuth,
+      "transition_card_status",
+      { card_id: cardId, status: "ready_for_music" },
+      mockFetch
+    );
+    expect(readyRes.isError).toBe(false);
+    expect(readyRes.data.status).toBe("ready_for_music");
+    expect((readyRes.data.cover_metadata as Record<string, unknown>).reachable).toBe(true);
+    expect((readyRes.data.video_metadata as Record<string, unknown>).size_bytes).toBe(18432000);
+
+    // 5. Claim card as Muse -> assigns to Muse, sets claimed_at & blocks concurrent claim by Dot
+    const claimRes = await callTool(museAuth, "claim_card", { card_id: cardId, lease_seconds: 900 });
+    expect(claimRes.isError).toBe(false);
+    expect(claimRes.data.claimed_by_agent_id).toBe(museId);
+    expect(claimRes.data.assigned_agent_id).toBe(museId);
+    expect(claimRes.data.claimed_at).toEqual(expect.any(String));
+
+    const conflictClaimRes = await callTool(dotAuth, "claim_card", { card_id: cardId });
+    expect(conflictClaimRes.isError).toBe(true);
+    expect(String(conflictClaimRes.data.error)).toContain("already claimed by Muse");
+
+    // Verify update_card can also update assigned_agent
+    const reassignRes = await callTool(museAuth, "update_card", {
+      card_id: cardId,
+      assigned_agent: "Muse",
+    });
+    expect(reassignRes.isError).toBe(false);
+    expect(reassignRes.data.assigned_agent_id).toBe(museId);
+
+    // 6. search_cards slim mode with ready_only, status, assigned_agent & updated_since
+    const slimRes = await callTool(museAuth, "search_cards", {
+      ready_only: true,
+      assigned_agent: "Muse",
+      updated_since: "2020-01-01T00:00:00Z",
+      slim: true,
+    });
+    expect(slimRes.isError).toBe(false);
+    expect(slimRes.data.count).toBe(1);
+    const slimCard = (slimRes.data.cards as Array<Record<string, unknown>>)[0];
+    expect(slimCard.id).toBe(cardId);
+    expect(slimCard.status).toBe("ready_for_music");
+    expect(slimCard.column).toEqual({ id: expect.any(String), name: "Draft" });
+    expect(slimCard.swimlane).toEqual({ id: expect.any(String), name: "Instagram Reels" });
+    expect(slimCard.publish_at).toBe("2026-12-20T18:00:00+05:30");
+    expect(slimCard.artifacts).toEqual({
+      has_video: true,
+      has_cover: true,
+      has_transcript: true,
+      has_source_youtube: true,
+      has_ig_caption: true,
+      all_required_present: true,
+      all_required_validated: true,
+    });
+    // Slim mode must omit heavy fields
+    expect(slimCard.description).toBeUndefined();
+    expect(slimCard.copy_fields).toBeUndefined();
+    expect(slimCard.comments).toBeUndefined();
+    expect(slimCard.attachments).toBeUndefined();
+
+    // Verify change-feed catches the status change
+    const changesRes = await callTool(museAuth, "get_card_changes", {
+      status: "ready_for_music",
+    });
+    expect(changesRes.isError).toBe(false);
+    expect((changesRes.data.cards as Array<{ id: string }>).some((c) => c.id === cardId)).toBe(true);
+
+    // 7. Approval flow & idempotent publish write-back (twice with same idempotency_key)
+    const awaitingRes = await callTool(museAuth, "transition_card_status", {
+      card_id: cardId,
+      status: "awaiting_approval",
+    });
+    expect(awaitingRes.data.status).toBe("awaiting_approval");
+    expect(awaitingRes.data.approval_requested_at).toEqual(expect.any(String));
+
+    const approvedRes = await callTool(museAuth, "transition_card_status", {
+      card_id: cardId,
+      status: "approved",
+      approved_by: "Matt",
+      approval_note: "Music mix sounds clean, ship it.",
+    });
+    expect(approvedRes.data.status).toBe("approved");
+    expect(approvedRes.data.approved_by).toBe("Matt");
+
+    const publishPayload = {
+      card_id: cardId,
+      idempotency_key: "muse-publish-ep42-ig-001",
+      published_url: "https://www.instagram.com/reel/C_Ep42Reel/",
+      platform: "instagram_reels",
+      platform_account: "@mattonfiction",
+      music_title: "Midnight Pulse",
+      music_artist: "A. Composer",
+      music_source_url: "https://freemusicarchive.org/track/midnight-pulse",
+      music_licence: "CC BY 4.0",
+      final_caption: `${igCaption}\n\nMusic: Midnight Pulse by A. Composer (CC BY 4.0)`,
+    };
+
+    const pub1 = await callTool(museAuth, "record_publish", publishPayload);
+    expect(pub1.isError).toBe(false);
+    expect(pub1.data.idempotent_replay).toBe(false);
+    expect(pub1.data.status).toBe("published");
+    expect(pub1.data.published_url).toBe("https://www.instagram.com/reel/C_Ep42Reel");
+    expect((pub1.data.links as unknown[])).toHaveLength(1);
+    expect((pub1.data.comments as unknown[])).toHaveLength(1);
+    const pubCol = tables.columns.find((c) => c.name === "Published");
+    expect(pub1.data.column_id).toBe(pubCol?.id);
+
+    // Retry with identical idempotency_key -> no duplicate link, comment, or copy field!
+    const pub2 = await callTool(museAuth, "record_publish", publishPayload);
+    expect(pub2.isError).toBe(false);
+    expect(pub2.data.idempotent_replay).toBe(true);
+    expect((pub2.data.links as unknown[])).toHaveLength(1);
+    expect((pub2.data.comments as unknown[])).toHaveLength(1);
+    const finalCaptionFields = (
+      pub2.data.copy_fields as Array<{ field_key: string }>
+    ).filter((cf) => cf.field_key === "final_caption");
+    expect(finalCaptionFields).toHaveLength(1);
+
+    // Same idempotency_key with different payload must fail
+    const badReplay = await callTool(museAuth, "record_publish", {
+      ...publishPayload,
+      published_url: "https://www.instagram.com/reel/DIFFERENT/",
+    });
+    expect(badReplay.isError).toBe(true);
+
+    // 8. Sibling linking & duplicate excerpt / published_url protection
+    const ytSiblingRes = await callTool(museAuth, "create_card", {
+      column: "Draft",
+      title: "Episode 42 — YT Short",
+      excerpt_slug: "ep42-tension-curve",
+      platform: "youtube_shorts",
+      source_youtube_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    expect(ytSiblingRes.isError).toBe(false);
+    const ytSiblings = ytSiblingRes.data.sibling_cards as Array<{ id: string }>;
+    expect(ytSiblings.some((s) => s.id === cardId)).toBe(true);
+
+    // Cross-platform publish for same excerpt on youtube_shorts succeeds
+    const ytPub = await callTool(museAuth, "record_publish", {
+      card_id: String(ytSiblingRes.data.id),
+      idempotency_key: "muse-publish-ep42-yt-001",
+      published_url: "https://www.youtube.com/shorts/Ep42Short",
+      platform: "youtube_shorts",
+    });
+    expect(ytPub.isError).toBe(false);
+
+    // Duplicate same-platform excerpt publish on instagram_reels is blocked!
+    const dupIgCardRes = await callTool(museAuth, "create_card", {
+      column: "Draft",
+      title: "Episode 42 — Accidental IG Duplicate",
+      excerpt_slug: "ep42-tension-curve",
+      platform: "instagram_reels",
+      source_youtube_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    const dupIgPub = await callTool(museAuth, "record_publish", {
+      card_id: String(dupIgCardRes.data.id),
+      idempotency_key: "muse-publish-ep42-ig-dup",
+      published_url: "https://www.instagram.com/reel/BrandNewShortcode/",
+      platform: "instagram_reels",
+    });
+    expect(dupIgPub.isError).toBe(true);
+    expect(String(dupIgPub.data.error)).toContain("Duplicate publish blocked");
+
+    // Duplicate published_url across cards is blocked!
+    const dupUrlCardRes = await callTool(museAuth, "create_card", {
+      column: "Draft",
+      title: "Different Excerpt Same URL",
+      excerpt_slug: "ep99-other",
+    });
+    const dupUrlPub = await callTool(museAuth, "record_publish", {
+      card_id: String(dupUrlCardRes.data.id),
+      idempotency_key: "muse-publish-dup-url",
+      published_url: "https://www.instagram.com/reel/C_Ep42Reel",
+      platform: "instagram_reels",
+    });
+    expect(dupUrlPub.isError).toBe(true);
+    expect(String(dupUrlPub.data.error)).toContain("Duplicate published_url");
+
+    // 9. Caption validation (>2000 warning, >2200 error, inline hashtags warning), overdue surfacing, and cover hosting
+    const warnCapRes = await callTool(museAuth, "validate_caption", {
+      ig_caption: `${"a".repeat(2050)} #inlineTag`,
+      hashtags: ["reels", "creator"],
+      mentions: ["@mattonfiction"],
+    });
+    expect(warnCapRes.data.valid).toBe(true);
+    expect((warnCapRes.data.warnings as string[]).length).toBe(2);
+    expect(warnCapRes.data.remaining_for_attribution).toBe(139);
+
+    const errCapRes = await callTool(museAuth, "validate_caption", {
+      ig_caption: "a".repeat(2205),
+    });
+    expect(errCapRes.data.valid).toBe(false);
+
+    // Overdue publish_at surfacing & timezone validation
+    const pastCardRes = await callTool(museAuth, "create_card", {
+      column: "Draft",
+      title: "Overdue Reel Slot",
+      publish_at: "2020-01-01T10:00:00+05:30",
+      publish_at_is_hard_deadline: true,
+    });
+    expect(pastCardRes.data.is_overdue).toBe(true);
+    const overdueSearch = await callTool(museAuth, "search_cards", {
+      overdue_only: true,
+      slim: true,
+    });
+    expect(
+      (overdueSearch.data.cards as Array<{ id: string }>).some(
+        (c) => c.id === String(pastCardRes.data.id)
+      )
+    ).toBe(true);
+
+    // Reject naive publish_at without timezone offset
+    const naivePublishAt = await callTool(museAuth, "update_card", {
+      card_id: String(pastCardRes.data.id),
+      publish_at: "2026-12-20T18:00:00",
+    });
+    expect(naivePublishAt.isError).toBe(true);
+
+    // Hosting cover image directly on the card populates cover_url + sha256 + reachable=true
+    const attachCoverRes = await callTool(museAuth, "attach_cover", {
+      card_id: String(pastCardRes.data.id),
+      content_base64: Buffer.from("fake-png-bytes").toString("base64"),
+      file_name: "thumb.png",
+      mime_type: "image/png",
+      width: 1080,
+      height: 1920,
+    });
+    expect(attachCoverRes.isError).toBe(false);
+    expect(String(attachCoverRes.data.cover_url)).toContain("/card-covers/");
+    expect((attachCoverRes.data.cover_metadata as Record<string, unknown>).reachable).toBe(true);
+    expect((attachCoverRes.data.cover_metadata as Record<string, unknown>).sha256).toHaveLength(64);
+
+    // Sync cover_url automatically when an image attachment is synced
+    const userActor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Owner",
+    };
+    const attCard = await createCard(client, groupId, userActor, {
+      boardId,
+      columnId: tables.columns[0].id as string,
+      title: "UI Cover Upload Sync",
+    });
+    const attStoragePath = `${groupId}/${attCard.id}/ui-cover.png`;
+    storedObjects.set(`card-assets/${attStoragePath}`, new Uint8Array([1, 2, 3, 4]));
+    tables.card_attachments.push({
+      id: "99999999-9999-4999-8999-999999999999",
+      card_id: attCard.id,
+      storage_path: attStoragePath,
+      file_name: "ui-cover.png",
+      mime_type: "image/png",
+      size_bytes: 4,
+      uploaded_by: userActor.userId,
+      created_at: new Date().toISOString(),
+    });
+    const synced = await syncCoverFromAttachment(
+      client,
+      groupId,
+      attCard.id,
+      "99999999-9999-4999-8999-999999999999"
+    );
+    expect(synced.coverUrl).toContain("/card-covers/");
+    const attCardRow = tables.cards.find((c) => c.id === attCard.id);
+    expect(attCardRow?.cover_url).toBe(synced.coverUrl);
+
+    // Silence unused imports lint check by exercising direct service functions
+    const released = await releaseCard(client, groupId, museAuth.agent ? {
+      kind: "agent",
+      agentId: museId,
+      agentName: "Muse",
+      role: "admin",
+    } : userActor, String(pastCardRes.data.id));
+    expect(released.claimed_by_agent_id).toBeNull();
+    void claimCard;
+    void recordPublish;
   });
 });

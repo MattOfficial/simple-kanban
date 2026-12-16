@@ -43,6 +43,7 @@ import { CalendarView } from "@/components/calendar/calendar-view";
 import { CardDetailModal } from "@/components/card/card-detail-modal";
 import { useToast } from "@/components/ui/toast";
 import { getAutoArchiveInfo, isCardFinished } from "@/lib/finished-tickets";
+import { buildEmptyWorkflowCardFields } from "@/lib/publishing";
 import {
   detectImageOrientation,
   parseHostedImageInput,
@@ -562,6 +563,7 @@ export function BoardWorkspace({
       .reduce((m, c) => Math.max(m, c.position), 0);
 
     const optimisticCard: CardFull = {
+      ...buildEmptyWorkflowCardFields(),
       id: tempId,
       board_id: data.board.id,
       column_id: columnId,
@@ -702,6 +704,7 @@ export function BoardWorkspace({
     const scheduledIso = newCardDate ? new Date(`${newCardDate}T12:00:00`).toISOString() : null;
 
     const optimisticCard: CardFull = {
+      ...buildEmptyWorkflowCardFields(),
       id: tempId,
       board_id: data.board.id,
       column_id: targetCol,

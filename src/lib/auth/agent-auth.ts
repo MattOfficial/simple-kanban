@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { AgentIdentity, AgentRole } from "@/types/database";
 
@@ -21,36 +22,42 @@ export interface AuthenticatedAgent {
 }
 
 export async function authenticateAgentRequest(
-  authHeader: string | null
+  authHeader: string | null,
+  db?: SupabaseClient
 ): Promise<AuthenticatedAgent | null> {
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (!authHeader) {
     return null;
   }
 
-  const rawToken = authHeader.slice("Bearer ".length).trim();
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!bearerMatch) {
+    return null;
+  }
+
+  const rawToken = bearerMatch[1].trim();
   if (!rawToken.startsWith("sk_kb_")) {
     return null;
   }
 
   const hash = hashAgentToken(rawToken);
-  const admin = createAdminClient();
+  const admin = db ?? createAdminClient();
+  const nowIso = new Date().toISOString();
 
+  // Atomically verify active token and persist last_used_at in one awaited roundtrip
+  // (PostgREST builders are lazy and never execute HTTP requests unless awaited).
   const { data, error } = await admin
     .from("agent_tokens")
-    .select("id, group_id, name, token_prefix, role, last_used_at, revoked_at, created_by, created_at")
+    .update({ last_used_at: nowIso })
     .eq("token_hash", hash)
     .is("revoked_at", null)
+    .select(
+      "id, group_id, name, token_prefix, role, last_used_at, revoked_at, created_by, created_at"
+    )
     .maybeSingle();
 
   if (error || !data) {
     return null;
   }
-
-  // Update last_used_at asynchronously without blocking tool execution
-  void admin
-    .from("agent_tokens")
-    .update({ last_used_at: new Date().toISOString() })
-    .eq("id", data.id);
 
   return {
     agent: data as AgentIdentity,
