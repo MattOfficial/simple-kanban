@@ -325,6 +325,15 @@ export async function deleteColumnAction(groupId: string, _boardId: string, colu
   await workspaceService.deleteColumn(supabase, groupId, columnId);
 }
 
+export async function reorderColumnsAction(
+  groupId: string,
+  boardId: string,
+  orderedColumnIds: string[]
+) {
+  const { supabase } = await requireUserActor();
+  return workspaceService.reorderColumns(supabase, groupId, boardId, orderedColumnIds);
+}
+
 export async function createSwimlaneAction(
   groupId: string,
   boardId: string,

@@ -31,6 +31,7 @@ import {
   deleteSwimlaneAction,
   getCardDetailsAction,
   moveCardAction,
+  reorderColumnsAction,
   updateCardAction,
   updateColumnAction,
 } from "@/app/actions/board-actions";
@@ -160,6 +161,8 @@ export function BoardWorkspace({
   const openCardIdRef = useRef<string | null>(openCardId);
   const totalPendingOpsRef = useRef(0);
   const deferredRefreshRef = useRef(false);
+  const columnReorderSeqRef = useRef(0);
+  const columnReorderChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const totalCardPendingOps = useMemo(
     () => Object.values(pendingCardOps).reduce((sum, n) => sum + n, 0),
@@ -959,6 +962,59 @@ export function BoardWorkspace({
     }
   }
 
+  async function handleReorderColumns(orderedColumnIds: string[]) {
+    if (orderedColumnIds.length === 0) return;
+    if (data.columns.some((c) => c.id.startsWith("temp-col-"))) {
+      showToast("Wait a moment while the column finishes saving.", "info");
+      return;
+    }
+
+    const currentIds = data.columns.map((c) => c.id);
+    const isSameOrder =
+      orderedColumnIds.length === currentIds.length &&
+      orderedColumnIds.every((id, idx) => id === currentIds[idx]);
+    if (isSameOrder) return;
+
+    const seq = ++columnReorderSeqRef.current;
+    markLocalMutation();
+    const snapshotCols = data.columns;
+    const colById = new Map(data.columns.map((c) => [c.id, c]));
+    const reorderedCols: Column[] = [];
+    for (const id of orderedColumnIds) {
+      const found = colById.get(id);
+      if (found) reorderedCols.push(found);
+    }
+    for (const col of data.columns) {
+      if (!orderedColumnIds.includes(col.id)) reorderedCols.push(col);
+    }
+    const optimisticCols = reorderedCols.map((col, idx) => ({
+      ...col,
+      position: (idx + 1) * 1000,
+    }));
+
+    setData((prev) => ({ ...prev, columns: optimisticCols }));
+
+    const run = columnReorderChainRef.current.then(async () => {
+      const updatedCols = await withSync(() =>
+        reorderColumnsAction(data.group.id, data.board.id, orderedColumnIds)
+      );
+      markLocalMutation();
+      if (columnReorderSeqRef.current === seq) {
+        setData((prev) => ({ ...prev, columns: updatedCols }));
+      }
+    });
+    columnReorderChainRef.current = run.catch(() => {});
+
+    try {
+      await run;
+    } catch (err) {
+      if (columnReorderSeqRef.current === seq) {
+        setData((prev) => ({ ...prev, columns: snapshotCols }));
+      }
+      showToast(err instanceof Error ? err.message : "Failed to reorder columns", "error");
+    }
+  }
+
   async function handleAddSwimlane(name: string, color = "indigo"): Promise<Swimlane | void> {
     const trimmed = name.trim();
     if (!trimmed) return;
@@ -1618,6 +1674,7 @@ export function BoardWorkspace({
                 }}
                 onUpdateColumn={handleUpdateColumn}
                 onDeleteColumn={handleDeleteColumn}
+                onReorderColumns={handleReorderColumns}
                 onAddSwimlane={async (name, color) => {
                   await handleAddSwimlane(name, color);
                 }}

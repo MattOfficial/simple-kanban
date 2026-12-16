@@ -74,8 +74,14 @@ import {
   createSwimlane,
   deleteCategory,
   deleteLabel,
+  reorderColumns,
   updateColumn,
 } from "@/lib/services/workspace-service";
+import {
+  computeReorderedColumnIds,
+  getColumnDragId,
+  parseColumnDragId,
+} from "@/components/board/desktop-kanban";
 import {
   detectLinkProvider,
   formatBytes,
@@ -1843,5 +1849,69 @@ describe("Self-Documenting Remote MCP Server", () => {
       process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it("reorders board columns via drag IDs and persists spaced column positions", async () => {
+    const { client, tables, groupId, boardId } = createMockSupabase();
+    const actor = {
+      kind: "user" as const,
+      userId: "33333333-3333-4333-8333-333333333333",
+      displayName: "Owner",
+    };
+
+    const waiting = await createColumn(client, groupId, actor, { boardId, name: "Waiting on Assets" });
+    const ready = await createColumn(client, groupId, actor, { boardId, name: "Ready to Schedule" });
+    const scheduled = await createColumn(client, groupId, actor, { boardId, name: "Scheduled" });
+    const published = await createColumn(client, groupId, actor, {
+      boardId,
+      name: "Published",
+      isDoneColumn: true,
+    });
+
+    const cols = [waiting, ready, scheduled, published];
+    const dragPublished = getColumnDragId(published.id, "swimlane-1");
+    const dragScheduled = getColumnDragId(scheduled.id, "swimlane-1");
+    expect(parseColumnDragId(dragPublished)).toBe(published.id);
+    expect(parseColumnDragId("zone::123::null")).toBeNull();
+
+    // Drag Published onto Scheduled -> moves Published between Ready to Schedule and Scheduled
+    const nextOrder = computeReorderedColumnIds(cols, dragPublished, dragScheduled);
+    expect(nextOrder).toEqual([waiting.id, ready.id, published.id, scheduled.id]);
+
+    const persisted = await reorderColumns(client, groupId, boardId, nextOrder!);
+    expect(persisted.map((c) => c.name)).toEqual([
+      "Waiting on Assets",
+      "Ready to Schedule",
+      "Published",
+      "Scheduled",
+    ]);
+    expect(persisted.map((c) => c.position)).toEqual([1000, 2000, 3000, 4000]);
+
+    const sortedTableCols = [...tables.columns].sort(
+      (a, b) => Number(a.position) - Number(b.position)
+    );
+    expect(sortedTableCols.map((c) => c.id)).toEqual([
+      waiting.id,
+      ready.id,
+      published.id,
+      scheduled.id,
+    ]);
+
+    // Preserves any omitted/concurrently added columns at the end
+    const partialPersisted = await reorderColumns(client, groupId, boardId, [
+      published.id,
+      ready.id,
+    ]);
+    expect(partialPersisted.map((c) => c.id)).toEqual([
+      published.id,
+      ready.id,
+      waiting.id,
+      scheduled.id,
+    ]);
+
+    // Rejects reordering a board belonging to another group
+    await expect(
+      reorderColumns(client, "99999999-9999-4999-8999-999999999999", boardId, nextOrder!)
+    ).rejects.toThrow("Board not found in this group");
   });
 });
